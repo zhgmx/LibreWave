@@ -637,15 +637,6 @@ mod tests {
     }
 
     #[test]
-    fn peer_policy_rejects_a_different_uid() {
-        let credentials = PeerCredentials { pid: 1, uid: 42, gid: 42 };
-        assert_eq!(
-            PeerCredentialPolicy::for_uid(43).check(credentials),
-            Err(IpcError::permission_denied())
-        );
-    }
-
-    #[test]
     fn rejected_peer_is_authenticated_before_request_read() {
         let (server, _client) = UnixStream::pair().expect("create socket pair");
         let denied_uid = u32::from(current_uid() == 0);

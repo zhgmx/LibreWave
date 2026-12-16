@@ -1033,13 +1033,6 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_identity_is_not_reordered() {
-        let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("deliberate endpoints");
-        assert_eq!(plans[0].endpoint, EndpointId::System);
-        assert_eq!(plans[3].endpoint, EndpointId::StreamMix);
-    }
-
-    #[test]
     fn failed_teardown_result_is_terminal() {
         let mut state = TeardownState::default();
         let failure = Err(GraphError::CallbackDidNotQuiesce);

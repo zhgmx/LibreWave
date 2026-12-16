@@ -742,20 +742,7 @@ where
     O: Write,
     E: Write,
 {
-    request_refresh_with(socket_path, output, errors, request)
-}
-
-fn request_refresh_with<O, E>(
-    socket_path: &Path,
-    output: &mut O,
-    errors: &mut E,
-    mut send: impl FnMut(&Path, librewave_core::Command) -> Result<Response, ClientError>,
-) -> io::Result<i32>
-where
-    O: Write,
-    E: Write,
-{
-    match send(socket_path, librewave_core::Command::Refresh) {
+    match request(socket_path, librewave_core::Command::Refresh) {
         Ok(Response::Refreshed { snapshot }) => {
             write_status(output, &snapshot)?;
             Ok(0)
@@ -1291,27 +1278,6 @@ mod tests {
             String::from_utf8(errors).expect("diagnostic"),
             "error: use the device generation token shown by inspection\n"
         );
-    }
-
-    #[test]
-    fn refresh_command_uses_the_semantic_daemon_request() {
-        let mut output = Vec::new();
-        let mut errors = Vec::new();
-        let exit = request_refresh_with(
-            Path::new("unused.sock"),
-            &mut output,
-            &mut errors,
-            |path, command| {
-                assert_eq!(path, Path::new("unused.sock"));
-                assert_eq!(command, librewave_core::Command::Refresh);
-                Ok(Response::Refreshed { snapshot: snapshot() })
-            },
-        )
-        .expect("run refresh command");
-
-        assert_eq!(exit, 0);
-        assert_eq!(errors, [] as [u8; 0]);
-        assert!(String::from_utf8(output).expect("UTF-8").contains("State generation: 4"));
     }
 
     #[test]

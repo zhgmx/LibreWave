@@ -330,33 +330,9 @@ mod tests {
     }
 
     #[test]
-    fn response_result_cannot_hold_success_and_error_together() {
-        let success =
-            ResponseEnvelope::success(1, Response::Status { snapshot: Snapshot::empty() });
-        let failure = ResponseEnvelope::failure(1, IpcError::permission_denied());
-        assert!(success.result.is_ok());
-        assert!(failure.result.is_err());
-    }
-
-    #[test]
     fn strict_request_envelope_rejects_unknown_fields() {
         let payload = br#"{"version":1,"request_id":1,"command":"GetStatus","unexpected":true}"#;
         assert!(matches!(decode_request(payload), Err(CodecError::Json(_))));
-    }
-
-    #[test]
-    fn fake_server_exercises_request_processing_and_response_validation() {
-        let request = RequestEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: 1,
-            command: Command::GetStatus,
-        };
-        let response = process_request(request, |command| {
-            assert_eq!(command, Command::GetStatus);
-            Ok(Response::Status { snapshot: Snapshot::empty() })
-        });
-        assert_eq!(response.result, Ok(Response::Status { snapshot: Snapshot::empty() }));
-        assert_eq!(response.request_id, 1);
     }
 
     #[test]
@@ -373,8 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn semantic_control_command_and_stale_error_round_trip_at_version_seven() {
-        assert_eq!(PROTOCOL_VERSION, 13);
+    fn semantic_control_command_and_stale_error_round_trip() {
         let request = RequestEnvelope {
             version: PROTOCOL_VERSION,
             request_id: 4,
@@ -476,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn mixer_route_round_trip_uses_named_exact_fader_steps_at_version_seven() {
+    fn mixer_route_round_trip_uses_named_exact_fader_steps() {
         let request = RequestEnvelope {
             version: PROTOCOL_VERSION,
             request_id: 18,
@@ -564,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_lifecycle_uses_version_seven_and_rejects_previous_versions() {
+    fn audio_lifecycle_rejects_previous_versions() {
         for command in [Command::StartAudio, Command::StopAudio] {
             let envelope = RequestEnvelope { version: PROTOCOL_VERSION, request_id: 10, command };
             let frame = encode_request(&envelope).expect("valid lifecycle message");

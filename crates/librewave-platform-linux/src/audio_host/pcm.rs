@@ -7,6 +7,17 @@ pub const WAVE3_CAPTURE_CHANNELS: usize = 1;
 pub const WAVE3_PLAYBACK_CHANNELS: usize = 2;
 pub const PACKED_S24_SAMPLE_BYTES: usize = 3;
 
+const _: () = {
+    let format = librewave_engine::MIXER_FORMAT;
+    assert!(format.sample_rate_hz == WAVE3_PCM_RATE_HZ);
+    assert!(format.channels == WAVE3_PLAYBACK_CHANNELS);
+    assert!(matches!(
+        format.sample_representation,
+        librewave_engine::SampleRepresentation::Float32
+    ));
+    assert!(matches!(format.layout, librewave_engine::SampleLayout::Interleaved));
+};
+
 const S24_MIN: i32 = -8_388_608;
 const S24_MAX: i32 = 8_388_607;
 const S24_SCALE: f64 = 8_388_608.0;

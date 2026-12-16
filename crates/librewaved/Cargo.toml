@@ -19,5 +19,8 @@ librewave-protocol = { path = "../librewave-protocol" }
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+librewavectl = { path = "../librewavectl" }
+
 [lints]
 workspace = true

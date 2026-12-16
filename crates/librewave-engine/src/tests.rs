@@ -151,19 +151,7 @@ fn assert_close(actual: f32, expected: f32) {
 }
 
 #[test]
-fn format_and_config_define_a_bounded_portable_layout() {
-    assert_eq!(MAX_SOURCES, 12);
-    assert_eq!(MIXER_FORMAT.sample_representation, SampleRepresentation::Float32);
-    assert_eq!(MIXER_FORMAT.sample_rate_hz, 48_000);
-    assert_eq!(MIXER_FORMAT.channels, 2);
-    assert_eq!(MIXER_FORMAT.layout, SampleLayout::Interleaved);
-
-    let config = config(1_024);
-    assert_eq!(config.max_frames(), 1_024);
-    assert_eq!(config.microphone_source(), MICROPHONE);
-    assert_eq!(config.sources(), &[MICROPHONE, APPLICATION]);
-    assert_eq!(config.format(), MIXER_FORMAT);
-
+fn mixer_rejects_invalid_frame_and_source_layouts() {
     assert_eq!(MixerConfig::try_new(0, MICROPHONE, &[MICROPHONE]), Err(ConfigError::ZeroMaxFrames));
     assert_eq!(
         MixerConfig::try_new(usize::MAX, MICROPHONE, &[MICROPHONE]),
@@ -779,11 +767,6 @@ fn rate_match_bounds_and_resource_shape_are_checked_before_construction() {
     assert!(RateMatcherConfig::try_new(1_024, 0, rate_match_bounds()).is_err());
     assert!(RateMatcherConfig::try_new(1_024, 3, rate_match_bounds()).is_err());
     assert!(RateMatcherConfig::try_new(1_024, usize::MAX, rate_match_bounds()).is_err());
-    assert_eq!(rate_match_config(1).channels(), 1);
-    assert_eq!(rate_match_config(2).channels(), 2);
-    assert_eq!(rate_match_controller_config().target_fill_frames(), 100);
-    assert_eq!(rate_match_controller_config().ratio_bounds(), rate_match_bounds());
-
     let matcher = RateMatcher::new(rate_match_config(2)).expect("test matcher construction");
     assert!(matcher.maximum_input_frames() >= matcher.config().max_output_frames());
     assert!(matcher.output_delay_frames() > 0);

@@ -3240,6 +3240,7 @@ dependencies = [
  "librewave-ipc",
  "librewave-platform-linux",
  "librewave-protocol",
+ "librewavectl",
  "serde",
  "serde_json",
 ]

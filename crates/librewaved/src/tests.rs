@@ -3,7 +3,7 @@ const FIRST_GENERATION: DeviceGeneration = DeviceGeneration::new([0; 16], 1);
 const SECOND_GENERATION: DeviceGeneration = DeviceGeneration::new([0; 16], 2);
 use crate::PersistenceError;
 use crate::levels::{DeviceLevels, LevelHost, LevelLock, LevelStore, SavedLevels};
-use librewave_core::{AudioSnapshot, FaderGain, Origin, ServiceFailureReason, ServiceState};
+use librewave_core::{AudioSnapshot, FaderGain, Origin, ServiceState};
 use librewave_platform_linux::ServiceAvailability;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -326,24 +326,54 @@ fn inspect(daemon: &mut Daemon) -> DeviceSnapshot {
 }
 
 #[test]
-fn deterministic_snapshot_is_returned_by_status_and_devices() {
-    let snapshot = Snapshot {
-        generation: 0,
-        devices: vec![DeviceSnapshot {
-            id: DeviceId(1),
-            model: librewave_core::DeviceModel::Wave3,
-            connection: DeviceConnection::Connected,
-            audio_cards: Vec::new(),
-            admission: DeviceAdmissionSnapshot::not_inspected(),
-        }],
-        audio: AudioSnapshot {
-            pipewire: ServiceState::Available,
-            wireplumber: ServiceState::Unavailable { reason: ServiceFailureReason::NotRunning },
-        },
-        mixer: librewave_core::MixerSnapshot::default(),
-    };
-    let daemon = Daemon::from_snapshot(snapshot);
-    assert_eq!(daemon.snapshot().devices.len(), 1);
+fn cli_discovers_devices_and_rejects_stale_edits_over_private_ipc() {
+    let fixture = discovery_fixture();
+    let socket = fixture.root.join("daemon.sock");
+    let mut daemon = Daemon::from_snapshot(Snapshot::empty());
+    daemon.paths = fixture.paths.clone();
+    std::thread::scope(|scope| {
+        let (ready, wait) = std::sync::mpsc::channel();
+        let mut ready = Some(ready);
+        let path = &socket;
+        let device = fixture.paths.usb_devices.join("1-8.3");
+        let client = scope.spawn(move || {
+            wait.recv_timeout(std::time::Duration::from_secs(5)).expect("server ready");
+            let run = |args: &[&str], expected| {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let argv =
+                    std::iter::once("librewavectl").chain(args.iter().copied()).map(str::to_owned);
+                let exit = librewavectl::run(argv, path, &mut out, &mut err).expect("run CLI");
+                assert_eq!(exit, expected, "{args:?}: {}", String::from_utf8_lossy(&err));
+                String::from_utf8(if exit == 0 { out } else { err }).expect("UTF-8")
+            };
+            assert!(run(&["status"], 0).contains("Devices: 1"));
+            assert!(run(&["devices", "list"], 0).contains("Wave:3"));
+            assert!(run(&["mixer", "add", "0", "Music"], 0).contains("Mixer generation: 1"));
+            assert!(run(&["mixer", "add", "0", "Stale"], 1).contains("stale"));
+            fs::remove_file(device).expect("disconnect fixture");
+            let refreshed = run(&["refresh"], 0);
+            assert!(refreshed.contains("Devices: 0"));
+            assert!(refreshed.contains("Mixer: generation 1"));
+            let saved = run(&["mixer", "show"], 0);
+            assert!(saved.contains("Music"));
+            assert!(!saved.contains("Stale"));
+        });
+        librewave_platform_linux::ipc::serve_with_tick(
+            &socket,
+            |command| daemon.handle(command, Origin::Client),
+            || {
+                if let Some(sender) = ready.take() {
+                    sender.send(()).expect("notify client");
+                }
+            },
+            || {},
+            |error| panic!("IPC failed: {error}"),
+            || client.is_finished(),
+        )
+        .expect("serve CLI");
+    });
+    assert!(!socket.exists());
 }
 
 #[test]

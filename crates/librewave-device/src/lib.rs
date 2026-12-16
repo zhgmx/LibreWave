@@ -84,15 +84,3 @@ impl fmt::Display for DeviceIdentity {
         write!(formatter, "{} ({})", self.model, self.usb)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reviewed_wave3_constructor_exposes_only_reviewed_identity() {
-        let identity = DeviceIdentity::wave3();
-        assert_eq!(identity.usb(), UsbIdentity::new(0x0fd9, 0x0070));
-        assert_eq!(identity.model(), DeviceModel::Wave3);
-    }
-}

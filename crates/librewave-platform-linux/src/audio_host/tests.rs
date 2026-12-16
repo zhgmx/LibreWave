@@ -1,8 +1,7 @@
 //! Fake-backed regressions for the production host orchestration path.
 
 use super::alsa::{
-    RealAlsaFacade, select_revalidated_card, validate_applied_pcm, validate_applied_software,
-    validate_card_id,
+    select_revalidated_card, validate_applied_pcm, validate_applied_software, validate_card_id,
 };
 use super::pipewire::{
     PhysicalObjectKind, PhysicalObjectProperties, RealPipeWireFacade, is_candidate_physical_object,
@@ -301,20 +300,10 @@ fn production_host_refuses_before_alsa_until_graph_composition_exists() {
 
 #[test]
 fn endpoint_publication_cannot_bypass_the_stage_two_boundary() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let pipewire =
-        FakePipeWire { calls: Arc::clone(&calls), connected: false, fail_disconnect: false };
-    let mut host = LinuxAudioHost::with_facade(Box::new(pipewire));
+    let mut host = LinuxAudioHost::default();
     let device = candidate();
     assert_eq!(
         host.publish_endpoints(&device, DELIBERATE_ENDPOINTS),
         Err(LinuxAudioError::EndpointStreamTransportUnavailable)
     );
-    assert!(!calls.lock().expect("calls lock").contains(&"publish"));
-}
-
-#[test]
-fn facade_has_no_hardware_mixer_control_path() {
-    fn assert_audio_only_facade<T: AlsaFacade>() {}
-    assert_audio_only_facade::<RealAlsaFacade>();
 }

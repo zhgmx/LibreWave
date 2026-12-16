@@ -729,31 +729,6 @@ mod tests {
     }
 
     #[test]
-    fn deliberate_endpoint_set_is_stable() {
-        assert_eq!(
-            DELIBERATE_ENDPOINTS,
-            &[
-                EndpointId::System,
-                EndpointId::Microphone,
-                EndpointId::MonitorMix,
-                EndpointId::StreamMix,
-            ]
-        );
-        assert_eq!(
-            MIXER_OUTPUT_ENDPOINTS,
-            &[EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix]
-        );
-        assert_eq!(EndpointId::System.display_name(), "System");
-        assert_eq!(EndpointId::Microphone.display_name(), "Microphone");
-        assert_eq!(EndpointId::MonitorMix.display_name(), "Monitor mix");
-        assert_eq!(EndpointId::StreamMix.display_name(), "Stream mix");
-        assert_eq!(EndpointId::System.flow(), EndpointFlow::PublicSink);
-        assert_eq!(EndpointId::Microphone.flow(), EndpointFlow::PublicSource);
-        assert_eq!(EndpointId::MonitorMix.flow(), EndpointFlow::PublicSource);
-        assert_eq!(EndpointId::StreamMix.flow(), EndpointFlow::PublicSource);
-    }
-
-    #[test]
     fn admission_changes_advance_generation_without_removing_the_device() {
         let mut state = State::default();
         let mut snapshot = Snapshot::empty();

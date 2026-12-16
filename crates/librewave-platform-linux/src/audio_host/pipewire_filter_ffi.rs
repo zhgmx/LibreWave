@@ -14,6 +14,7 @@ use std::sync::atomic::{
 };
 
 const PORT_COUNT: usize = 28;
+const _: () = assert!(PORT_COUNT == MAX_SOFTWARE_INPUTS * 2 + 6);
 pub(super) const MAX_SOFTWARE_INPUTS: usize = librewave_core::MAX_MIXER_SOURCES - 1;
 const FAULT_CAPACITY: usize = 16;
 const FILTER_STATE_OTHER: i32 = 0;
@@ -1771,14 +1772,5 @@ mod tests {
         let (snapshot, dropped) = records.snapshot();
         assert!(snapshot.iter().all(Option::is_some));
         assert_eq!(dropped, 2);
-    }
-}
-
-#[cfg(test)]
-mod capacity_tests {
-    use super::*;
-    #[test]
-    fn twelve_sources_have_a_bounded_dense_port_layout() {
-        assert_eq!(PORT_COUNT, MAX_SOFTWARE_INPUTS * 2 + 6);
     }
 }
