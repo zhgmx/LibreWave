@@ -43,6 +43,7 @@ struct Member {
     serial: u64,
     previous: Option<MetadataValue>,
     acknowledged: bool,
+    overridden: bool,
 }
 impl Member {
     fn present(&self, streams: &[Stream]) -> bool {
@@ -64,7 +65,6 @@ struct Pending {
     desired: MetadataValue,
     members: Vec<Member>,
     deadline: Instant,
-    overridden: bool,
     automatic: bool,
     interruption: Option<&'static str>,
 }
@@ -131,7 +131,8 @@ impl Router {
             {
                 if let Some(members) = &saved.retry_if_unchanged {
                     if members.iter().any(|m| {
-                        m.present(streams) && self.targets.get(&m.node) != m.previous.as_ref()
+                        m.present(streams)
+                            && (m.overridden || self.targets.get(&m.node) != m.previous.as_ref())
                     }) {
                         saved.serials = serials;
                         saved.retry_if_unchanged = None;
@@ -164,8 +165,16 @@ impl Router {
                 if value.as_ref() == Some(&pending.desired) {
                     member.acknowledged = true;
                 } else if member.acknowledged || value != member.previous {
-                    pending.overridden = true;
+                    member.overridden = true;
                     member.previous.clone_from(&value);
+                }
+            }
+        } else if let Some(rollback) = &mut self.rollback {
+            for member in
+                rollback.members.iter_mut().filter(|m| m.node == subject || subject == u32::MAX)
+            {
+                if value != member.previous && value.as_ref() != Some(&rollback.desired) {
+                    member.overridden = true;
                 }
             }
         }
@@ -256,6 +265,7 @@ impl Router {
                 serial: s.serial,
                 previous: self.targets.get(&s.node).cloned(),
                 acknowledged: false,
+                overridden: false,
             })
             .collect();
         let writes =
@@ -268,7 +278,6 @@ impl Router {
             desired,
             members,
             deadline: now + MOVE_TIMEOUT,
-            overridden: false,
             automatic: false,
             interruption: None,
         });
@@ -292,9 +301,6 @@ impl Router {
             if resolved || !self.default_ready || now >= rollback.deadline {
                 if resolved
                     && rollback.retry_assignment
-                    && rollback.members.iter().all(|m| {
-                        !m.present(streams) || self.targets.get(&m.node) == m.previous.as_ref()
-                    })
                     && let Some(saved) = self.remembered.get_mut(&rollback.application)
                 {
                     saved.retry_if_unchanged = Some(std::mem::take(&mut rollback.members));
@@ -316,6 +322,7 @@ impl Router {
             return Vec::new();
         };
         let group: Vec<_> = streams.iter().filter(|s| s.identity == pending.application).collect();
+        let overridden = pending.members.iter().any(|member| member.overridden);
         let failure = if pending.interruption.is_some() {
             pending.interruption
         } else if self.movement() != ApplicationMovement::Allowed {
@@ -331,7 +338,7 @@ impl Router {
             Some("The application stream group changed during movement.")
         } else if group.iter().any(|s| s.blocked) {
             Some("An application stream now forbids movement.")
-        } else if pending.overridden
+        } else if overridden
             || pending.members.iter().any(|m| {
                 self.targets
                     .get(&m.node)
@@ -345,7 +352,7 @@ impl Router {
             None
         };
         if let Some(reason) = failure {
-            if (pending.interruption.is_some() || pending.overridden)
+            if (pending.interruption.is_some() || overridden)
                 && self.default_ready
                 && now < pending.deadline
                 && pending.members.iter().any(|m| {
@@ -374,10 +381,8 @@ impl Router {
         let Some(pending) = self.pending.take() else {
             return Vec::new();
         };
-        let retry_assignment = pending.automatic
-            && pending.interruption.is_some()
-            && !pending.overridden
-            && self.default_ready;
+        let retry_assignment =
+            pending.automatic && pending.interruption.is_some() && self.default_ready;
         let writes: Vec<_> = pending
             .members
             .iter()
@@ -535,33 +540,46 @@ mod tests {
     #[test]
     fn overflow_preserves_desktop_overrides_before_and_during_restoration() {
         for during_rollback in [false, true] {
-            let mut router = router();
-            let streams = [stream(1), stream(2)];
-            let now = Instant::now();
-            let rules = [librewave_core::ApplicationAssignment {
-                application: streams[0].identity,
-                source: SourceId::new(3),
-            }];
-            let writes = router.reconcile(&rules, &streams, &sinks(), now);
-            let desktop = Some(MetadataValue { type_: None, value: "desktop".into() });
-            router.update_target(1, writes[0].value.clone());
-            router.interrupt_move("stream limit");
-            assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
-            if !during_rollback {
-                router.update_target(1, desktop.clone());
+            for survivors in
+                [vec![stream(1)], vec![stream(1), stream(2)], vec![stream(1), stream(3)]]
+            {
+                let mut router = router();
+                let streams = [stream(1), stream(2)];
+                let now = Instant::now();
+                let rules = [librewave_core::ApplicationAssignment {
+                    application: streams[0].identity,
+                    source: SourceId::new(3),
+                }];
+                let writes = router.reconcile(&rules, &streams, &sinks(), now);
+                let desktop = Some(MetadataValue { type_: None, value: "desktop".into() });
+                router.update_target(1, writes[0].value.clone());
+                router.interrupt_move("stream limit");
+                assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
+                if !during_rollback {
+                    router.update_target(1, desktop.clone());
+                }
+                router.update_target(2, writes[1].value.clone());
+                let rollback = router.advance(&streams, &sinks(), now);
+                assert_eq!(rollback.len(), if during_rollback { 2 } else { 1 });
+                assert!(rollback.contains(&Write { subject: 2, value: None }));
+                if during_rollback {
+                    router.update_target(1, desktop.clone());
+                }
+                router.update_target(2, None);
+                router.advance(&streams, &sinks(), now);
+                assert!(!router.move_in_progress());
+                assert_eq!(router.targets.get(&1), desktop.as_ref());
+                for _ in 0..2 {
+                    assert_eq!(
+                        router.reconcile(&rules, &survivors, &sinks(), now),
+                        [] as [Write; 0]
+                    );
+                }
+                let relaunched = [stream(4)];
+                let writes = router.reconcile(&rules, &relaunched, &sinks(), now);
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].subject, 4);
             }
-            router.update_target(2, writes[1].value.clone());
-            let rollback = router.advance(&streams, &sinks(), now);
-            assert_eq!(rollback.len(), if during_rollback { 2 } else { 1 });
-            assert!(rollback.contains(&Write { subject: 2, value: None }));
-            if during_rollback {
-                router.update_target(1, desktop.clone());
-            }
-            router.update_target(2, None);
-            router.advance(&streams, &sinks(), now);
-            assert!(!router.move_in_progress());
-            assert_eq!(router.targets.get(&1), desktop.as_ref());
-            assert_eq!(router.reconcile(&rules, &streams, &sinks(), now), [] as [Write; 0]);
         }
     }
 
