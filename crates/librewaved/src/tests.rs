@@ -1115,6 +1115,22 @@ fn failed_level_save_retries_the_latest_value_after_unplug() {
 }
 
 #[test]
+fn shutdown_retries_only_unsaved_levels() {
+    for failed in [false, true] {
+        let mut h = harness(DesiredState::default(), wave3_config(), vec![], vec![]);
+        h.levels.fail_next_save.set(failed);
+        h.daemon.observe_controls(Instant::now());
+        h.daemon.quiesce_for_shutdown().expect("shutdown");
+        assert_eq!(h.levels.saves.get(), if failed { 2 } else { 1 });
+        assert_eq!(
+            saved_levels(&h),
+            Some(DeviceLevels::read(Some(FIRST_CONNECTION.into()), &wave3_config()))
+        );
+        assert_eq!(*h.calls.borrow(), []);
+    }
+}
+
+#[test]
 fn a_new_connection_puts_back_the_saved_levels() {
     let mut alsa = wave3_config();
     alsa.input_gain.raw = 4096;

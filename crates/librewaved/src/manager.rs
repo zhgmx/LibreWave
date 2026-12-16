@@ -319,10 +319,11 @@ impl Daemon {
     pub(crate) fn quiesce_for_shutdown(&mut self) -> std::io::Result<()> {
         // A service restart must keep accepted intent on disk. Release only
         // the current process's resources, using the normal teardown order.
-        self.audio
-            .as_mut()
-            .map_or(Ok(()), AudioSupervisor::stop)
-            .map_err(|()| std::io::Error::other("audio cleanup failed during daemon shutdown"))
+        let stopped = self.audio.as_mut().map_or(Ok(()), AudioSupervisor::stop);
+        if self.level_save_retry.is_some() {
+            self.save_levels();
+        }
+        stopped.map_err(|()| std::io::Error::other("audio cleanup failed during daemon shutdown"))
     }
 
     fn save_audio_session(&mut self, session: AudioSession) -> Result<(), IpcError> {
