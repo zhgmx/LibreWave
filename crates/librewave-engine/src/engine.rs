@@ -7,6 +7,8 @@ use crate::transfer::{
 use librewave_core::{EndpointId, OutputControls, SourceControls, SourceId};
 use std::fmt;
 
+const FRAMES_PER_BATCH: usize = 32;
+
 #[derive(Clone, Copy, Debug)]
 pub struct InputBuffer<'a> {
     source: SourceId,
@@ -119,43 +121,43 @@ impl MixerEngine {
         let monitor_meter = configured_output_index(EndpointId::MonitorMix);
         let stream_meter = configured_output_index(EndpointId::StreamMix);
 
-        let microphone = inputs[microphone_index].samples;
-        let mut active = [0; MAX_SOURCES];
-        let mut count = 0;
-        for (index, input) in inputs.iter().enumerate() {
-            if input.active {
-                active[count] = index;
-                count += 1;
-            }
-        }
-        for offset in (0..sample_count).step_by(CHANNELS) {
-            let mut monitor = [0.0_f64; CHANNELS];
-            let mut stream = [0.0_f64; CHANNELS];
-            for &source_index in &active[..count] {
-                let samples = inputs[source_index].samples;
-                let monitor_gain = f64::from(self.controls.monitor[source_index].coefficient);
-                let stream_gain = f64::from(self.controls.stream[source_index].coefficient);
-                for channel in 0..CHANNELS {
-                    let sample = samples[offset + channel];
-                    source_meters[source_index].observe(channel, sample);
-                    monitor[channel] += f64::from(sample) * monitor_gain;
-                    stream[channel] += f64::from(sample) * stream_gain;
+        let microphone = inputs[microphone_index].samples.as_chunks::<CHANNELS>().0;
+        let monitor_gain = f64::from(self.controls.outputs[0].coefficient);
+        let stream_gain = f64::from(self.controls.outputs[1].coefficient);
+        for (batch, mic_frames) in microphone.chunks(FRAMES_PER_BATCH).enumerate() {
+            let start = batch * FRAMES_PER_BATCH;
+            let end = start + mic_frames.len();
+            let mut monitor = [[0.0_f64; CHANNELS]; FRAMES_PER_BATCH];
+            let mut stream = [[0.0_f64; CHANNELS]; FRAMES_PER_BATCH];
+            for (source, input) in inputs.iter().enumerate() {
+                if !input.active {
+                    continue;
+                }
+                let to_monitor = f64::from(self.controls.monitor[source].coefficient);
+                let to_stream = f64::from(self.controls.stream[source].coefficient);
+                let meter = &mut source_meters[source];
+                let frames = &input.samples.as_chunks::<CHANNELS>().0[start..end];
+                for (offset, frame) in frames.iter().enumerate() {
+                    for (channel, &sample) in frame.iter().enumerate() {
+                        meter.observe(channel, sample);
+                        monitor[offset][channel] += f64::from(sample) * to_monitor;
+                        stream[offset][channel] += f64::from(sample) * to_stream;
+                    }
                 }
             }
-
-            for channel in 0..CHANNELS {
-                let index = offset + channel;
-                let mic = microphone[index].clamp(-1.0, 1.0);
-                let monitor =
-                    clip_mix(monitor[channel] * f64::from(self.controls.outputs[0].coefficient));
-                let stream =
-                    clip_mix(stream[channel] * f64::from(self.controls.outputs[1].coefficient));
-                outputs[microphone_output].samples[index] = mic;
-                outputs[monitor_output].samples[index] = monitor;
-                outputs[stream_output].samples[index] = stream;
-                endpoint_meters[microphone_meter].observe(channel, mic);
-                endpoint_meters[monitor_meter].observe(channel, monitor);
-                endpoint_meters[stream_meter].observe(channel, stream);
+            for (offset, frame) in mic_frames.iter().enumerate() {
+                for (channel, &sample) in frame.iter().enumerate() {
+                    let index = (start + offset) * CHANNELS + channel;
+                    let mic = sample.clamp(-1.0, 1.0);
+                    let monitored = clip_mix(monitor[offset][channel] * monitor_gain);
+                    let streamed = clip_mix(stream[offset][channel] * stream_gain);
+                    outputs[microphone_output].samples[index] = mic;
+                    outputs[monitor_output].samples[index] = monitored;
+                    outputs[stream_output].samples[index] = streamed;
+                    endpoint_meters[microphone_meter].observe(channel, mic);
+                    endpoint_meters[monitor_meter].observe(channel, monitored);
+                    endpoint_meters[stream_meter].observe(channel, streamed);
+                }
             }
         }
 
