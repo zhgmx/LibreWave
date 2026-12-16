@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 const BAR: f32 = 6.;
 const MIN_THUMB: f32 = 40.;
-const FADE: f32 = 72.;
+const FADE: f32 = 32.;
 const BAND: f32 = 8.;
 
 #[derive(Clone, Copy)]
