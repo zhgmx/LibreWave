@@ -1862,6 +1862,49 @@ fn fifo_shortage_and_overflow_are_terminal() {
 }
 
 #[test]
+fn one_missing_graph_period_advances_both_fifos_without_publishing_a_fake_clock() {
+    let mut parts = simulation_parts();
+    let mut positions = activate(&mut parts);
+    let frames = SIMULATION_PLAYBACK_PERIOD;
+    let mut output = OutputStorage::new();
+    let live = [0.25; SIMULATION_PLAYBACK_PERIOD];
+    publish_capture(&mut parts, &mut positions, frames * 2, 0.0);
+    let _ = parts.playback.graph_observation_reader.try_take();
+    let capture_before = parts.graph.capture_consumer.read_sequence();
+    let playback_before = parts.graph.playback_producer.write_sequence();
+    positions.graph += 256;
+    positions.graph_time += scaled_frame_time(frames, 0);
+    let actual = graph_observation(positions.graph, positions.graph_time, frames);
+    parts.control.try_stage_profile(&MixerProfile::default()).expect("stage live controls");
+    let (report, allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+        parts.graph.process(
+            actual,
+            &[GraphInput {
+                source: SYSTEM_SOURCE_ID,
+                signal: GraphInputSignal::connected(&live, &live),
+            }],
+            output.buffers(frames),
+        )
+    });
+    assert_eq!(allocations, 0);
+    let report = report.expect("resume");
+    assert_eq!(report.start_frame, positions.graph);
+    assert!(report.control_update_applied);
+    assert_eq!(parts.control.state(), BridgeState::Active);
+    assert_eq!(parts.graph.playback_producer.write_sequence() - playback_before, 512);
+    assert!((500..=524).contains(&(parts.graph.capture_consumer.read_sequence() - capture_before)));
+    assert_eq!(parts.playback.graph_observation_reader.try_take(), Ok(actual));
+    assert_eq!(parts.graph.capture_estimator.latest_output(), Some(actual.clock()));
+    let fill = parts.playback.consumer.available_frames().expect("fill");
+    let mut queued = vec![0.0; fill * 2];
+    parts.playback.consumer.peek_exact(&mut queued).expect("queued monitor");
+    let tail = &queued[queued.len() - 1024..];
+    for (previous, current) in tail[..512].iter().zip(&tail[512..]) {
+        assert!((current - previous - 0.25).abs() < 0.0001);
+    }
+}
+
+#[test]
 fn application_hardware_and_graph_position_contracts_are_exact() {
     let mut parts = simulation_parts();
     let mut positions = activate(&mut parts);

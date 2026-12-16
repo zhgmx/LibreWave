@@ -261,6 +261,10 @@ pub(super) struct ProcessBlock<'a> {
 }
 
 pub(super) trait GraphProcessor: Send + 'static {
+    fn can_bridge_gap(&self, _next: ProcessTiming) -> bool {
+        false
+    }
+
     fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault>;
 }
 
@@ -272,7 +276,11 @@ struct CycleValidator {
 }
 
 impl CycleValidator {
-    fn validate(&mut self, timing: ProcessTiming) -> Result<(), (ProcessFault, u64)> {
+    fn validate(
+        &mut self,
+        timing: ProcessTiming,
+        processor: &impl GraphProcessor,
+    ) -> Result<(), (ProcessFault, u64)> {
         if timing.driver_id != self.expected_driver {
             return Err((ProcessFault::DriverChanged, self.expected_driver.into()));
         }
@@ -284,6 +292,8 @@ impl CycleValidator {
         }
         if let Some(expected) = self.previous_position
             && timing.position != expected
+            && (expected.checked_add(u64::from(timing.quantum)) != Some(timing.position)
+                || !processor.can_bridge_gap(timing))
         {
             return Err((ProcessFault::PositionDiscontinuity, expected));
         }
@@ -880,7 +890,7 @@ fn process_cycle<P: GraphProcessor>(
     if quantum == 0 {
         return fail(ProcessFault::InvalidQuantum, 0);
     }
-    if let Err((fault, expected)) = realtime.validator.validate(timing) {
+    if let Err((fault, expected)) = realtime.validator.validate(timing, &realtime.processor) {
         return fail(fault, expected);
     }
     // SAFETY: construction fixes the same bounded port count in the shim and callback.
@@ -1686,40 +1696,98 @@ mod tests {
     }
 
     #[test]
+    fn only_an_active_bridge_can_span_one_matching_driver_period() {
+        use crate::audio_host::clock_bridge::tests::primed_worker_fixture;
+        use crate::audio_host::graph_bridge::ClockBridgeGraphProcessor;
+        let mut fixture = primed_worker_fixture();
+        let processor = ClockBridgeGraphProcessor::new(
+            librewave_engine::ClockAttemptEpoch::try_new(7).expect("epoch"),
+            fixture.parts.graph,
+        );
+        let mut validator = CycleValidator {
+            expected_driver: 25,
+            expected_quantum: NonZeroU32::new(256).expect("nonzero"),
+            previous_position: Some(fixture.graph_position),
+        };
+        let next = ProcessTiming {
+            driver_id: 25,
+            rate: 48_000,
+            position: fixture.graph_position + 256,
+            monotonic_nsec: fixture.graph_time + 5_333_333,
+            quantum: 256,
+        };
+        let rejected = Err((ProcessFault::PositionDiscontinuity, fixture.graph_position));
+        assert_eq!(validator.validate(next, &processor), rejected);
+        fixture.parts.control.activate().expect("activate");
+        assert_eq!(
+            validator
+                .validate(ProcessTiming { monotonic_nsec: fixture.graph_time, ..next }, &processor),
+            rejected
+        );
+        assert_eq!(
+            validator.validate(
+                ProcessTiming {
+                    position: next.position + 256,
+                    monotonic_nsec: next.monotonic_nsec + 5_333_333,
+                    ..next
+                },
+                &processor
+            ),
+            rejected
+        );
+        assert_eq!(
+            validator.validate(ProcessTiming { driver_id: 24, ..next }, &processor),
+            Err((ProcessFault::DriverChanged, 25))
+        );
+        assert_eq!(validator.validate(next, &processor), Ok(()));
+        assert_eq!(validator.previous_position, Some(next.position + 256));
+    }
+
+    #[test]
     fn timing_rejects_quantum_and_position_changes() {
+        let processor = StartupProcessor(Arc::default(), 1);
         let mut validator = CycleValidator {
             expected_driver: 25,
             expected_quantum: NonZeroU32::new(128).expect("nonzero"),
             previous_position: None,
         };
         assert_eq!(
-            validator.validate(ProcessTiming {
-                driver_id: 25,
-                rate: 48_000,
-                position: 256,
-                monotonic_nsec: 5_333_333,
-                quantum: 128,
-            }),
+            validator.validate(
+                ProcessTiming {
+                    driver_id: 25,
+                    rate: 48_000,
+                    position: 256,
+                    monotonic_nsec: 5_333_333,
+                    quantum: 128,
+                },
+                &processor
+            ),
             Ok(())
         );
         assert_eq!(
-            validator.validate(ProcessTiming {
-                driver_id: 25,
-                rate: 48_000,
-                position: 384,
-                monotonic_nsec: 8_000_000,
-                quantum: 64,
-            }),
+            validator.validate(
+                ProcessTiming {
+                    driver_id: 25,
+                    rate: 48_000,
+                    position: 384,
+                    monotonic_nsec: 8_000_000,
+                    quantum: 64,
+                },
+                &processor
+            ),
             Err((ProcessFault::InvalidQuantum, 128))
         );
         assert_eq!(
-            validator.validate(ProcessTiming {
-                driver_id: 25,
-                rate: 48_000,
-                position: 512,
-                monotonic_nsec: 10_666_667,
-                quantum: 128,
-            }),
+            validator.validate(
+                ProcessTiming {
+                    driver_id: 25,
+                    rate: 48_000,
+                    position: 512,
+                    monotonic_nsec: 10_666_667,
+                    quantum: 128,
+                },
+                &processor
+            ),
             Err((ProcessFault::PositionDiscontinuity, 384))
         );
     }
