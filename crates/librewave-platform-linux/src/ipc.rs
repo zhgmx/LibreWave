@@ -81,7 +81,7 @@ impl Client {
         let request = RequestEnvelope { version: PROTOCOL_VERSION, request_id, command };
         let frame = encode_request(&request)
             .map_err(|error| ClientError::Protocol(format!("could not encode request: {error}")))?;
-        write_frame(&mut stream, &frame, CONNECTION_TIMEOUT, &mut || {}).map_err(|error| {
+        write_frame(&mut stream, frame, CONNECTION_TIMEOUT, &mut || {}).map_err(|error| {
             ClientError::Connection { path: self.socket_path.clone(), message: error.to_string() }
         })?;
         let payload = read_frame(&mut stream, CONNECTION_TIMEOUT, &mut || {}).map_err(|error| {
@@ -193,23 +193,11 @@ pub fn handle_connection<F>(
 where
     F: FnOnce(Command) -> Result<Response, IpcError>,
 {
-    handle_connection_with_timeout(stream, policy, CONNECTION_TIMEOUT, handler)
-}
-
-fn handle_connection_with_timeout<F>(
-    stream: UnixStream,
-    policy: PeerCredentialPolicy,
-    timeout: Duration,
-    handler: F,
-) -> io::Result<()>
-where
-    F: FnOnce(Command) -> Result<Response, IpcError>,
-{
-    handle_connection_with_tick(stream, policy, timeout, handler, &mut || {})
+    handle_connection_with_tick(stream, policy, CONNECTION_TIMEOUT, handler, &mut || {})
 }
 
 fn handle_connection_with_tick<F, T>(
-    mut stream: UnixStream,
+    stream: UnixStream,
     policy: PeerCredentialPolicy,
     timeout: Duration,
     handler: F,
@@ -219,28 +207,57 @@ where
     F: FnOnce(Command) -> Result<Response, IpcError>,
     T: FnMut(),
 {
-    stream.set_nonblocking(true)?;
-    peer_credentials(&stream).and_then(|credentials| {
+    let mut client = Connection::new(stream, policy, timeout)?;
+    let mut handler = Some(handler);
+    while !client
+        .advance(|command| handler.take().expect("one request per connection")(command), tick)?
+    {
+        client.transfer.wait(&client.stream)?;
+    }
+    Ok(())
+}
+
+struct Connection {
+    stream: UnixStream,
+    transfer: Transfer,
+    timeout: Duration,
+}
+
+impl Connection {
+    fn new(
+        stream: UnixStream,
+        policy: PeerCredentialPolicy,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
         policy
-            .check(credentials)
-            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))
-    })?;
-    let payload = read_frame(&mut stream, timeout, tick)?;
-    let request = match decode_request(&payload) {
-        Ok(request) => request,
-        Err(error) => {
-            let response = ResponseEnvelope::failure(
+            .check(peer_credentials(&stream)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+        Ok(Self { stream, transfer: Transfer::new(Frame::Length([0; 4]), timeout), timeout })
+    }
+
+    fn advance(
+        &mut self,
+        handler: impl FnOnce(Command) -> Result<Response, IpcError>,
+        tick: &mut impl FnMut(),
+    ) -> io::Result<bool> {
+        if !self.transfer.advance(&mut self.stream, tick, Instant::now)? {
+            return Ok(false);
+        }
+        let Frame::Payload(payload) = &self.transfer.frame else {
+            return Ok(true);
+        };
+        let response = match decode_request(payload) {
+            Ok(request) => process_request(request, handler),
+            Err(error) => ResponseEnvelope::failure(
                 0,
                 IpcError { kind: IpcErrorKind::InvalidRequest, message: error.to_string() },
-            );
-            let frame = encode_response(&response).map_err(|error| codec_io_error(&error))?;
-            write_frame(&mut stream, &frame, timeout, tick)?;
-            return Ok(());
-        }
-    };
-    let response = process_request(request, handler);
-    let frame = encode_response(&response).map_err(|error| codec_io_error(&error))?;
-    write_frame(&mut stream, &frame, timeout, tick)
+            ),
+        };
+        let frame = encode_response(&response).map_err(|error| codec_io_error(&error))?;
+        self.transfer = Transfer::new(Frame::Outgoing(frame), self.timeout);
+        self.transfer.advance(&mut self.stream, tick, Instant::now)
+    }
 }
 
 /// # Errors
@@ -260,41 +277,94 @@ where
     R: FnMut(io::Error),
     S: FnMut() -> bool,
 {
+    const MAX_CONNECTIONS: usize = 16;
+    const FRAME_TIMEOUT: Duration = Duration::from_millis(250);
     let listener = bind_private_socket(socket_path)?;
     listener.listener.set_nonblocking(true)?;
     let policy = PeerCredentialPolicy::current_user();
+    let mut connections: Vec<Connection> = Vec::with_capacity(MAX_CONNECTIONS);
+    let mut descriptors = Vec::with_capacity(MAX_CONNECTIONS + 1);
     while !should_shutdown() {
-        control_tick();
-        match listener.listener.accept() {
-            Ok((stream, _)) => {
-                if let Err(error) = handle_connection_with_tick(
-                    stream,
-                    policy,
-                    Duration::from_millis(250),
-                    &mut handler,
-                    &mut maintenance_tick,
-                ) {
+        if connections.is_empty() {
+            control_tick();
+        } else {
+            maintenance_tick();
+        }
+        descriptors.clear();
+        let mut timeout = TICK_INTERVAL;
+        let now = Instant::now();
+        for connection in &connections {
+            timeout = timeout.min(connection.transfer.deadline.saturating_duration_since(now));
+            descriptors.push(libc::pollfd {
+                fd: connection.stream.as_raw_fd(),
+                events: connection.transfer.events(),
+                revents: 0,
+            });
+        }
+        let accepting = connections.len() < MAX_CONNECTIONS;
+        if accepting {
+            descriptors.push(libc::pollfd {
+                fd: listener.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        wait_ready(&mut descriptors, timeout)?;
+        if should_shutdown() {
+            break;
+        }
+        let mut events = descriptors.iter().map(|fd| fd.revents != 0);
+        connections.retain_mut(|connection| {
+            if events.next() != Some(true) && Instant::now() < connection.transfer.deadline {
+                return true;
+            }
+            match connection.advance(&mut handler, &mut maintenance_tick) {
+                Ok(complete) => !complete,
+                Err(error) => {
                     report_connection_error(error);
+                    false
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                wait_ready(&listener.listener, libc::POLLIN, TICK_INTERVAL)?;
+        });
+        if !accepting || events.next() != Some(true) {
+            continue;
+        }
+        if !connections.is_empty() {
+            control_tick();
+        }
+        let stream = match listener.listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
             }
             Err(error) => return Err(error),
+        };
+        let result = Connection::new(stream, policy, FRAME_TIMEOUT).and_then(|mut connection| {
+            if !connection.advance(&mut handler, &mut maintenance_tick)? {
+                connections.push(connection);
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            report_connection_error(error);
         }
     }
     remove_owned_socket(&listener.path, listener.identity)
 }
 
-fn wait_ready(socket: &impl AsRawFd, events: i16, timeout: Duration) -> io::Result<()> {
-    let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events, revents: 0 };
+fn wait_ready(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
+    let count = libc::nfds_t::try_from(fds.len()).map_err(io::Error::other)?;
     let timeout = libc::timespec {
         tv_sec: 0,
         tv_nsec: timeout.min(TICK_INTERVAL).subsec_nanos().cast_signed().into(),
     };
-    // SAFETY: one live descriptor, a valid timeout and no signal mask change.
-    if unsafe { libc::ppoll(&raw mut fd, 1, &raw const timeout, std::ptr::null()) } < 0 {
+    // SAFETY: the writable slice covers all descriptors and the timeout lives through the call.
+    if unsafe { libc::ppoll(fds.as_mut_ptr(), count, &raw const timeout, std::ptr::null()) } < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
@@ -303,27 +373,115 @@ fn wait_ready(socket: &impl AsRawFd, events: i16, timeout: Duration) -> io::Resu
     Ok(())
 }
 
-fn read_frame<T: FnMut()>(
+enum Frame {
+    Length([u8; 4]),
+    Payload(Vec<u8>),
+    Outgoing(Vec<u8>),
+}
+
+struct Transfer {
+    frame: Frame,
+    offset: usize,
+    deadline: Instant,
+}
+
+impl Transfer {
+    fn new(frame: Frame, timeout: Duration) -> Self {
+        Self { frame, offset: 0, deadline: Instant::now() + timeout }
+    }
+
+    fn events(&self) -> i16 {
+        match self.frame {
+            Frame::Length(_) | Frame::Payload(_) => libc::POLLIN,
+            Frame::Outgoing(_) => libc::POLLOUT,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        stream: &mut (impl Read + Write),
+        tick: &mut impl FnMut(),
+        mut now: impl FnMut() -> Instant,
+    ) -> io::Result<bool> {
+        loop {
+            remaining(self.deadline, now())?;
+            let (length, result) = match &mut self.frame {
+                Frame::Length(bytes) => (bytes.len(), stream.read(&mut bytes[self.offset..])),
+                Frame::Payload(bytes) if bytes.is_empty() => return Ok(true),
+                Frame::Payload(bytes) => (bytes.len(), stream.read(&mut bytes[self.offset..])),
+                Frame::Outgoing(bytes) => (bytes.len(), stream.write(&bytes[self.offset..])),
+            };
+            match result {
+                Ok(0) if matches!(self.frame, Frame::Outgoing(_)) => {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        CodecError::Truncated.to_string(),
+                    ));
+                }
+                Ok(count) => self.offset += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+            tick();
+            remaining(self.deadline, now())?;
+            if self.offset < length {
+                return Ok(false);
+            }
+            let Frame::Length(header) = self.frame else {
+                return Ok(true);
+            };
+            let size = u32::from_be_bytes(header) as usize;
+            if size > MAX_FRAME_SIZE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    CodecError::FrameTooLarge(size).to_string(),
+                ));
+            }
+            self.frame = Frame::Payload(vec![0; size]);
+            self.offset = 0;
+        }
+    }
+
+    fn finish(mut self, stream: &mut UnixStream, tick: &mut impl FnMut()) -> io::Result<Frame> {
+        while !self.advance(stream, tick, Instant::now)? {
+            self.wait(stream)?;
+        }
+        Ok(self.frame)
+    }
+
+    fn wait(&self, stream: &UnixStream) -> io::Result<()> {
+        let fd = libc::pollfd { fd: stream.as_raw_fd(), events: self.events(), revents: 0 };
+        wait_ready(&mut [fd], remaining(self.deadline, Instant::now())?)
+    }
+}
+
+fn read_frame(
     stream: &mut UnixStream,
     timeout: Duration,
-    tick: &mut T,
+    tick: &mut impl FnMut(),
 ) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + timeout;
-    let readable = |socket: &UnixStream, left| wait_ready(socket, libc::POLLIN, left);
-    let mut length = [0; 4];
-    read_exact_until(stream, &mut length, deadline, tick, Instant::now, readable)
-        .map_err(map_eof)?;
-    let length = u32::from_be_bytes(length) as usize;
-    if length > MAX_FRAME_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            CodecError::FrameTooLarge(length).to_string(),
-        ));
-    }
-    let mut payload = vec![0; length];
-    read_exact_until(stream, &mut payload, deadline, tick, Instant::now, readable)
-        .map_err(map_eof)?;
+    let transfer = Transfer::new(Frame::Length([0; 4]), timeout);
+    let Frame::Payload(payload) = transfer.finish(stream, tick)? else {
+        unreachable!("a complete incoming frame contains the payload")
+    };
     Ok(payload)
+}
+
+fn write_frame(
+    stream: &mut UnixStream,
+    frame: Vec<u8>,
+    timeout: Duration,
+    tick: &mut impl FnMut(),
+) -> io::Result<()> {
+    Transfer::new(Frame::Outgoing(frame), timeout).finish(stream, tick)?;
+    Ok(())
 }
 
 fn remaining(deadline: Instant, now: Instant) -> io::Result<Duration> {
@@ -331,79 +489,6 @@ fn remaining(deadline: Instant, now: Instant) -> io::Result<Duration> {
         .checked_duration_since(now)
         .filter(|left| !left.is_zero())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "IPC frame deadline expired"))
-}
-
-fn read_exact_until<R: Read, T: FnMut(), N: FnMut() -> Instant>(
-    reader: &mut R,
-    mut buffer: &mut [u8],
-    deadline: Instant,
-    tick: &mut T,
-    mut now: N,
-    wait: impl Fn(&R, Duration) -> io::Result<()>,
-) -> io::Result<()> {
-    while !buffer.is_empty() {
-        remaining(deadline, now())?;
-        match reader.read(buffer) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(count) => buffer = &mut buffer[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                tick();
-                wait(reader, remaining(deadline, now())?)?;
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-        tick();
-    }
-    remaining(deadline, now())?;
-    Ok(())
-}
-
-fn write_all_until<W: Write, T: FnMut(), N: FnMut() -> Instant>(
-    writer: &mut W,
-    mut buffer: &[u8],
-    deadline: Instant,
-    tick: &mut T,
-    mut now: N,
-    wait: impl Fn(&W, Duration) -> io::Result<()>,
-) -> io::Result<()> {
-    while !buffer.is_empty() {
-        remaining(deadline, now())?;
-        match writer.write(buffer) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(count) => buffer = &buffer[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                tick();
-                wait(writer, remaining(deadline, now())?)?;
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-        tick();
-    }
-    remaining(deadline, now())?;
-    Ok(())
-}
-
-fn map_eof(error: io::Error) -> io::Error {
-    if error.kind() == io::ErrorKind::UnexpectedEof {
-        io::Error::new(io::ErrorKind::UnexpectedEof, CodecError::Truncated.to_string())
-    } else {
-        error
-    }
-}
-
-fn write_frame<T: FnMut()>(
-    stream: &mut UnixStream,
-    frame: &[u8],
-    timeout: Duration,
-    tick: &mut T,
-) -> io::Result<()> {
-    write_all_until(stream, frame, Instant::now() + timeout, tick, Instant::now, |socket, left| {
-        wait_ready(socket, libc::POLLOUT, left)
-    })
 }
 
 fn codec_io_error(error: &CodecError) -> io::Error {
@@ -587,30 +672,89 @@ mod tests {
             let mut trickle = Trickle(&clock);
             let mut ticks = 0;
             let deadline = start + Duration::from_millis(250);
-            let mut bytes = [0; 8];
-            let result = if write {
-                write_all_until(
-                    &mut trickle,
-                    &bytes,
-                    deadline,
-                    &mut || ticks += 1,
-                    || clock.get(),
-                    |_, _| unreachable!(),
-                )
-            } else {
-                read_exact_until(
-                    &mut trickle,
-                    &mut bytes,
-                    deadline,
-                    &mut || ticks += 1,
-                    || clock.get(),
-                    |_, _| unreachable!(),
-                )
+            let frame = if write { Frame::Outgoing(vec![0; 8]) } else { Frame::Length([0; 4]) };
+            let mut transfer = Transfer { frame, offset: 0, deadline };
+            let result = loop {
+                match transfer.advance(&mut trickle, &mut || ticks += 1, || clock.get()) {
+                    Ok(false) => {}
+                    result => break result,
+                }
             };
             assert_eq!(result.expect_err("absolute timeout").kind(), io::ErrorKind::TimedOut);
             assert_eq!(ticks, 3);
             assert_eq!(clock.get() - start, Duration::from_millis(300));
         }
+    }
+
+    #[test]
+    fn ready_clients_can_finish_while_another_client_pauses_sending_and_receiving() {
+        const SIZE: usize = MAX_FRAME_SIZE / 2;
+        let path =
+            std::env::temp_dir().join(format!("librewave-overlap-{}.sock", std::process::id()));
+        let mut errors = Vec::new();
+        let mut commands = Vec::new();
+        std::thread::scope(|scope| {
+            let (ready, wait) = std::sync::mpsc::channel();
+            let mut ready = Some(ready);
+            let socket = &path;
+            let client = scope.spawn(move || {
+                wait.recv_timeout(Duration::from_secs(5)).expect("server bound");
+                let frame = encode_request(&RequestEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: 42,
+                    command: Command::GetDesktopDefaults,
+                })
+                .expect("encode");
+                let mut slow = UnixStream::connect(socket).expect("first client");
+                slow.write_all(&frame[..5]).expect("partial request");
+                let mut fast = Client::new(socket);
+                assert!(matches!(fast.request(Command::GetStatus), Ok(Response::Status { .. })));
+                slow.write_all(&frame[5..]).expect("finish first request");
+                slow.set_read_timeout(Some(Duration::from_secs(2))).expect("read deadline");
+                let mut header = [0; 4];
+                slow.read_exact(&mut header).expect("reply started");
+                assert!(matches!(fast.request(Command::GetStatus), Ok(Response::Status { .. })));
+                let mut payload = vec![0; u32::from_be_bytes(header) as usize];
+                slow.read_exact(&mut payload).expect("resume reply");
+                let reply = decode_response(&payload).expect("decode");
+                assert_eq!(reply.request_id, 42);
+                let Ok(Response::DesktopDefaults { defaults }) = reply.result else {
+                    panic!("wrong reply")
+                };
+                assert_eq!(defaults.configured_sink, Some("a".repeat(SIZE)));
+            });
+            serve_with_tick(
+                &path,
+                |command| {
+                    let response = match command {
+                        Command::GetStatus => {
+                            Response::Status { snapshot: librewave_core::Snapshot::empty() }
+                        }
+                        Command::GetDesktopDefaults => Response::DesktopDefaults {
+                            defaults: librewave_core::DesktopDefaults {
+                                configured_sink: Some("a".repeat(SIZE)),
+                                ..Default::default()
+                            },
+                        },
+                        _ => panic!("unexpected request"),
+                    };
+                    commands.push(command);
+                    Ok(response)
+                },
+                || {
+                    if let Some(sender) = ready.take() {
+                        sender.send(()).expect("signal client");
+                    }
+                },
+                || {},
+                |error| errors.push(error),
+                || client.is_finished(),
+            )
+            .expect("serve");
+        });
+        assert_eq!(errors.len(), 0, "{errors:?}");
+        assert_eq!(commands, [Command::GetStatus, Command::GetDesktopDefaults, Command::GetStatus]);
+        assert!(!path.exists());
     }
 
     #[test]
