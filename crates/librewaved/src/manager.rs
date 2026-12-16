@@ -1662,11 +1662,11 @@ pub(crate) fn persist_mixer_profile<H: crate::audio::SupervisedAudioHost>(
             });
         }
     }
-    if prepared
-        && let Some(audio) = audio
-        && let Err(error) = audio.finish_profile(true)
-    {
-        eprintln!("librewaved: saved profile awaits audio recovery: {error}");
+    if prepared && let Some(audio) = audio {
+        match audio.finish_profile(true) {
+            Ok(()) => audio.reconcile_meter_sources(next),
+            Err(error) => eprintln!("librewaved: saved profile awaits audio recovery: {error}"),
+        }
     }
     Ok(())
 }

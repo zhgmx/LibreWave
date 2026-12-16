@@ -1,5 +1,5 @@
 use super::{AudioSupervisor, Duration, Instant, MixerRuntimeState, SupervisedAudioHost};
-use librewave_core::{MeterFrame, MeterSnapshot, SourceLevels, StereoLevels};
+use librewave_core::{MeterFrame, MeterSnapshot, MixerProfile, SourceLevels, StereoLevels};
 use librewave_engine::{BlockMeters, StereoMeter};
 
 const READ_INTERVAL: Duration = Duration::from_millis(100);
@@ -23,6 +23,16 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             self.meter_sequence = self.meter_sequence.saturating_add(1);
             let sources = self.meter_frame.take().map_or_else(Vec::new, |(frame, _)| frame.sources);
             self.meter_frame = Some((frame(&block, self.meter_sequence, sources), now));
+        }
+    }
+
+    pub(crate) fn reconcile_meter_sources(&mut self, profile: &MixerProfile) {
+        if let Some((frame, _)) = &self.meter_frame
+            && (frame.sources.len() != profile.sources.len()
+                || frame.sources.iter().any(|reading| profile.source(reading.source).is_none()))
+        {
+            self.meter_frame = None;
+            self.next_meter_read = Instant::now();
         }
     }
 
