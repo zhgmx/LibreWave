@@ -3,14 +3,14 @@ use super::{
     controls::{Tone, activate, button_face, caption, icon, icon_button, identified, label, tip},
     text_field::{Submitted, TextField},
     theme::{
-        BODY, BODY_LINE, CAPTION, CAPTION_LINE, DANGER, FAINT, GROUP, HEADING, HEADING_LINE,
+        BODY, BODY_LINE, CAPTION, CAPTION_LINE, DANGER, FAINT, FOCUS, GROUP, HEADING, HEADING_LINE,
         ICON_SMALL, INK, LINE, MONITOR, MUTED, RADIUS, RADIUS_CARD, RAISED, SPACE_LG, SPACE_MD,
         SPACE_SM, SPACE_XS, WARNING,
     },
 };
 use gpui::{
-    Anchor, AnyElement, BoxShadow, Context, Div, FontWeight, Stateful, anchored, deferred, div,
-    prelude::*, px, rgb,
+    Anchor, AnyElement, BoxShadow, Context, Div, Entity, FocusHandle, FontWeight, Stateful,
+    UniformListScrollHandle, Window, anchored, deferred, div, prelude::*, px, rgb,
 };
 use librewave_core::{
     ApplicationId, ApplicationMovement, ApplicationRoute, ApplicationSnapshot, Command, InputName,
@@ -19,6 +19,7 @@ use librewave_core::{
 use librewave_ipc::Response;
 use librewave_platform_linux::desktop_entries::{self, InstalledApplication};
 use librewave_platform_linux::ipc::{Client, ClientError};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const MENU_WIDTH: f32 = 380.;
@@ -52,6 +53,7 @@ impl Installed {
         }
     }
 }
+
 const ROW_HEIGHT: f32 = 48.;
 const LIST_HEIGHT: f32 = ROW_HEIGHT * 6.;
 const NOTE_HEIGHT: f32 = CAPTION_LINE + SPACE_MD;
@@ -105,6 +107,12 @@ impl AppRow {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ChoiceId {
+    application: ApplicationId,
+    assigned_here: bool,
+}
+
 enum Listing {
     Assigned { name: String, detail: String },
     Active { name: String, detail: String, blocked: bool },
@@ -118,47 +126,138 @@ struct Choice {
     enabled: bool,
 }
 
-impl Shell {
-    pub(super) fn close_channel(&mut self, cx: &mut Context<Self>) {
-        self.application_input = None;
-        self.channel_name = None;
-        self.assignment_name = None;
+impl Choice {
+    fn identity(&self) -> ChoiceId {
+        ChoiceId {
+            application: self.application,
+            assigned_here: matches!(self.listing, Listing::Assigned { .. }),
+        }
+    }
+}
+
+pub(super) struct ChannelMenu {
+    pub(super) source: SourceId,
+    pub(super) focus: FocusHandle,
+    pub(super) search: Entity<TextField>,
+    name: Option<Entity<TextField>>,
+    restore: Option<FocusHandle>,
+    scroll: UniformListScrollHandle,
+    selected: Option<ChoiceId>,
+    result_focus: FocusHandle,
+    _focus_lost: gpui::Subscription,
+}
+
+impl ChannelMenu {
+    fn navigate(
+        &mut self,
+        rows: &[AppRow],
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) {
+        let search = self.search.read(cx).focus.clone();
+        let from_search = search.is_focused(window) || self.focus.is_focused(window);
+        if (!from_search && !self.result_focus.is_focused(window))
+            || event.keystroke.modifiers != gpui::Modifiers::none()
+        {
+            return;
+        }
+        let down = match event.keystroke.key.as_str() {
+            "down" => true,
+            "up" => false,
+            _ => return,
+        };
+        cx.stop_propagation();
+        let mut choices = rows.iter().enumerate().filter_map(|(index, row)| match row {
+            AppRow::Choice(choice) if choice.enabled => Some((index, choice.identity())),
+            _ => None,
+        });
+        let current = if from_search {
+            None
+        } else {
+            choices.clone().find(|(_, key)| Some(*key) == self.selected)
+        };
+        let next = if down {
+            choices.find(|(i, _)| current.is_none_or(|(at, _)| *i > at))
+        } else {
+            choices.rev().find(|(i, _)| current.is_some_and(|(at, _)| *i < at))
+        };
+        if let Some((index, key)) = next {
+            self.selected = Some(key);
+            self.scroll.scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+            self.result_focus.focus(window, cx);
+        } else if !down {
+            self.selected = None;
+            self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            search.focus(window, cx);
+        }
         cx.notify();
     }
+}
 
-    pub(super) fn open_channel(&mut self, source: SourceId, cx: &mut Context<Self>) {
-        self.channel_name = None;
-        self.assignment_name = None;
-        if self.application_input == Some(source) {
-            self.application_input = None;
-            return;
+impl Shell {
+    pub(super) fn close_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.channel.take() {
+            if let Some(restore) = menu.restore {
+                restore.focus(window, cx);
+            }
+            cx.notify();
         }
-        self.application_input = Some(source);
-        if let Some(input) = self.snapshot.as_ref().and_then(|s| s.mixer.profile.source(source))
-            && input.role == SourceRole::Software
-        {
-            let name = input.name.as_str().to_owned();
-            let field = cx.new(|cx| TextField::new(&name, cx));
-            cx.subscribe(&field, |this, _, _: &Submitted, cx| this.save_channel_text(false, cx))
-                .detach();
-            self.channel_name = Some(field);
-        }
-        self.set_assignment_text("", cx);
-        self.load_installed_applications(cx);
     }
 
-    fn set_assignment_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(field) = &self.assignment_name {
-            field.update(cx, |field, cx| field.set_value(text, cx));
+    pub(super) fn open_channel(
+        &mut self,
+        source: SourceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.snapshot.as_ref().and_then(|s| s.mixer.profile.source(source))
+        else {
             return;
-        }
-        let field = cx.new(|cx| {
-            TextField::new(text, cx).with_placeholder("Search, or type an app ID or executable")
+        };
+        let name = (input.role == SourceRole::Software).then(|| {
+            let field = cx.new(|cx| TextField::new(input.name.as_str(), cx));
+            cx.subscribe(&field, |this, _, _: &Submitted, cx| this.save_channel_text(false, cx))
+                .detach();
+            field
         });
-        cx.observe(&field, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&field, |this, _, _: &Submitted, cx| this.save_channel_text(true, cx))
+        let search =
+            cx.new(|cx| TextField::new("", cx).with_placeholder("Search apps or enter an ID"));
+        let mut last_query = String::new();
+        cx.observe(&search, move |this, field, cx| {
+            let query = field.read(cx).value().trim();
+            if query != last_query
+                && let Some(menu) = &mut this.channel
+            {
+                query.clone_into(&mut last_query);
+                menu.selected = None;
+                menu.scroll.scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&search, |this, _, _: &Submitted, cx| this.save_channel_text(true, cx))
             .detach();
-        self.assignment_name = Some(field);
+        let restore = window.focused(cx);
+        search.read(cx).focus.clone().focus(window, cx);
+        self.picked_rule = None;
+        self.channel = Some(ChannelMenu {
+            source,
+            focus: cx.focus_handle(),
+            search,
+            name,
+            restore,
+            scroll: UniformListScrollHandle::new(),
+            selected: None,
+            result_focus: cx.focus_handle(),
+            _focus_lost: cx.on_focus_lost(window, |this, window, cx| {
+                if let Some(menu) = &mut this.channel {
+                    menu.selected = None;
+                    menu.focus.focus(window, cx);
+                }
+            }),
+        });
+        self.load_installed_applications(cx);
     }
 
     fn load_installed_applications(&mut self, cx: &mut Context<Self>) {
@@ -181,8 +280,9 @@ impl Shell {
 
     fn save_channel_text(&mut self, assignment: bool, cx: &mut Context<Self>) {
         let Some(snapshot) = &self.snapshot else { return };
-        let Some(source) = self.application_input else { return };
-        let field = if assignment { &self.assignment_name } else { &self.channel_name };
+        let Some(menu) = &self.channel else { return };
+        let source = menu.source;
+        let field = if assignment { Some(&menu.search) } else { menu.name.as_ref() };
         let Some(field) = field else { return };
         let name = match InputName::try_new(field.read(cx).value().trim()) {
             Ok(name) => name,
@@ -230,7 +330,10 @@ impl Shell {
         if text.contains('.') { RuleKind::Desktop } else { RuleKind::Executable }
     }
 
-    fn choose_application_file(cx: &mut Context<Self>) {
+    fn choose_application_file(&self, cx: &mut Context<Self>) {
+        let Some(search) = self.channel.as_ref().map(|menu| menu.search.entity_id()) else {
+            return;
+        };
         let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -240,6 +343,11 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = selection.await;
             let _ = this.update(cx, |this, cx| {
+                let Some(menu) =
+                    this.channel.as_ref().filter(|menu| menu.search.entity_id() == search)
+                else {
+                    return;
+                };
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.first() {
@@ -251,7 +359,7 @@ impl Shell {
                                         .map_or_default(|name| name.to_string_lossy().into_owned()),
                                 ),
                             };
-                            this.set_assignment_text(&text, cx);
+                            menu.search.update(cx, |field, cx| field.set_value(&text, cx));
                             this.picked_rule = Some((text, kind));
                         }
                     }
@@ -266,9 +374,7 @@ impl Shell {
     }
 
     pub(super) fn poll_applications(&mut self, cx: &mut Context<Self>) {
-        if self.application_input.is_none()
-            || self.window_visibility == gpui::WindowVisibility::Hidden
-        {
+        if self.channel.is_none() || self.window_visibility == gpui::WindowVisibility::Hidden {
             return;
         }
         if !self.audio_active()
@@ -291,8 +397,7 @@ impl Shell {
                 .spawn(async move { Client::new(socket).request(Command::GetApplications) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.apply_application_result(epoch, result) && this.application_input.is_some()
-                {
+                if this.apply_application_result(epoch, result) && this.channel.is_some() {
                     cx.notify();
                 }
             });
@@ -328,11 +433,22 @@ impl Shell {
     pub(super) fn channel_menu(
         &self,
         snapshot: &Snapshot,
-        source: SourceId,
+        channel: &ChannelMenu,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let source = channel.source;
+        let rows = Rc::new(self.application_rows(snapshot, channel, cx));
+        let keyboard_rows = rows.clone();
         let menu = div()
             .id("channel-menu")
+            .track_focus(&channel.focus)
+            .capture_key_down(cx.listener(move |this, event, window, cx| {
+                if let Some(menu) = &mut this.channel {
+                    menu.navigate(&keyboard_rows, event, window, cx);
+                }
+            }))
+            .tab_group()
+            .tab_stop(false)
             .debug_selector(|| "channel-menu".to_owned())
             .occlude()
             .w(px(MENU_WIDTH))
@@ -343,12 +459,15 @@ impl Shell {
             ])
             .flex()
             .flex_col()
-            .child(self.menu_heading(snapshot, source, cx))
+            .child(self.menu_heading(snapshot, channel, cx))
             .child(div().h(px(1.)).bg(rgb(LINE)))
-            .child(self.application_list(snapshot, source, cx))
-            .child(div().h(px(1.)).bg(rgb(LINE)))
-            .child(self.custom_entry(cx))
-            .child(div().h(px(NOTE_HEIGHT)).flex().flex_col().children(self.routing_note()))
+            .child(self.custom_entry(channel, cx))
+            .child(Self::application_list(rows, snapshot.mixer.generation(), channel, cx))
+            .child(div().h(px(NOTE_HEIGHT)).flex().items_center().child(
+                self.routing_note().unwrap_or_else(|| {
+                    caption("↑ ↓  Navigate     Enter  Select     Esc  Close").px(px(SPACE_LG))
+                }),
+            ))
             .children(self.removal_footer(snapshot, source, cx));
         deferred(
             anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(SPACE_MD)).child(menu),
@@ -357,9 +476,14 @@ impl Shell {
         .into_any_element()
     }
 
-    fn menu_heading(&self, snapshot: &Snapshot, source: SourceId, cx: &mut Context<Self>) -> Div {
-        let input = snapshot.mixer.profile.source(source);
-        let title = match &self.channel_name {
+    fn menu_heading(
+        &self,
+        snapshot: &Snapshot,
+        channel: &ChannelMenu,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let input = snapshot.mixer.profile.source(channel.source);
+        let title = match &channel.name {
             Some(field) => div()
                 .flex_1()
                 .min_w_0()
@@ -401,20 +525,18 @@ impl Shell {
                 MUTED,
                 true,
                 cx,
-                |this, _, cx| this.close_channel(cx),
+                Shell::close_channel,
             ))
     }
 
-    fn application_list(
+    fn application_rows(
         &self,
         snapshot: &Snapshot,
-        source: SourceId,
+        channel: &ChannelMenu,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let query = self
-            .assignment_name
-            .as_ref()
-            .map_or_default(|field| field.read(cx).value().trim().to_lowercase());
+    ) -> Vec<AppRow> {
+        let source = channel.source;
+        let query = channel.search.read(cx).value().trim().to_lowercase();
         let matches = |name: &str, detail: &str| {
             query.is_empty()
                 || name.to_lowercase().contains(&query)
@@ -475,7 +597,18 @@ impl Shell {
             rows.push(AppRow::Note("No applications match."));
         }
 
-        let generation = snapshot.mixer.generation();
+        rows
+    }
+
+    fn application_list(
+        rows: Rc<Vec<AppRow>>,
+        generation: librewave_core::MixerGeneration,
+        channel: &ChannelMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let source = channel.source;
+        let selected = channel.selected;
+        let focus = channel.result_focus.clone();
         gpui::uniform_list(
             "application-list",
             rows.len(),
@@ -488,15 +621,22 @@ impl Shell {
                                 label(name).px(px(SPACE_SM)).into_any_element()
                             }
                             AppRow::Note(text) => note(text).into_any_element(),
-                            AppRow::Choice(choice) => this
-                                .application_row(choice, source, generation, cx)
-                                .into_any_element(),
+                            AppRow::Choice(choice) => {
+                                let row = this.application_row(choice, source, generation, cx);
+                                row.when(selected == Some(choice.identity()), |row| {
+                                    row.track_focus(&focus).focus(|style| {
+                                        style.bg(rgb(RAISED)).border_color(rgb(FOCUS))
+                                    })
+                                })
+                                .into_any_element()
+                            }
                         };
                         div().w_full().h(px(ROW_HEIGHT)).flex().items_center().child(content)
                     })
                     .collect()
             }),
         )
+        .track_scroll(&channel.scroll)
         .w_full()
         .h(px(LIST_HEIGHT))
         .flex_shrink_0()
@@ -567,8 +707,7 @@ impl Shell {
         generation: librewave_core::MixerGeneration,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let application = choice.application;
-        let assigned = matches!(choice.listing, Listing::Assigned { .. });
+        let ChoiceId { application, assigned_here: assigned } = choice.identity();
         let (kind, _) = kind_of(application);
         let (section, name, detail, hint) = match &choice.listing {
             Listing::Assigned { name, detail } => {
@@ -646,13 +785,10 @@ impl Shell {
         })
     }
 
-    fn custom_entry(&self, cx: &mut Context<Self>) -> Div {
-        let text = self
-            .assignment_name
-            .as_ref()
-            .map_or_default(|field| field.read(cx).value().trim().to_owned());
+    fn custom_entry(&self, menu: &ChannelMenu, cx: &mut Context<Self>) -> Div {
+        let text = menu.search.read(cx).value().trim().to_owned();
         let kind = self.rule_kind(&text);
-        let mut row = div().p(px(SPACE_MD)).flex().items_center().gap(px(SPACE_XS)).child(
+        let row = div().p(px(SPACE_MD)).flex().items_center().gap(px(SPACE_XS)).child(
             identified("rule-kind")
                 .size(px(32.))
                 .flex_shrink_0()
@@ -665,33 +801,27 @@ impl Shell {
                     RuleKind::Executable => "Typed text is saved as an executable name",
                 })),
         );
-        if let Some(field) = &self.assignment_name {
-            row = row.child(div().flex_1().min_w_0().child(field.clone()));
-        }
-        row.child(icon_button(
-            "choose-application",
-            "folder-open",
-            "Choose an application or desktop entry",
-            Tone::Quiet,
-            MUTED,
-            !self.busy(),
-            cx,
-            |_, _, cx| Shell::choose_application_file(cx),
-        ))
-        .child(icon_button(
-            "save-rule",
-            "plus",
-            "Add this rule to the channel",
-            Tone::Secondary,
-            INK,
-            !self.busy()
-                && self
-                    .assignment_name
-                    .as_ref()
-                    .is_some_and(|field| !field.read(cx).value().trim().is_empty()),
-            cx,
-            |this, _, cx| this.save_channel_text(true, cx),
-        ))
+        row.child(div().flex_1().min_w_0().child(menu.search.clone()))
+            .child(icon_button(
+                "choose-application",
+                "folder-open",
+                "Choose an application or desktop entry",
+                Tone::Quiet,
+                MUTED,
+                !self.busy(),
+                cx,
+                |this, _, cx| this.choose_application_file(cx),
+            ))
+            .child(icon_button(
+                "save-rule",
+                "plus",
+                "Add this rule to the channel",
+                Tone::Secondary,
+                INK,
+                !self.busy() && !text.is_empty(),
+                cx,
+                |this, _, cx| this.save_channel_text(true, cx),
+            ))
     }
 
     fn removal_footer(
@@ -716,7 +846,7 @@ impl Shell {
             enabled,
             cx,
             move |this, window, cx| {
-                this.close_channel(cx);
+                this.close_channel(window, cx);
                 this.ask(
                     format!("Remove {name}?"),
                     "Its levels are deleted. Applications assigned to it move to System.",
@@ -818,17 +948,44 @@ mod tests {
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
+    fn a_refresh_cannot_turn_a_highlighted_assignment_into_a_removal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
+        let edit = cx.debug_bounds("edit-input-2").expect("edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("down");
+        view.update(cx, |view, cx| {
+            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
+            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
+            mixer.profile = mixer
+                .profile
+                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
+                .expect("external assignment");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("app-assigned-0").is_some());
+        cx.simulate_keystrokes("enter escape");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.request_epoch, 0);
+            assert!(view.channel.is_none());
+        });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
     fn application_requests_only_run_with_a_visible_picker(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut snapshot = Snapshot::empty();
             snapshot.mixer.runtime = librewave_core::MixerRuntimeState::Active;
             shell_with(snapshot)
         });
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.poll_applications(cx);
                 assert!(view.application_request_epoch.is_none());
-                view.open_channel(librewave_core::SYSTEM_SOURCE_ID, cx);
+                view.open_channel(librewave_core::SYSTEM_SOURCE_ID, window, cx);
                 view.window_visibility = gpui::WindowVisibility::Hidden;
                 view.poll_applications(cx);
                 assert!(view.application_request_epoch.is_none());
@@ -841,7 +998,9 @@ mod tests {
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
-    fn filtering_reveals_an_unrendered_application(cx: &mut gpui::TestAppContext) {
+    fn keyboard_search_reaches_offscreen_apps_and_restarts_at_the_first_match(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut shell = shell_with(Snapshot::empty());
             shell.installed_applications = Installed::Ready(
@@ -861,20 +1020,29 @@ mod tests {
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
         assert!(cx.debug_bounds("app-installed-0").is_some());
         assert!(cx.debug_bounds("app-installed-99").is_none());
-
+        cx.simulate_keystrokes("down down down down down down down down down down");
+        let row = cx.debug_bounds("app-installed-9").expect("tenth result revealed");
+        let menu = cx.debug_bounds("channel-menu").expect("menu");
+        assert!(row.bottom() <= menu.bottom());
         cx.update(|window, cx| {
-            view.read(cx)
-                .assignment_name
-                .as_ref()
-                .expect("search")
-                .read(cx)
-                .focus
-                .clone()
-                .focus(window, cx);
+            let state = view.read(cx).channel.as_ref().expect("open menu");
+            assert!(state.result_focus.is_focused(window));
+            assert_eq!(
+                state.selected,
+                Some(ChoiceId {
+                    application: ApplicationId::Desktop(
+                        InputName::try_new("org.example.Player9").expect("id")
+                    ),
+                    assigned_here: false
+                })
+            );
         });
+        cx.simulate_keystrokes("up up up up up up up up up up");
         cx.simulate_input("PLAYER99");
         assert!(cx.debug_bounds("app-installed-0").is_none());
         assert!(cx.debug_bounds("app-installed-99").is_some());
+        cx.simulate_keystrokes("down enter");
+        view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 1));
     }
 
     #[cfg(feature = "gpui-tests")]
@@ -891,8 +1059,15 @@ mod tests {
         for _ in 0..3 {
             cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
-                    view.open_channel(source, cx);
-                    let field = view.channel_name.as_ref().expect("name editor").clone();
+                    view.open_channel(source, window, cx);
+                    let field = view
+                        .channel
+                        .as_ref()
+                        .expect("menu")
+                        .name
+                        .as_ref()
+                        .expect("name editor")
+                        .clone();
                     field.update(cx, |field, cx| {
                         gpui::EntityInputHandler::replace_text_in_range(
                             field,
@@ -903,15 +1078,21 @@ mod tests {
                         );
                     });
                     assert_eq!(field.read(cx).value(), "Unsaved");
-                    view.close_channel(cx);
-                    assert!(view.channel_name.is_none());
-                    assert!(view.assignment_name.is_none());
-                    view.open_channel(source, cx);
+                    view.close_channel(window, cx);
+                    assert!(view.channel.is_none());
+                    view.open_channel(source, window, cx);
                     assert_eq!(
-                        view.channel_name.as_ref().expect("name editor").read(cx).value(),
+                        view.channel
+                            .as_ref()
+                            .expect("menu")
+                            .name
+                            .as_ref()
+                            .expect("name editor")
+                            .read(cx)
+                            .value(),
                         "Music"
                     );
-                    view.close_channel(cx);
+                    view.close_channel(window, cx);
                 });
             });
         }
@@ -931,7 +1112,7 @@ mod tests {
         assert!(cx.debug_bounds("app-installed-0").is_some());
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
-                let field = view.assignment_name.clone().expect("custom entry");
+                let field = view.channel.as_ref().expect("menu").search.clone();
                 field.update(cx, |field, cx| {
                     gpui::EntityInputHandler::replace_text_in_range(
                         field,
@@ -951,7 +1132,7 @@ mod tests {
         let outside = gpui::point(menu.left() - px(40.), menu.bottom() + px(40.));
         cx.simulate_click(outside, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
-            assert!(view.application_input.is_none());
+            assert!(view.channel.is_none());
             assert!(!view.pending);
             assert!(view.in_flight_fader.is_none() && view.queued_fader.is_none());
         });
@@ -977,11 +1158,13 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        view.read_with(cx, |view, _| assert!(view.application_input.is_none()));
+        view.read_with(cx, |view, _| assert!(view.channel.is_none()));
         assert!(cx.debug_bounds("channel-menu").is_none());
         let system = cx.debug_bounds("edit-input-2").expect("system edit button");
         cx.simulate_click(system.center(), gpui::Modifiers::none());
-        view.read_with(cx, |view, _| assert_eq!(view.application_input, Some(SourceId::new(2))));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.channel.as_ref().map(|menu| menu.source), Some(SourceId::new(2)));
+        });
     }
 
     #[cfg(feature = "gpui-tests")]
@@ -1034,13 +1217,13 @@ mod tests {
         cx.simulate_click(system.center(), gpui::Modifiers::none());
         assert!(cx.debug_bounds("channel-menu").is_some());
         assert!(cx.debug_bounds("remove-input").is_none(), "System cannot be removed");
-        cx.update(|_, cx| view.update(cx, Shell::close_channel));
+        cx.update(|window, cx| view.update(cx, |view, cx| view.close_channel(window, cx)));
         let music = cx.debug_bounds("edit-input-3").expect("music edit button");
         cx.simulate_click(music.center(), gpui::Modifiers::none());
         let remove = cx.debug_bounds("remove-input").expect("remove button");
         cx.simulate_click(remove.center(), gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
-            assert!(view.application_input.is_none());
+            assert!(view.channel.is_none());
             assert!(!view.pending, "asking sends nothing");
             assert!(matches!(
                 view.confirmation.as_ref().map(|c| c.command),
@@ -1055,14 +1238,15 @@ mod tests {
     #[gpui::test]
     fn invalid_rule_keeps_draft_without_starting_request(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             view.update(cx, |view, cx| {
-                view.open_channel(SourceId::new(2), cx);
+                view.open_channel(SourceId::new(2), window, cx);
                 view.save_channel_text(true, cx);
                 assert!(view.action_error.is_some());
                 assert!(!view.pending);
-                assert!(view.assignment_name.is_some());
-                assert!(view.channel_name.is_none());
+                let menu = view.channel.as_ref().expect("menu");
+                assert_eq!(menu.search.read(cx).value(), "");
+                assert!(menu.name.is_none());
             });
         });
     }

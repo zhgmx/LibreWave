@@ -62,7 +62,7 @@ impl Shell {
             .on_scroll(cx.listener(|this, _, _, _| this.note_scroll()))
             .child(self.titlebar(cx))
             .child(body)
-            .when(self.application_input.is_some(), |view| view.child(channel_backdrop(cx)))
+            .when(self.channel.is_some(), |view| view.child(channel_backdrop(cx)))
             .when_some(self.settings_modal.as_ref(), |view, modal| {
                 view.child(self.settings_overlay(modal, cx))
             })
@@ -125,14 +125,19 @@ impl Shell {
         } else if event.keystroke.key == "," && event.keystroke.modifiers.control {
             this.open_settings(window, cx);
             cx.stop_propagation();
-        } else if event.keystroke.key == "escape" && this.application_input.is_some() {
-            this.close_channel(cx);
+        } else if event.keystroke.key == "escape" && this.channel.is_some() {
+            this.close_channel(window, cx);
             cx.stop_propagation();
         } else if event.keystroke.key == "tab" {
             if event.keystroke.modifiers.shift {
                 window.focus_prev(cx);
             } else {
                 window.focus_next(cx);
+            }
+            if let Some(menu) = &this.channel
+                && !menu.focus.contains_focused(window, cx)
+            {
+                menu.search.read(cx).focus.clone().focus(window, cx);
             }
             cx.stop_propagation();
         }
@@ -336,8 +341,8 @@ fn channel_backdrop(cx: &mut Context<Shell>) -> impl IntoElement {
         .occlude()
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.close_channel(cx);
+            cx.listener(|this, _, window, cx| {
+                this.close_channel(window, cx);
                 cx.stop_propagation();
             }),
         )

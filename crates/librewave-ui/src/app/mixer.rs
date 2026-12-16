@@ -191,8 +191,7 @@ impl Shell {
                 }
             }));
         for (position, source) in snapshot.mixer.profile.sources.iter().enumerate() {
-            strips =
-                strips.child(self.channel_strip(source, position, snapshot.mixer.generation(), cx));
+            strips = strips.child(self.channel_strip(source, position, snapshot, cx));
         }
         let strips = strips.child(self.add_input(snapshot, cx));
         div()
@@ -263,9 +262,10 @@ impl Shell {
         &self,
         source: &MixerSourceSnapshot,
         position: usize,
-        generation: MixerGeneration,
+        snapshot: &Snapshot,
         cx: &mut Context<Self>,
     ) -> Div {
+        let generation = snapshot.mixer.generation();
         let id = source.controls.source();
         card()
             .drag_over::<ChannelDrag>(|style, _, _, _| style.bg(rgb(RAISED)))
@@ -282,24 +282,19 @@ impl Shell {
             .flex_col()
             .gap(px(SPACE_LG))
             .child(self.source_heading(source, cx))
-            .when(self.application_input == Some(id), |view| {
+            .when_some(self.channel.as_ref().filter(|menu| menu.source == id), |view, menu| {
                 view.child(
-                    div().absolute().top(px(STRIP_TOP + 40. + SPACE_SM)).left(px(SPACE_SM)).child(
-                        self.snapshot.as_ref().map_or_else(
-                            || div().into_any_element(),
-                            |snapshot| self.channel_menu(snapshot, id, cx),
-                        ),
-                    ),
+                    div()
+                        .absolute()
+                        .top(px(STRIP_TOP + 40. + SPACE_SM))
+                        .left(px(SPACE_SM))
+                        .child(self.channel_menu(snapshot, menu, cx)),
                 )
             })
             .child(super::meters::bar(
-                &format!("input-{}", source.controls.source()),
+                &format!("input-{id}"),
                 self.meters.as_ref().and_then(|frame| {
-                    frame
-                        .sources
-                        .iter()
-                        .find(|meter| meter.source == source.controls.source())
-                        .map(|meter| meter.levels)
+                    frame.sources.iter().find(|meter| meter.source == id).map(|meter| meter.levels)
                 }),
                 INK,
                 self.meter_error.as_deref(),
@@ -369,8 +364,8 @@ impl Shell {
                         FAINT,
                         !self.busy(),
                         cx,
-                        move |this, _, cx| {
-                            this.open_channel(id, cx);
+                        move |this, window, cx| {
+                            this.open_channel(id, window, cx);
                             this.poll_applications(cx);
                             cx.notify();
                         },

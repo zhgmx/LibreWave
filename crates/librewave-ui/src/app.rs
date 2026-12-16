@@ -142,9 +142,7 @@ struct Shell {
     applications_received: Option<std::time::Instant>,
     application_error: Option<String>,
     application_request_epoch: Option<u64>,
-    application_input: Option<librewave_core::SourceId>,
-    channel_name: Option<gpui::Entity<text_field::TextField>>,
-    assignment_name: Option<gpui::Entity<text_field::TextField>>,
+    channel: Option<applications::ChannelMenu>,
     picked_rule: Option<(String, applications::RuleKind)>,
     installed_applications: applications::Installed,
     meters: Option<librewave_core::MeterFrame>,
@@ -211,9 +209,7 @@ impl Shell {
             applications_received: None,
             application_error: None,
             application_request_epoch: None,
-            application_input: None,
-            channel_name: None,
-            assignment_name: None,
+            channel: None,
             picked_rule: None,
             installed_applications: applications::Installed::NotRead,
             meters: None,
@@ -293,9 +289,7 @@ impl Shell {
         if self.settings_modal.is_some() {
             return;
         }
-        if self.application_input.is_some() {
-            self.close_channel(cx);
-        }
+        self.close_channel(window, cx);
         let modal = SettingsModal {
             focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
@@ -707,10 +701,8 @@ impl Shell {
         let exists = |shell: &Self, source| {
             shell.snapshot.as_ref().is_some_and(|s| s.mixer.profile.source(source).is_some())
         };
-        if self.application_input.is_some_and(|source| !exists(self, source)) {
-            self.application_input = None;
-            self.channel_name = None;
-            self.assignment_name = None;
+        if self.channel.as_ref().is_some_and(|menu| !exists(self, menu.source)) {
+            self.channel = None;
         }
         if let Some(Command::RemoveMixerInput { source, .. }) =
             self.confirmation.as_ref().map(|confirmation| confirmation.command)
@@ -840,9 +832,7 @@ mod tests {
             applications_received: None,
             application_error: None,
             application_request_epoch: None,
-            application_input: None,
-            channel_name: None,
-            assignment_name: None,
+            channel: None,
             picked_rule: None,
             installed_applications: applications::Installed::Ready(vec![
                 librewave_platform_linux::desktop_entries::InstalledApplication {
