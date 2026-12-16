@@ -357,17 +357,16 @@ impl Router {
             && pending.interruption.is_some()
             && !pending.overridden
             && self.default_ready;
-        let members: Vec<_> = pending
+        let writes: Vec<_> = pending
             .members
-            .into_iter()
+            .iter()
             .filter(|m| {
                 self.default_ready
                     && self.targets.get(&m.node) == Some(&pending.desired)
                     && m.present(streams)
             })
+            .map(|m| Write { subject: m.node, value: m.previous.clone() })
             .collect();
-        let writes: Vec<_> =
-            members.iter().map(|m| Write { subject: m.node, value: m.previous.clone() }).collect();
         if writes.is_empty() {
             if retry_assignment {
                 self.remembered.remove(&pending.application);
@@ -386,7 +385,7 @@ impl Router {
                 retry_assignment,
                 reason: reason.into(),
                 desired: pending.desired,
-                members,
+                members: pending.members,
                 deadline: Instant::now() + MOVE_TIMEOUT,
             });
         }
@@ -543,6 +542,30 @@ mod tests {
             assert_eq!(router.targets.get(&1), desktop.as_ref());
             assert_eq!(router.reconcile(&rules, &streams, &sinks(), now), [] as [Write; 0]);
         }
+    }
+
+    #[test]
+    fn overflow_retry_respects_changes_to_members_without_a_reply() {
+        let mut router = router();
+        let streams = [stream(1), stream(2)];
+        let rules = [librewave_core::ApplicationAssignment {
+            application: streams[0].identity,
+            source: SourceId::new(3),
+        }];
+        let now = Instant::now();
+        let writes = router.reconcile(&rules, &streams, &sinks(), now);
+        router.update_target(1, writes[0].value.clone());
+        router.interrupt_move("stream limit");
+        let rollback = router.advance(&streams, &sinks(), now + MOVE_TIMEOUT);
+        assert_eq!(rollback, [Write { subject: 1, value: None }]);
+        let desktop = Some(MetadataValue { type_: None, value: "desktop".into() });
+        router.update_target(2, desktop.clone());
+        router.update_target(1, None);
+        let after = now + MOVE_TIMEOUT + Duration::from_millis(1);
+        router.advance(&streams, &sinks(), after);
+        assert!(!router.move_in_progress());
+        assert_eq!(router.targets.get(&2), desktop.as_ref());
+        assert_eq!(router.reconcile(&rules, &streams, &sinks(), after), [] as [Write; 0]);
     }
 
     #[test]
