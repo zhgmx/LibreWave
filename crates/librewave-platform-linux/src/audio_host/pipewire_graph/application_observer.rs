@@ -88,6 +88,9 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             let listener = node
                 .add_listener_local()
                 .info(move |info| {
+                    if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
+                        return;
+                    }
                     let mut state = observed.borrow_mut();
                     let RegistryState { node_properties, objects, .. } = &mut *state;
                     let Some(node) = objects.get(&id) else {
