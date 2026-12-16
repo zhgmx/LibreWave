@@ -31,7 +31,13 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     }
 
     pub(super) fn observe_applications(&mut self) {
-        let removed = std::mem::take(&mut self.inner.registry_state.borrow_mut().removed_bindings);
+        let removed = {
+            let mut state = self.inner.registry_state.borrow_mut();
+            if !std::mem::take(&mut state.bindings_dirty) {
+                return;
+            }
+            std::mem::take(&mut state.removed_bindings)
+        };
         for id in removed {
             self.application_nodes.remove(&id);
             self.application_clients.remove(&id);
@@ -62,6 +68,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 self.inner.registry.bind::<pw::node::Node, _>(&state.objects[&id])
             };
             let Ok(node) = node else {
+                self.inner.registry_state.borrow_mut().bindings_dirty = true;
                 continue;
             };
             {
@@ -115,6 +122,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 self.inner.registry.bind::<pw::client::Client, _>(&state.objects[&id])
             };
             let Ok(client) = client else {
+                self.inner.registry_state.borrow_mut().bindings_dirty = true;
                 continue;
             };
             let observed = Rc::clone(&self.inner.registry_state);
@@ -180,6 +188,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             self.inner.registry.bind::<pw::metadata::Metadata, _>(&state.objects[object])
         };
         let Ok(metadata) = metadata else {
+            self.inner.registry_state.borrow_mut().bindings_dirty = true;
             return;
         };
         let observed = Rc::clone(&self.inner.registry_state);
@@ -209,6 +218,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             })
             .register();
         let Ok(sequence) = self.inner.core.sync(0) else {
+            self.inner.registry_state.borrow_mut().bindings_dirty = true;
             return;
         };
         let observed = Rc::clone(&self.inner.registry_state);
