@@ -223,7 +223,7 @@ pub(super) enum SystemCycleState {
     Draining,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ProcessTiming {
     pub(super) driver_id: u32,
     pub(super) rate: u32,
@@ -268,11 +268,17 @@ pub(super) trait GraphProcessor: Send + 'static {
     fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cycle {
+    Advance,
+    Duplicate,
+}
+
 #[derive(Clone, Copy)]
 struct CycleValidator {
     expected_driver: u32,
     expected_quantum: NonZeroU32,
-    previous_position: Option<u64>,
+    previous: Option<ProcessTiming>,
 }
 
 impl CycleValidator {
@@ -280,7 +286,7 @@ impl CycleValidator {
         &mut self,
         timing: ProcessTiming,
         processor: &impl GraphProcessor,
-    ) -> Result<(), (ProcessFault, u64)> {
+    ) -> Result<Cycle, (ProcessFault, u64)> {
         if timing.driver_id != self.expected_driver {
             return Err((ProcessFault::DriverChanged, self.expected_driver.into()));
         }
@@ -290,15 +296,25 @@ impl CycleValidator {
         if timing.quantum != self.expected_quantum.get() {
             return Err((ProcessFault::InvalidQuantum, self.expected_quantum.get().into()));
         }
-        if let Some(expected) = self.previous_position
-            && timing.position != expected
-            && (expected.checked_add(u64::from(timing.quantum)) != Some(timing.position)
-                || !processor.can_bridge_gap(timing))
-        {
-            return Err((ProcessFault::PositionDiscontinuity, expected));
+        if let Some(previous) = self.previous {
+            let quantum = u64::from(timing.quantum);
+            let expected = previous
+                .position
+                .checked_add(quantum)
+                .ok_or((ProcessFault::PositionDiscontinuity, previous.position))?;
+            if timing.position != expected {
+                if timing == previous {
+                    return Ok(Cycle::Duplicate);
+                }
+                if expected.checked_add(quantum) != Some(timing.position)
+                    || !processor.can_bridge_gap(timing)
+                {
+                    return Err((ProcessFault::PositionDiscontinuity, expected));
+                }
+            }
         }
-        self.previous_position = timing.position.checked_add(u64::from(timing.quantum));
-        Ok(())
+        self.previous = Some(timing);
+        Ok(Cycle::Advance)
     }
 }
 
@@ -478,11 +494,7 @@ impl<P: GraphProcessor> FilterHandle<P> {
             realtime: UnsafeCell::new(RealtimeState {
                 processor,
                 silent_inputs: vec![0.0; silence_samples].into_boxed_slice(),
-                validator: CycleValidator {
-                    expected_driver,
-                    expected_quantum,
-                    previous_position: None,
-                },
+                validator: CycleValidator { expected_driver, expected_quantum, previous: None },
                 input_trackers: [SystemTracker { observed_word: 0, state: SystemCycleState::Idle };
                     MAX_SOFTWARE_INPUTS],
             }),
@@ -598,7 +610,7 @@ impl<P: GraphProcessor> FilterHandle<P> {
         // access the native buffers. State events run on this control thread.
         let realtime = unsafe { &mut *callbacks.realtime.get() };
         realtime.processor = processor;
-        realtime.validator.previous_position = None;
+        realtime.validator.previous = None;
         for slot in &callbacks.faults.slots {
             slot.fault.store(0, Ordering::Relaxed);
         }
@@ -898,9 +910,10 @@ fn process_cycle<P: GraphProcessor>(
     if quantum == 0 {
         return fail(ProcessFault::InvalidQuantum, 0);
     }
-    if let Err((fault, expected)) = realtime.validator.validate(timing, &realtime.processor) {
-        return fail(fault, expected);
-    }
+    let cycle = match realtime.validator.validate(timing, &realtime.processor) {
+        Ok(cycle) => cycle,
+        Err((fault, expected)) => return fail(fault, expected),
+    };
     // SAFETY: construction fixes the same bounded port count in the shim and callback.
     let pointers = unsafe { slice::from_raw_parts(buffers, port_count) };
     if let Err(error) = validate_buffer_ranges(pointers, quantum as usize) {
@@ -914,8 +927,6 @@ fn process_cycle<P: GraphProcessor>(
     // SAFETY: same checked-range invariant as system_left.
     let system_right = unsafe { slice::from_raw_parts(pointers[1], frames) };
     let system = StereoInput { left: system_left, right: system_right };
-    let link_word = callbacks.link_words[0].load(Ordering::Acquire);
-    let system_state = realtime.input_trackers[0].advance(link_word);
 
     // SAFETY: all six output ranges are non-null, aligned, fully mapped, and
     // non-overlapping with every input and output range.
@@ -930,6 +941,21 @@ fn process_cycle<P: GraphProcessor>(
     let stream_left = unsafe { slice::from_raw_parts_mut(pointers[output_start + 4], frames) };
     // SAFETY: this range was validated as non-overlapping above.
     let stream_right = unsafe { slice::from_raw_parts_mut(pointers[output_start + 5], frames) };
+    if cycle == Cycle::Duplicate {
+        for output in [
+            microphone_left,
+            microphone_right,
+            monitor_left,
+            monitor_right,
+            stream_left,
+            stream_right,
+        ] {
+            output.fill(0.0);
+        }
+        return false;
+    }
+    let link_word = callbacks.link_words[0].load(Ordering::Acquire);
+    let system_state = realtime.input_trackers[0].advance(link_word);
     let empty = StereoInput { left: &[], right: &[] };
     let mut additional = [SoftwareBlock {
         source: librewave_core::SourceId::new(0),
@@ -1403,7 +1429,7 @@ mod tests {
                 validator: CycleValidator {
                     expected_driver: 25,
                     expected_quantum: NonZeroU32::new(4).expect("nonzero"),
-                    previous_position: None,
+                    previous: None,
                 },
                 input_trackers: [SystemTracker { observed_word: 0, state: SystemCycleState::Idle };
                     MAX_SOFTWARE_INPUTS],
@@ -1754,6 +1780,52 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_notification_cannot_advance_audio_or_acknowledge_an_input_edit() {
+        let processed = Arc::new(AtomicU32::new(0));
+        let callbacks = startup_callbacks(&processed, vec![librewave_core::SYSTEM_SOURCE_ID]);
+        let mut samples = [[0.25_f32; 4]; 8];
+        let mut pointers = samples.each_mut().map(|s| s.as_mut_ptr());
+        let mut process = |position, time| {
+            // SAFETY: this test is the sole caller and owns the complete buffer layout.
+            let realtime = unsafe { &mut *callbacks.realtime.get() };
+            process_cycle(
+                &callbacks,
+                realtime,
+                25,
+                1,
+                48_000,
+                position,
+                time,
+                4,
+                pointers.as_mut_ptr(),
+                0,
+            )
+        };
+        assert!(!process(64, 100_000));
+        assert_eq!(processed.load(Ordering::Relaxed), 1);
+        assert!(samples[4..6].iter().flatten().all(|s| s.to_bits() == 0.25_f32.to_bits()));
+        let pending = (1 << 32) | 1;
+        callbacks.active_inputs.requested.store(pending, Ordering::Release);
+        let (faulted, allocations) =
+            crate::audio_host::worker::tests::count_allocations(|| process(64, 100_000));
+        assert!(!faulted);
+        assert_eq!(allocations, 0);
+        assert_eq!(processed.load(Ordering::Relaxed), 1);
+        assert_eq!(callbacks.process_cycles.load(Ordering::Relaxed), 1);
+        assert_eq!(callbacks.active_inputs.applied.load(Ordering::Acquire), 1);
+        assert!(samples[2..].iter().flatten().all(|s| s.to_bits() == 0));
+        assert!(!process(68, 183_333));
+        assert_eq!(processed.load(Ordering::Relaxed), 2);
+        assert_eq!(callbacks.active_inputs.applied.load(Ordering::Acquire), pending);
+        assert!(samples[4..6].iter().flatten().all(|s| s.to_bits() == 0.25_f32.to_bits()));
+        assert!(process(68, 266_666));
+        assert_eq!(
+            callbacks.faults.snapshot().0[0].expect("regression").fault,
+            ProcessFault::PositionDiscontinuity
+        );
+    }
+
+    #[test]
     fn only_an_active_bridge_can_span_one_matching_driver_period() {
         use crate::audio_host::clock_bridge::tests::primed_worker_fixture;
         use crate::audio_host::graph_bridge::ClockBridgeGraphProcessor;
@@ -1765,7 +1837,13 @@ mod tests {
         let mut validator = CycleValidator {
             expected_driver: 25,
             expected_quantum: NonZeroU32::new(256).expect("nonzero"),
-            previous_position: Some(fixture.graph_position),
+            previous: Some(ProcessTiming {
+                driver_id: 25,
+                rate: 48_000,
+                position: fixture.graph_position - 256,
+                monotonic_nsec: fixture.graph_time - 5_333_333,
+                quantum: 256,
+            }),
         };
         let next = ProcessTiming {
             driver_id: 25,
@@ -1797,8 +1875,8 @@ mod tests {
             validator.validate(ProcessTiming { driver_id: 24, ..next }, &processor),
             Err((ProcessFault::DriverChanged, 25))
         );
-        assert_eq!(validator.validate(next, &processor), Ok(()));
-        assert_eq!(validator.previous_position, Some(next.position + 256));
+        assert_eq!(validator.validate(next, &processor), Ok(Cycle::Advance));
+        assert_eq!(validator.previous, Some(next));
     }
 
     #[test]
@@ -1807,7 +1885,7 @@ mod tests {
         let mut validator = CycleValidator {
             expected_driver: 25,
             expected_quantum: NonZeroU32::new(128).expect("nonzero"),
-            previous_position: None,
+            previous: None,
         };
         assert_eq!(
             validator.validate(
@@ -1820,7 +1898,7 @@ mod tests {
                 },
                 &processor
             ),
-            Ok(())
+            Ok(Cycle::Advance)
         );
         assert_eq!(
             validator.validate(
