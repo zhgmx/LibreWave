@@ -151,13 +151,13 @@ impl ChannelMenu {
     fn navigate(
         &mut self,
         rows: &[AppRow],
+        from: Option<ChoiceId>,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) {
         let search = self.search.read(cx).focus.clone();
-        let from_search = search.is_focused(window) || self.focus.is_focused(window);
-        if (!from_search && !self.result_focus.is_focused(window))
+        if (from.is_none() && !search.is_focused(window) && !self.focus.is_focused(window))
             || event.keystroke.modifiers != gpui::Modifiers::none()
         {
             return;
@@ -172,11 +172,7 @@ impl ChannelMenu {
             AppRow::Choice(choice) if choice.enabled => Some((index, choice.identity())),
             _ => None,
         });
-        let current = if from_search {
-            None
-        } else {
-            choices.clone().find(|(_, key)| Some(*key) == self.selected)
-        };
+        let current = from.and_then(|id| choices.clone().find(|(_, key)| *key == id));
         let next = if down {
             choices.find(|(i, _)| current.is_none_or(|(at, _)| *i > at))
         } else {
@@ -444,7 +440,7 @@ impl Shell {
             .track_focus(&channel.focus)
             .capture_key_down(cx.listener(move |this, event, window, cx| {
                 if let Some(menu) = &mut this.channel {
-                    menu.navigate(&keyboard_rows, event, window, cx);
+                    menu.navigate(&keyboard_rows, None, event, window, cx);
                 }
             }))
             .tab_group()
@@ -623,7 +619,14 @@ impl Shell {
                             AppRow::Note(text) => note(text).into_any_element(),
                             AppRow::Choice(choice) => {
                                 let row = this.application_row(choice, source, generation, cx);
-                                row.when(selected == Some(choice.identity()), |row| {
+                                let id = choice.identity();
+                                let keyboard_rows = rows.clone();
+                                row.on_key_down(cx.listener(move |this, event, window, cx| {
+                                    if let Some(menu) = &mut this.channel {
+                                        menu.navigate(&keyboard_rows, Some(id), event, window, cx);
+                                    }
+                                }))
+                                .when(selected == Some(id), |row| {
                                     row.track_focus(&focus).focus(|style| {
                                         style.bg(rgb(RAISED)).border_color(rgb(FOCUS))
                                     })
@@ -708,7 +711,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let ChoiceId { application, assigned_here: assigned } = choice.identity();
-        let (kind, _) = kind_of(application);
+        let (kind, id) = kind_of(application);
         let (section, name, detail, hint) = match &choice.listing {
             Listing::Assigned { name, detail } => {
                 ("assigned", name, detail, "Forget this assignment")
@@ -737,7 +740,10 @@ impl Shell {
             Listing::Installed { .. } => Some(&self.installed_applications.list()[choice.index]),
             _ => self.installed_applications.find(application),
         };
-        let row = identified(&format!("app-{section}-{}", choice.index))
+        let index = choice.index;
+        let row = div()
+            .id(format!("app-{section}-{kind:?}-{}", id.as_str()))
+            .debug_selector(move || format!("app-{section}-{index}"))
             .aria_label(format!("{hint}: {name}"))
             .w_full()
             .h(px(ROW_HEIGHT))
@@ -948,6 +954,37 @@ mod tests {
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
+    fn tab_focus_cannot_follow_a_replacement_assignment(cx: &mut gpui::TestAppContext) {
+        let mut snapshot = Snapshot::empty();
+        let player = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
+        let radio = ApplicationId::Desktop(InputName::try_new("org.test.Radio").expect("id"));
+        for app in [player, radio] {
+            snapshot.mixer.profile = snapshot
+                .mixer
+                .profile
+                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
+                .expect("assignment");
+        }
+        let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
+        let edit = cx.debug_bounds("edit-input-2").expect("edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("tab tab");
+        view.update(cx, |view, cx| {
+            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
+            mixer.profile = mixer.profile.assigned(player, None).expect("external removal");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("app-assigned-0").is_some());
+        assert!(cx.debug_bounds("app-assigned-1").is_none());
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 0));
+        cx.simulate_keystrokes("down enter");
+        view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 1));
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
     fn a_refresh_cannot_turn_a_highlighted_assignment_into_a_removal(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1020,7 +1057,7 @@ mod tests {
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
         assert!(cx.debug_bounds("app-installed-0").is_some());
         assert!(cx.debug_bounds("app-installed-99").is_none());
-        cx.simulate_keystrokes("down down down down down down down down down down");
+        cx.simulate_keystrokes("tab tab down down down down down down down down down");
         let row = cx.debug_bounds("app-installed-9").expect("tenth result revealed");
         let menu = cx.debug_bounds("channel-menu").expect("menu");
         assert!(row.bottom() <= menu.bottom());
