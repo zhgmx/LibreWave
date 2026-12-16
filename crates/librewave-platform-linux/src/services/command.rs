@@ -41,8 +41,9 @@ impl Drop for OwnedChild {
 
 fn exited(child: &Child) -> io::Result<bool> {
     // SAFETY: siginfo_t is a C output structure; zero initializes its scalar
-    // storage. waitid writes within that storage for our live child PID.
+    // storage.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is writable for the whole call and child owns the unreaped PID.
     let result = unsafe {
         libc::waitid(
             libc::P_PID,

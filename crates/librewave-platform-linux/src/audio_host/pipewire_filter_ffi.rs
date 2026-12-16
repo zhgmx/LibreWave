@@ -661,6 +661,7 @@ impl<P: GraphProcessor> Drop for FilterHandle<P> {
             // SAFETY: callbacks still point at the pinned state retained in
             // self. Native destruction quiesces them before self is released.
             let _ = unsafe { lw_pw_filter_disconnect(native.as_ptr()) };
+            // SAFETY: take transferred sole ownership and the callback state is still pinned.
             unsafe { lw_pw_filter_destroy(native.as_ptr()) };
         }
     }
@@ -752,10 +753,10 @@ unsafe extern "C" fn process_callback<P: GraphProcessor>(
     callbacks.callbacks_in_flight.fetch_add(1, Ordering::SeqCst);
     let faulted =
         if callbacks.parked.load(Ordering::SeqCst) || callbacks.failed.load(Ordering::Acquire) {
-            // SAFETY: the shim supplies one pointer per port for this callback.
             let outputs = callbacks.source_ids.len() * 2;
             buffers.is_null()
                 || quantum == 0
+                // SAFETY: the shim supplies one pointer per port for this callback.
                 || unsafe {
                     silence_cycle(
                         slice::from_raw_parts(buffers, outputs + 6),

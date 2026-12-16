@@ -35,9 +35,9 @@ impl ShutdownSignals {
             if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: previous is writable sigaction storage; both pointers
-            // remain live through this call, and signal is SIGINT or SIGTERM.
+            // SAFETY: zero is valid for the fields of this C output structure.
             let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: both structures outlive the call and the handler has static lifetime.
             if unsafe { libc::sigaction(signal, &raw const action, &raw mut previous) } != 0 {
                 return Err(io::Error::last_os_error());
             }

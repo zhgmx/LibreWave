@@ -16,8 +16,8 @@ impl OperationLock {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
         let metadata = file.metadata()?;
-        // SAFETY: geteuid has no arguments or borrowed storage.
         if !metadata.is_dir()
+            // SAFETY: geteuid has no arguments or borrowed storage.
             || metadata.uid() != unsafe { libc::geteuid() }
             || metadata.mode() & 0o022 != 0
         {

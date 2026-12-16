@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
 
       - name: Install Linux build prerequisites
         run: |
@@ -50,6 +52,12 @@ jobs:
           key: ubuntu-24.04
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Check repository contracts
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/check.py ${BASE:+"$BASE..$HEAD"}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
