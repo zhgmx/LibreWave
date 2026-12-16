@@ -67,7 +67,8 @@ trait GraphRuntime {
     fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
         Ok(())
     }
-    fn reconcile_assignments(&mut self, _rules: &[librewave_core::ApplicationAssignment]) {}
+    fn assignments_changed(&mut self);
+    fn reconcile_assignments(&mut self, rules: &[librewave_core::ApplicationAssignment]);
     fn applications(&self) -> librewave_core::ApplicationSnapshot {
         librewave_core::ApplicationSnapshot::Unavailable {
             reason: librewave_core::MixerInactiveReason::AudioHostEngineNotConnected,
@@ -157,6 +158,9 @@ impl GraphRuntime for RealGraphRuntime {
     }
     fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
         self.0.cancel_inputs().map_err(|e| attempt_error("cancel inputs", e))
+    }
+    fn assignments_changed(&mut self) {
+        self.0.assignments_changed();
     }
     fn reconcile_assignments(&mut self, rules: &[librewave_core::ApplicationAssignment]) {
         self.0.reconcile_assignments(rules);
@@ -325,7 +329,7 @@ impl ComposedAudioHost {
             return Err(attempt_error("retry", "endpoint layout changed"));
         }
         self.policy.bridge = self.policy.bridge.with_epoch(epoch);
-        self.profile.clone_from(profile);
+        self.replace_profile(profile.clone());
         Ok(())
     }
 
@@ -632,8 +636,17 @@ impl ComposedAudioHost {
             pending.controls.commit();
         }
         self.layout = pending.layout;
-        self.profile = pending.profile;
+        self.replace_profile(pending.profile);
         Ok(())
+    }
+
+    fn replace_profile(&mut self, profile: MixerProfile) {
+        if self.profile.assignments != profile.assignments
+            && let Some(graph) = self.graph.as_mut()
+        {
+            graph.assignments_changed();
+        }
+        self.profile = profile;
     }
 }
 

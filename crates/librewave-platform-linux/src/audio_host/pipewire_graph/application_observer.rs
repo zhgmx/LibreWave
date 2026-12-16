@@ -15,17 +15,26 @@ pub(super) struct MetadataBinding {
 }
 
 impl<P: GraphProcessor> ActiveGraph<P> {
+    pub(in crate::audio_host) fn assignments_changed(&mut self) {
+        self.checked_assignments_at = None;
+    }
+
     pub(in crate::audio_host) fn reconcile_assignments(
         &mut self,
         rules: &[librewave_core::ApplicationAssignment],
     ) {
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
-            if rules.is_empty() && !state.router.has_remembered_assignments() {
+            if self.checked_assignments_at == Some(state.router.revision)
+                || (rules.is_empty() && !state.router.has_remembered_assignments())
+            {
                 return;
             }
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
-            state.router.reconcile(rules, &streams, &sinks, Instant::now())
+            let writes = state.router.reconcile(rules, &streams, &sinks, Instant::now());
+            self.checked_assignments_at =
+                (!state.router.move_in_progress()).then_some(state.router.revision);
+            writes
         };
         self.write_targets(writes);
     }
@@ -75,6 +84,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 let mut state = self.inner.registry_state.borrow_mut();
                 let properties = state.objects[&id].props.clone().unwrap_or_default();
                 state.node_properties.insert(id, properties);
+                state.router.changed();
             }
             let observed = Rc::clone(&self.inner.registry_state);
             let listener = node
