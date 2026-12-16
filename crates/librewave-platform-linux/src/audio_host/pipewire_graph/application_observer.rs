@@ -126,6 +126,13 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             clients.dedup();
             clients
         };
+        self.application_clients.retain(|id, _| {
+            if clients.binary_search(id).is_ok() {
+                return true;
+            }
+            self.inner.registry_state.borrow_mut().client_properties.remove(id);
+            false
+        });
         for id in clients {
             if self.application_clients.contains_key(&id) {
                 continue;
