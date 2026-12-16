@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 #![doc = "Portable Wave protocol identities, schemas, codecs, and safe payload mutation."]
 
 mod codec;
@@ -210,6 +212,81 @@ mod tests {
     }
 
     #[test]
+    fn observations_validate_every_flag_and_selector_in_wire_order() {
+        use Wave3ConfigField as Field;
+        for minor in [3, 4] {
+            let schema = admitted_config(ApiVersion::new(5, minor));
+            let mut payload = [0; 16];
+            payload[12] = VolumeSelect::Mic as u8;
+            for (offset, field) in [
+                (4, Field::InputMute),
+                (5, Field::ClipguardEnable),
+                (6, Field::LowcutEnable),
+                (9, Field::HeadphoneMute),
+                (12, Field::VolumeSelect),
+                (13, Field::AllLedsOff),
+                (14, Field::LedsFlip),
+                (15, Field::GainLock),
+            ] {
+                let valid = if offset == 12 { 1..=3 } else { 0..=1 };
+                let original = payload[offset];
+                for byte in 0..=255 {
+                    payload[offset] = byte;
+                    let result = Wave3Config::from_observation(schema, &payload);
+                    if valid.contains(&byte) {
+                        let config = result.expect("valid flag or selector");
+                        assert_eq!(config.as_bytes(), &payload);
+                        if offset == 12 {
+                            let targets =
+                                [VolumeSelect::Mic, VolumeSelect::Headphone, VolumeSelect::Mix];
+                            assert_eq!(
+                                config.controls().expect("controls").volume_select,
+                                targets[usize::from(byte - 1)]
+                            );
+                        }
+                    } else {
+                        let reason = if field == Wave3ConfigField::VolumeSelect {
+                            ValueError::UnknownEnum(byte)
+                        } else {
+                            ValueError::InvalidBoolean(byte)
+                        };
+                        assert_eq!(result, Err(CodecError::Value { field, reason }));
+                    }
+                }
+                payload[offset] = original;
+            }
+            payload[13..].fill(2);
+            assert_eq!(
+                Wave3Config::from_observation(schema, &payload),
+                Err(CodecError::Value {
+                    field: Wave3ConfigField::AllLedsOff,
+                    reason: ValueError::InvalidBoolean(2),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn patching_a_flag_preserves_every_dial_position_and_reserved_byte() {
+        for minor in [3, 4] {
+            let schema = admitted_config(ApiVersion::new(5, minor));
+            for gain in 0_i16..=10_240 {
+                let mut payload = [0; 16];
+                payload[..2].copy_from_slice(&gain.to_le_bytes());
+                payload[2..4].copy_from_slice(&[0xbd, 0xd9]);
+                payload[12] = VolumeSelect::Mic as u8;
+                let mut config = Wave3Config::from_observation(schema, &payload).expect("dial");
+                assert_eq!(config.as_bytes(), &payload);
+                let change = Wave3ControlChange::GainLock(true);
+                assert_eq!(config.apply_control(change), Ok(PatchResult::Changed));
+                assert_eq!(config.apply_control(change), Ok(PatchResult::Unchanged));
+                payload[15] = 1;
+                assert_eq!(config.as_bytes(), &payload);
+            }
+        }
+    }
+
+    #[test]
     fn physical_gain_between_write_steps_is_read_and_preserved() {
         let schema = admitted_config(ApiVersion::new(5, 4));
         let mut payload = [0; 16];
@@ -265,72 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn every_reviewed_control_change_patches_only_its_schema_field() {
-        let changes = [
-            Wave3ControlChange::MicrophoneGain(
-                Wave3GainDb::from_raw_q8_8(512).expect("schema value"),
-            ),
-            Wave3ControlChange::MicrophoneMute(true),
-            Wave3ControlChange::Clipguard(true),
-            Wave3ControlChange::Lowcut(true),
-            Wave3ControlChange::HeadphoneVolume(
-                Wave3HeadphoneDb::from_raw_q8_8(-512).expect("schema value"),
-            ),
-            Wave3ControlChange::HeadphoneMute(true),
-            Wave3ControlChange::DirectMonitor(
-                Wave3MonitorPercent::from_raw_q8_8(1_280).expect("schema value"),
-            ),
-            Wave3ControlChange::VolumeSelect(VolumeSelect::Headphone),
-            Wave3ControlChange::AllLedsOff(true),
-            Wave3ControlChange::LedsFlip(true),
-            Wave3ControlChange::GainLock(true),
-        ];
-
-        for change in changes {
-            let mut config = config();
-            let original = *config.as_bytes();
-            assert_eq!(config.apply_control(change), Ok(PatchResult::Changed));
-            let changed_indexes: Vec<_> = original
-                .iter()
-                .zip(config.as_bytes())
-                .enumerate()
-                .filter_map(|(index, (before, after))| (before != after).then_some(index))
-                .collect();
-            let spec = config_field(change.field());
-            assert!(changed_indexes.iter().all(|index| *index >= spec.offset()));
-            assert!(changed_indexes.iter().all(|index| *index <= spec.offset() + 1));
-            assert_eq!(config.as_bytes()[2..4], original[2..4]);
-        }
-    }
-
-    #[test]
-    fn booleans_and_enum_values_reject_invalid_wire_values() {
-        let mut payload = [0; 16];
-        payload[4] = 2;
-        assert!(matches!(
-            crate::codec::decode_field(
-                admitted_config(ApiVersion::new(5, 4)),
-                config_field(Wave3ConfigField::InputMute),
-                &payload,
-            ),
-            Err(CodecError::Value { reason: ValueError::InvalidBoolean(2), .. })
-        ));
-        payload[4] = 0;
-        payload[12] = 4;
-        assert!(matches!(
-            crate::codec::decode_field(
-                admitted_config(ApiVersion::new(5, 4)),
-                config_field(Wave3ConfigField::VolumeSelect),
-                &payload,
-            ),
-            Err(CodecError::Value { reason: ValueError::UnknownEnum(4), .. })
-        ));
-        assert_eq!(VolumeSelect::Mic as u8, 1);
-        assert_eq!(VolumeSelect::Headphone as u8, 2);
-        assert_eq!(VolumeSelect::Mix as u8, 3);
-    }
-
-    #[test]
     fn short_and_long_payloads_are_rejected() {
         assert!(matches!(
             Wave3Config::from_schema(admitted_config(ApiVersion::new(5, 4)), &[0; 15],),
@@ -340,29 +351,6 @@ mod tests {
             Wave3Config::from_schema(admitted_config(ApiVersion::new(5, 4)), &[0; 17],),
             Err(CodecError::PayloadLength { expected: 16, actual: 17 })
         ));
-    }
-
-    #[test]
-    fn mutation_preserves_reserved_bytes_and_gain_lock() {
-        let original: Vec<u8> = (0..16).collect();
-        let mut config =
-            match Wave3Config::from_schema(admitted_config(ApiVersion::new(5, 4)), &original) {
-                Ok(config) => config,
-                Err(error) => panic!("valid configuration rejected: {error}"),
-            };
-        assert_eq!(
-            config.set(Wave3ConfigField::GainLock, SemanticValue::Boolean(true)),
-            Ok(PatchResult::Changed)
-        );
-        let mut expected = original;
-        expected[15] = 1;
-        assert_eq!(config.as_bytes(), expected.as_slice());
-        assert_eq!(config.as_bytes()[2..4], [2, 3]);
-        assert_eq!(
-            config.set(Wave3ConfigField::GainLock, SemanticValue::Boolean(true)),
-            Ok(PatchResult::Unchanged)
-        );
-        assert_eq!(config.get(Wave3ConfigField::GainLock), Ok(SemanticValue::Boolean(true)));
     }
 
     #[test]

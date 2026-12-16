@@ -46,7 +46,7 @@ impl core::fmt::Display for SetupError {
     }
 }
 
-impl std::error::Error for SetupError {}
+impl core::error::Error for SetupError {}
 
 /// Builds the Wave:3 legacy UAC1 version probe.
 #[must_use]

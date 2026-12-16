@@ -1,11 +1,10 @@
 use crate::DeviceIdentity;
+use core::fmt;
+use core::time::Duration;
 use librewave_protocol::{
     ApiVersion, CodecError, Direction, SchemaError, SetupError, SetupPacket, Wave3Config,
-    Wave3ControlState, config_fields, config_schema, decode_version_response, message_transfer,
-    version_probe,
+    Wave3ControlState, config_schema, decode_version_response, message_transfer, version_probe,
 };
-use std::fmt;
-use std::time::Duration;
 
 /// The maximum duration of every reviewed Wave USB control transfer.
 pub const CONTROL_TRANSFER_TIMEOUT: Duration = Duration::from_millis(500);
@@ -52,7 +51,7 @@ impl fmt::Display for TransportError {
     }
 }
 
-impl std::error::Error for TransportError {}
+impl core::error::Error for TransportError {}
 
 /// A schema or setup invariant that prevented session admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,8 +76,8 @@ impl fmt::Display for SessionSchemaError {
     }
 }
 
-impl std::error::Error for SessionSchemaError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for SessionSchemaError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Protocol(error) => Some(error),
             Self::Setup(error) => Some(error),
@@ -117,8 +116,8 @@ impl fmt::Display for SessionError {
     }
 }
 
-impl std::error::Error for SessionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Transport(error) => Some(error),
             Self::Schema(error) => Some(error),
@@ -254,14 +253,8 @@ fn read_config(
         .map_err(|error| SessionError::Schema(SessionSchemaError::Setup(error)))?;
     let mut payload = [0; 16];
     read_exact(transport, setup, &mut payload)?;
-    let config = Wave3Config::from_schema(schema, &payload)
-        .map_err(|error| SessionError::Schema(SessionSchemaError::Configuration(error)))?;
-    for field in config_fields() {
-        config
-            .get(field.field())
-            .map_err(|error| SessionError::Schema(SessionSchemaError::Configuration(error)))?;
-    }
-    Ok(config)
+    Wave3Config::from_observation(schema, &payload)
+        .map_err(|error| SessionError::Schema(SessionSchemaError::Configuration(error)))
 }
 
 fn read_exact(

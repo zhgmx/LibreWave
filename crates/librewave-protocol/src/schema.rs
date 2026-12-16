@@ -153,7 +153,7 @@ impl core::fmt::Display for SchemaError {
     }
 }
 
-impl std::error::Error for SchemaError {}
+impl core::error::Error for SchemaError {}
 
 const WAVE3_API_5_3: ApiVersion = ApiVersion::new(5, 3);
 const WAVE3_API_5_4: ApiVersion = ApiVersion::new(5, 4);

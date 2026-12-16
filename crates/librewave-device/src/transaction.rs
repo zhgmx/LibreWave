@@ -2,12 +2,12 @@ use crate::{
     CONTROL_TRANSFER_TIMEOUT, ReadOnlyTransport, SessionSchemaError, TransportError, Wave3Session,
     Wave3WriteState,
 };
+use core::fmt;
+use core::time::Duration;
 use librewave_protocol::{
     CodecError, Direction, PatchResult, SetupPacket, Wave3Config, Wave3ControlChange,
-    config_fields, config_schema, message_transfer,
+    config_schema, message_transfer,
 };
-use std::fmt;
-use std::time::Duration;
 
 /// One reviewed host-to-device transfer created by an admitted session.
 ///
@@ -97,8 +97,8 @@ impl fmt::Display for TransactionError {
     }
 }
 
-impl std::error::Error for TransactionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for TransactionError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::InvalidChange(error) | Self::InvalidConfiguration { error, .. } => Some(error),
             Self::Schema(error) => Some(error),
@@ -257,14 +257,8 @@ fn read_config(
     check_length(phase, expected, actual)?;
     let schema = config_schema(api)
         .map_err(|error| TransactionError::Schema(SessionSchemaError::Protocol(error)))?;
-    let config = Wave3Config::from_schema(schema, &payload)
-        .map_err(|error| TransactionError::InvalidConfiguration { phase, error })?;
-    for field in config_fields() {
-        config
-            .get(field.field())
-            .map_err(|error| TransactionError::InvalidConfiguration { phase, error })?;
-    }
-    Ok(config)
+    Wave3Config::from_observation(schema, &payload)
+        .map_err(|error| TransactionError::InvalidConfiguration { phase, error })
 }
 
 fn write_exact(
@@ -292,13 +286,13 @@ fn check_length(
     actual: usize,
 ) -> Result<(), TransactionError> {
     match actual.cmp(&expected) {
-        std::cmp::Ordering::Less => {
+        core::cmp::Ordering::Less => {
             Err(TransactionError::ShortTransfer { phase, expected, actual })
         }
-        std::cmp::Ordering::Greater => {
+        core::cmp::Ordering::Greater => {
             Err(TransactionError::LongTransfer { phase, expected, actual })
         }
-        std::cmp::Ordering::Equal => Ok(()),
+        core::cmp::Ordering::Equal => Ok(()),
     }
 }
 

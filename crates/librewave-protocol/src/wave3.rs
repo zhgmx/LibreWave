@@ -315,7 +315,7 @@ pub struct Wave3Config {
 }
 
 impl Wave3Config {
-    /// Decodes a complete configuration baseline for an admitted schema.
+    /// Checks the payload shape only. Use [`Self::from_observation`] for device reads.
     ///
     /// # Errors
     ///
@@ -337,6 +337,21 @@ impl Wave3Config {
         let mut bytes = [0; 16];
         bytes.copy_from_slice(payload);
         Ok(Self { bytes, schema })
+    }
+
+    /// Validates all fields, including LED flags absent from the control view.
+    ///
+    /// # Errors
+    /// Returns a schema or length error, then the first invalid field in wire order.
+    pub fn from_observation(
+        schema: &'static MessageSchema,
+        payload: &[u8],
+    ) -> Result<Self, crate::CodecError> {
+        let config = Self::from_schema(schema, payload)?;
+        for spec in schema.fields() {
+            config.get(spec.field())?;
+        }
+        Ok(config)
     }
 
     #[must_use]

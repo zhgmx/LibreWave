@@ -41,7 +41,7 @@ impl core::fmt::Display for ValueError {
     }
 }
 
-impl std::error::Error for ValueError {}
+impl core::error::Error for ValueError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecError {
@@ -81,7 +81,7 @@ impl core::fmt::Display for CodecError {
     }
 }
 
-impl std::error::Error for CodecError {}
+impl core::error::Error for CodecError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PatchResult {
@@ -239,28 +239,27 @@ pub(crate) fn patch_field(
     }
     validate(&field.codec(), value)
         .map_err(|reason| CodecError::Value { field: field.field(), reason })?;
-    let before = payload.to_owned();
     let bytes = field_slice_mut(field, payload)?;
-    match (field.codec(), value) {
-        (FieldCodec::Boolean, SemanticValue::Boolean(value)) => {
-            bytes[0] = u8::from(value);
+    let replace = |bytes: &mut [u8], encoded: &[u8]| {
+        if bytes == encoded {
+            PatchResult::Unchanged
+        } else {
+            bytes.copy_from_slice(encoded);
+            PatchResult::Changed
         }
+    };
+    Ok(match (field.codec(), value) {
+        (FieldCodec::Boolean, SemanticValue::Boolean(value)) => replace(bytes, &[u8::from(value)]),
         (FieldCodec::SignedFixed { .. }, SemanticValue::FixedPoint { raw, .. }) => {
-            bytes.copy_from_slice(
-                &i16::try_from(raw)
-                    .map_err(|_| CodecError::Value {
-                        field: field.field(),
-                        reason: ValueError::WireRange,
-                    })?
-                    .to_le_bytes(),
-            );
+            let raw = i16::try_from(raw).map_err(|_| CodecError::Value {
+                field: field.field(),
+                reason: ValueError::WireRange,
+            })?;
+            replace(bytes, &raw.to_le_bytes())
         }
-        (FieldCodec::VolumeSelect, SemanticValue::Enum(value)) => {
-            bytes[0] = value;
-        }
+        (FieldCodec::VolumeSelect, SemanticValue::Enum(value)) => replace(bytes, &[value]),
         _ => unreachable!("validated values match their field codec"),
-    }
-    Ok(if before == payload { PatchResult::Unchanged } else { PatchResult::Changed })
+    })
 }
 
 #[cfg(test)]

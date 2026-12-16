@@ -1,6 +1,8 @@
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 //! Portable identity types and admitted sessions for supported Wave hardware.
 
-use std::fmt;
+use core::fmt;
 
 pub use librewave_protocol::{
     ApiVersion, CodecError, DeviceModel, SchemaError, SetupError, SetupPacket,
