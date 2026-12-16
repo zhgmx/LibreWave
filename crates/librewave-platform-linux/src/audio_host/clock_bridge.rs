@@ -63,6 +63,7 @@ pub enum BridgeState {
     Faulted = 11,
     Quiescing = 12,
     Stopped = 13,
+    CaptureWarmup = 14,
 }
 
 impl BridgeState {
@@ -81,6 +82,7 @@ impl BridgeState {
             10 => Self::Active,
             11 => Self::Faulted,
             12 => Self::Quiescing,
+            14 => Self::CaptureWarmup,
             _ => Self::Stopped,
         }
     }
@@ -589,21 +591,28 @@ impl ClockBridgeControl {
         self.shared.attempt_epoch
     }
 
-    /// Starts the capture-first priming sequence.
+    /// Keep the PCM running during endpoint construction without queuing stale audio.
+    pub(super) fn warm_up_capture(&mut self) -> Result<(), BridgeError> {
+        if self.shared.transition(BridgeState::Allocated, BridgeState::CaptureWarmup) {
+            Ok(())
+        } else {
+            Err(BridgeError::State { actual: self.state() })
+        }
+    }
+
+    /// Starts capture FIFO priming when the graph is ready.
     ///
     /// # Errors
     ///
-    /// Returns an error unless the attempt is in `Allocated`.
+    /// Returns an error if priming has already started or the attempt stopped.
     pub fn start_capture(&mut self) -> Result<(), BridgeError> {
-        match self.state() {
-            BridgeState::Allocated => {
-                if self.shared.transition(BridgeState::Allocated, BridgeState::CapturePriming) {
-                    Ok(())
-                } else {
-                    Err(BridgeError::State { actual: self.state() })
-                }
-            }
-            actual => Err(BridgeError::State { actual }),
+        let state = self.state();
+        if matches!(state, BridgeState::Allocated | BridgeState::CaptureWarmup)
+            && self.shared.transition(state, BridgeState::CapturePriming)
+        {
+            Ok(())
+        } else {
+            Err(BridgeError::State { actual: self.state() })
         }
     }
 
@@ -1000,6 +1009,7 @@ pub struct CaptureIngress {
 /// Whether a checked clock sample entered its no-overwrite handoff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObservationPublication {
+    CaptureWarmup,
     Published,
     NotPublishedHandoffFull,
 }
@@ -1109,6 +1119,17 @@ impl CaptureReadBoundary<'_> {
         }
         decode_s24_3le(packed_s24_3le, WAVE3_CAPTURE_CHANNELS, &mut ingress.decode[..frames])
             .map_err(|error| mark_fault(&ingress.shared, BridgeError::Packed(error)))?;
+        if ingress.shared.state() == BridgeState::CaptureWarmup {
+            ingress.last_observation = Some(clock);
+            return Ok(CapturePublishReport {
+                application_start_frame,
+                application_end_frame,
+                hardware_frame_position,
+                frames,
+                fifo_fill_frames: 0,
+                observation_publication: ObservationPublication::CaptureWarmup,
+            });
+        }
         let fifo_step =
             ingress.producer.prepare_push(&ingress.decode[..frames]).map_err(|error| {
                 mark_fault(&ingress.shared, map_push(error, BridgeClockDomain::WaveCapture))
@@ -1124,9 +1145,8 @@ impl CaptureReadBoundary<'_> {
             ObservationPublication::NotPublishedHandoffFull
         };
         ingress.last_observation = Some(clock);
-        // Leave room for capture frames that arrive while the control thread
-        // constructs the graph. The final active-state guard still uses the
-        // full target and its configured range.
+        // Leave room for capture frames that arrive before the first mixer cycle.
+        // The final check still uses the full target and its configured guard.
         if ingress.shared.state() == BridgeState::CapturePriming
             && fill >= ingress.shared.capture_target.saturating_sub(ingress.shared.capture_guard)
         {
@@ -1334,7 +1354,7 @@ impl GraphClockProcessor {
         &self.software_sources
     }
 
-    /// Advances the graph clock while both physical workers are parked.
+    /// Advances the graph clock while capture warms up or the workers are parked.
     ///
     /// `PipeWire` continues to call an active filter while the control owner
     /// checks the final startup guards. No mixer or FIFO work is allowed at
@@ -1353,7 +1373,13 @@ impl GraphClockProcessor {
         }
         let state =
             if state == BridgeState::PrimingCheck { state } else { attempt_state(&self.shared)? };
-        if !matches!(state, BridgeState::Primed | BridgeState::PrimingCheck) {
+        if !matches!(
+            state,
+            BridgeState::CaptureWarmup
+                | BridgeState::CapturePriming
+                | BridgeState::Primed
+                | BridgeState::PrimingCheck
+        ) {
             return Ok(false);
         }
         let clock = observation.clock();
@@ -2163,6 +2189,7 @@ fn attempt_state(shared: &SharedAttempt) -> Result<BridgeState, BridgeError> {
         BridgeState::Active
         | BridgeState::Primed
         | BridgeState::Allocated
+        | BridgeState::CaptureWarmup
         | BridgeState::CapturePriming
         | BridgeState::CaptureFilterDelay
         | BridgeState::CaptureEstimatorPriming
@@ -2270,6 +2297,7 @@ fn graph_delivery(state: BridgeState) -> GraphBoundaryDelivery {
         BridgeState::CaptureEstimatorPriming => GraphBoundaryDelivery::DiscardedEstimatorPriming,
         BridgeState::Active => GraphBoundaryDelivery::Delivered,
         BridgeState::Allocated
+        | BridgeState::CaptureWarmup
         | BridgeState::CapturePriming
         | BridgeState::PlaybackPriming
         | BridgeState::PlaybackFilterDelay
@@ -2291,6 +2319,7 @@ fn playback_delivery(state: BridgeState) -> PlaybackBoundaryDelivery {
         BridgeState::PlaybackStabilizing => PlaybackBoundaryDelivery::SubmittedStabilizing,
         BridgeState::Active => PlaybackBoundaryDelivery::SubmittedActive,
         BridgeState::Allocated
+        | BridgeState::CaptureWarmup
         | BridgeState::CapturePriming
         | BridgeState::CaptureFilterDelay
         | BridgeState::CaptureEstimatorPriming

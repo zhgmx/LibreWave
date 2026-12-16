@@ -150,14 +150,7 @@ impl Daemon {
         let mut state = State::default();
         let mut snapshot = state.snapshot().clone();
         snapshot.mixer = MixerSnapshot::inactive(mixer);
-        snapshot.audio = librewave_core::AudioSnapshot {
-            pipewire: librewave_core::ServiceState::Unavailable {
-                reason: librewave_core::ServiceFailureReason::NotProbed,
-            },
-            wireplumber: librewave_core::ServiceState::Unavailable {
-                reason: librewave_core::ServiceFailureReason::NotProbed,
-            },
-        };
+        snapshot.audio = unprobed_audio();
         ignore_reconciliation_event(state.replace(snapshot, librewave_core::Origin::Recovery));
         Ok(Self {
             inventory,
@@ -301,9 +294,22 @@ impl Daemon {
         {
             return Err(audio_cleanup_error());
         }
+        let starting = !self.audio_session.enabled;
         let mut session = self.audio_session.clone();
         session.enabled = true;
         self.save_audio_session(session)?;
+        if starting && self.service_probe.is_some() {
+            // Takeover restarted WirePlumber after preflight. Discard any
+            // earlier observation so it cannot identify the new graph.
+            self.service_probe = Some(librewave_platform_linux::ServiceProbe::default());
+            self.audio_invocations = HostServiceInvocations::default();
+            self.next_service_probe = Instant::now();
+            let mut snapshot = self.snapshot().clone();
+            snapshot.audio = unprobed_audio();
+            ignore_reconciliation_event(
+                self.state.replace(snapshot, librewave_core::Origin::Recovery),
+            );
+        }
         self.activate_audio(librewave_core::Origin::Client)
     }
 
@@ -1841,5 +1847,16 @@ impl librewave_platform_linux::desktop_defaults::DesktopDefaultStore
         _: &librewave_core::DesktopDefaults,
     ) -> std::io::Result<librewave_core::DesktopDefaults> {
         self.read()
+    }
+}
+
+fn unprobed_audio() -> librewave_core::AudioSnapshot {
+    librewave_core::AudioSnapshot {
+        pipewire: librewave_core::ServiceState::Unavailable {
+            reason: librewave_core::ServiceFailureReason::NotProbed,
+        },
+        wireplumber: librewave_core::ServiceState::Unavailable {
+            reason: librewave_core::ServiceFailureReason::NotProbed,
+        },
     }
 }

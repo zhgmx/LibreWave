@@ -717,7 +717,7 @@ impl AudioHost for ComposedAudioHost {
         let selected = self.alsa.select(candidate)?;
         let pcm = self.alsa.open_capture(candidate, &selected)?;
         let ClockBridgeParts { capture_ingress, graph, playback, mut control, meters } = parts;
-        control.start_capture().map_err(|error| attempt_error("capture priming", error))?;
+        control.warm_up_capture().map_err(|error| attempt_error("capture warmup", error))?;
         let worker = CaptureWorker::start(
             pcm,
             capture_ingress,
@@ -757,7 +757,7 @@ impl AudioHost for ComposedAudioHost {
                 .as_ref()
                 .ok_or_else(|| attempt_error("capture observation", "bridge is absent"))?
                 .state();
-            if state == BridgeState::CaptureFilterDelay && self.capture_frames > 0 {
+            if state == BridgeState::CaptureWarmup && self.capture_frames > 0 {
                 return Ok(CaptureObservation {
                     active: true,
                     frames_consumed: self.capture_frames,
@@ -826,6 +826,11 @@ impl AudioHost for ComposedAudioHost {
                 &self.layout,
             )?);
         }
+        self.control
+            .as_mut()
+            .ok_or_else(|| attempt_error("capture priming", "control is absent"))?
+            .start_capture()
+            .map_err(|error| attempt_error("capture priming", error))?;
         self.wait_for_graph_state("monitor mix queue", |state| {
             state == BridgeState::PlaybackFilterDelay
         })?;
@@ -1130,7 +1135,9 @@ pub(in crate::audio_host) mod tests {
                 return Err(PcmIoError::Disconnected);
             }
             std::thread::sleep(if matches!(self.mode, CaptureMode::Nominal) {
-                Duration::from_micros(21_333)
+                let next =
+                    self.base_time + (u64::from(self.reads) + 1) * 1_024 * 1_000_000_000 / 48_000;
+                Duration::from_nanos(next.saturating_sub(monotonic_nanoseconds()))
             } else {
                 Duration::from_millis(1)
             });
@@ -1186,12 +1193,14 @@ pub(in crate::audio_host) mod tests {
         }
         fn status(&mut self) -> Result<PcmStatusSnapshot, PcmIoError> {
             assert!(matches!(self.mode, CaptureMode::Nominal), "playback must not run");
-            // The private PipeWire driver can run ahead of wall time. Keep
-            // this fake consumer ahead of its FIFO while its status samples
-            // retain the exact 256-frame, 48 kHz synthetic clock.
-            std::thread::sleep(Duration::from_millis(2));
+            // Pace the fake PCM by its own 48 kHz clock. A fixed 2 ms
+            // sleep consumed 256 frames faster than the real graph produced them.
+            if self.status_count == 0 {
+                self.base_time = monotonic_nanoseconds();
+            }
             self.status_count += 1;
             let time = self.base_time + self.status_count * 256 * 1_000_000_000 / 48_000;
+            std::thread::sleep(Duration::from_nanos(time.saturating_sub(monotonic_nanoseconds())));
             Ok(PcmStatusSnapshot {
                 timestamp_seconds: i64::try_from(time / 1_000_000_000).expect("test seconds"),
                 timestamp_nanoseconds: i64::try_from(time % 1_000_000_000).expect("test nanos"),

@@ -42,7 +42,6 @@ struct RegistryState {
     node_names: HashMap<String, u32>,
     node_classes: HashMap<u32, String>,
     ports: Vec<ObservedPort>,
-    port_generation: u64,
     link_inputs: HashMap<u32, u32>,
     input_playback_ports: Vec<[u32; 2]>,
     input_generations: Vec<u64>,
@@ -63,7 +62,6 @@ impl RegistryState {
             node_names: HashMap::new(),
             node_classes: HashMap::new(),
             ports: Vec::new(),
-            port_generation: 0,
             link_inputs: HashMap::new(),
             input_playback_ports: Vec::new(),
             input_generations: Vec::new(),
@@ -131,7 +129,6 @@ impl RegistryState {
                         channel: properties.get(*pw::keys::AUDIO_CHANNEL).map(str::to_owned),
                         format_dsp: properties.get(*pw::keys::FORMAT_DSP).map(str::to_owned),
                     });
-                    self.port_generation = self.port_generation.saturating_add(1);
                 }
             }
         } else if global.type_ == ObjectType::Link
@@ -155,11 +152,7 @@ impl RegistryState {
         self.publish_input_links();
         self.node_names.retain(|_, node_id| *node_id != id);
         self.node_classes.remove(&id);
-        let prior_ports = self.ports.len();
         self.ports.retain(|port| port.id != id && port.node_id != id);
-        if self.ports.len() != prior_ports {
-            self.port_generation = self.port_generation.saturating_add(1);
-        }
     }
 
     fn node_id(&self, name: &str) -> Result<u32, GraphError> {
@@ -270,6 +263,7 @@ pub(super) struct InactiveGraph<P: GraphProcessor> {
     additional_nodes: HashMap<librewave_core::SourceId, pw::node::Node>,
     additional_links: HashMap<librewave_core::SourceId, Vec<pw::link::Link>>,
     input_layout: Option<InputLayout>,
+    port_mode: AdapterPortMode,
     activation: Arc<InputActivation>,
     quantum: NonZeroU32,
     _context: pw::context::ContextRc,
@@ -352,42 +346,29 @@ impl<P: GraphProcessor> InactiveGraph<P> {
             .global_remove(move |id| removed.borrow_mut().remove(id))
             .register();
         roundtrip(&main_loop, &core)?;
-        let system = create_adapter(&core, &endpoints[0], true, quantum)?;
-        let microphone = create_adapter(&core, &endpoints[1], false, quantum)?;
-        let monitor = create_adapter(&core, &endpoints[2], false, quantum)?;
-        let stream = create_adapter(&core, &endpoints[3], false, quantum)?;
+        let system = create_adapter(&core, &endpoints[0], true, quantum, port_mode)?;
+        let microphone = create_adapter(&core, &endpoints[1], false, quantum, port_mode)?;
+        let monitor = create_adapter(&core, &endpoints[2], false, quantum, port_mode)?;
+        let stream = create_adapter(&core, &endpoints[3], false, quantum, port_mode)?;
         let mut additional_nodes = HashMap::new();
         for plan in endpoints.iter().skip(4) {
             let librewave_core::EndpointId::Input { source } = plan.endpoint else {
                 return Err(GraphError::InvalidEndpointContract);
             };
-            additional_nodes.insert(source, create_adapter(&core, plan, false, quantum)?);
+            additional_nodes
+                .insert(source, create_adapter(&core, plan, false, quantum, port_mode)?);
         }
         roundtrip(&main_loop, &core)?;
         roundtrip(&main_loop, &core)?;
-        // WirePlumber can replace adapter ports after the PipeWire round trips.
-        // Bind the permanent graph only after the expected port shape is quiet.
+        // Only one component configures these ports. Once they exist,
+        // unrelated desktop port changes must not delay capture consumption.
         let port_deadline = Instant::now() + Duration::from_secs(2);
-        let mut settled = None;
         loop {
-            let (ports, generation) = {
-                let state = registry_state.borrow();
-                (expected_adapter_ports(&state, endpoints), state.port_generation)
-            };
-            if ports.is_ok()
-                && (matches!(port_mode, AdapterPortMode::SelfConfigured)
-                    || settled.is_some_and(|(prior, since): (u64, Instant)| {
-                        prior == generation && since.elapsed() >= Duration::from_millis(100)
-                    }))
-            {
+            let Err(error) = expected_adapter_ports(&registry_state.borrow(), endpoints) else {
                 break;
-            }
+            };
             if Instant::now() >= port_deadline {
-                return Err(ports.err().unwrap_or(GraphError::PortConfigurationTimeout));
-            }
-            if ports.is_ok() && settled.is_none_or(|(prior, _): (u64, Instant)| prior != generation)
-            {
-                settled = Some((generation, Instant::now()));
+                return Err(error);
             }
             main_loop.loop_().iterate(Timeout::Finite(Duration::from_millis(10)));
         }
@@ -508,6 +489,7 @@ impl<P: GraphProcessor> InactiveGraph<P> {
             additional_nodes,
             additional_links,
             input_layout,
+            port_mode,
             activation,
             quantum,
             _context: context,
@@ -722,6 +704,7 @@ fn create_adapter(
     plan: &EndpointPlan,
     driver: bool,
     quantum: NonZeroU32,
+    port_mode: AdapterPortMode,
 ) -> Result<pw::node::Node, GraphError> {
     let mut properties = pw::properties::properties! {
         *pw::keys::FACTORY_NAME => "support.null-audio-sink",
@@ -742,9 +725,14 @@ fn create_adapter(
         "audio.rate" => "48000",
         *pw::keys::AUDIO_CHANNELS => "2",
         "audio.position" => "[ FL FR ]",
-        "adapter.auto-port-config" => "{ mode = dsp monitor = true }",
         "monitor.passthrough" => "true"
     };
+    // An automatic port set can look complete before WirePlumber starts,
+    // then disappear when policy configures the adapter. Only private graphs
+    // without a session manager need PipeWire to create their own ports.
+    if matches!(port_mode, AdapterPortMode::SelfConfigured) {
+        properties.insert("adapter.auto-port-config", "{ mode = dsp monitor = true }");
+    }
     if plan.direction == PipeWireEndpointDirection::Input {
         properties.insert("monitor.channel-volumes", "true");
     }
@@ -2624,6 +2612,35 @@ context.modules = [
         }
 
         #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; delayed private policy only"]
+        fn private_wireplumber_configures_ports_before_filter_activation() {
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(256, 37);
+            std::thread::scope(|scope| {
+                let policy = scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(350));
+                    server.start_wireplumber()
+                });
+                let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoint plans");
+                let mut graph = InactiveGraph::construct(
+                    REMOTE,
+                    &plans,
+                    NonZeroU32::new(256).expect("quantum"),
+                    AdapterPortMode::WirePlumber,
+                    EngineProcessor::new(1024, Arc::new(ProcessorProof::default())),
+                )
+                .expect("wait for policy ports")
+                .activate()
+                .expect("activate once");
+                assert!(policy.is_finished(), "filter started before policy");
+                let _policy = policy.join().expect("private policy");
+                run_cycles(&mut graph, 128);
+                assert!(!graph.diagnostics().failed, "{:?}", graph.diagnostics().faults);
+                graph.teardown().expect("cleanup");
+            });
+        }
+
+        #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and private PipeWire/WirePlumber runtime tools"]
         #[allow(
             clippy::too_many_lines,
@@ -2943,6 +2960,7 @@ context.modules = [
                 )
                 .expect("create competing private driver");
             roundtrip(&main_loop, &core).expect("publish competing private driver");
+            let _policy = server.start_wireplumber();
             crate::audio_host::attempt::tests::private_composed_attempt(REMOTE);
             drop(desktop_driver);
             roundtrip(&main_loop, &core).expect("remove competing private driver");

@@ -9,7 +9,7 @@ use pipewire as pw;
 use pw::loop_::Timeout;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(super) struct PreparedInputs {
     endpoints: Vec<EndpointPlan>,
@@ -66,21 +66,21 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             if !self.inner.additional_nodes.contains_key(&source) {
                 prepared.nodes.insert(
                     source,
-                    create_adapter(&self.inner.core, plan, false, self.inner.quantum)?,
+                    create_adapter(
+                        &self.inner.core,
+                        plan,
+                        false,
+                        self.inner.quantum,
+                        self.inner.port_mode,
+                    )?,
                 );
             }
         }
         let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
-        let mut settled = (u64::MAX, Instant::now());
         loop {
             self.inner.main_loop.loop_().iterate(Timeout::Finite(LOOP_ITERATION));
             let state = self.inner.registry_state.borrow();
-            if state.port_generation != settled.0 {
-                settled = (state.port_generation, Instant::now());
-            }
-            if expected_adapter_ports(&state, &prepared.endpoints).is_ok()
-                && settled.1.elapsed() >= Duration::from_millis(100)
-            {
+            if expected_adapter_ports(&state, &prepared.endpoints).is_ok() {
                 break;
             }
             if Instant::now() >= deadline {

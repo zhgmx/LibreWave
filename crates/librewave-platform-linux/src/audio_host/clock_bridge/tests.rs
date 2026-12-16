@@ -888,6 +888,24 @@ fn capture_hardware_cannot_trail_completed_application_progress() {
 }
 
 #[test]
+fn capture_warmup_outlasts_fifo_capacity_and_primes_only_with_fresh_frames() {
+    let mut parts = simulation_parts();
+    parts.control.warm_up_capture().expect("warmup");
+    let mut positions = Positions::new();
+    for _ in 0..(2 * SIMULATION_FIFO_CAPACITY / SIMULATION_CAPTURE_PERIOD) {
+        let report = publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.5);
+        assert_eq!(report.observation_publication, ObservationPublication::CaptureWarmup);
+        assert_eq!(report.application_end_frame, positions.capture_hardware);
+    }
+    assert_eq!(parts.graph.capture_consumer.available_frames(), Ok(0));
+    assert!(parts.graph.capture_observation_reader.peek().is_err());
+    parts.control.start_capture().expect("graph streaming");
+    let report = publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
+    assert_eq!(report.fifo_fill_frames, SIMULATION_CAPTURE_PERIOD);
+    assert_eq!(report.observation_publication, ObservationPublication::Published);
+}
+
+#[test]
 fn capture_priming_leaves_fifo_room_for_graph_construction() {
     let mut parts = simulation_parts();
     parts.control.start_capture().expect("start capture");

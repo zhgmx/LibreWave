@@ -84,6 +84,21 @@ impl Drop for Fixture {
 use librewave_core::Command;
 
 #[test]
+fn only_a_new_audio_session_discards_preflight_service_identity() {
+    let fixture = Fixture::new();
+    let mut daemon = fixture.daemon();
+    daemon.service_probe = Some(librewave_platform_linux::ServiceProbe::default());
+    daemon.audio_invocations.wireplumber = Some("preflight".into());
+    Fixture::request(&mut daemon, Command::StartAudio).expect("start");
+    assert!(daemon.audio_invocations.wireplumber.is_none());
+    assert_eq!(daemon.snapshot().audio, super::super::unprobed_audio());
+
+    daemon.audio_invocations.wireplumber = Some("current".into());
+    Fixture::request(&mut daemon, Command::StartAudio).expect("repeat start");
+    assert_eq!(daemon.audio_invocations.wireplumber.as_deref(), Some("current"));
+}
+
+#[test]
 fn start_intent_survives_daemon_restart_and_stop_cancels_it_before_cleanup() {
     let fixture = Fixture::new();
     let mut first = fixture.daemon();

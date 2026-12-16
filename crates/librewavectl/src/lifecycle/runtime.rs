@@ -356,6 +356,11 @@ fn begin(
     )?;
     host.service(SessionOperation::RestartWirePlumber)?;
     wait_services(host)?;
+    // The service can be active before the new policy session is ready.
+    // Wait for its default metadata before starting the bounded capture FIFO.
+    request_kind(host, Command::GetDesktopDefaults, |reply| {
+        matches!(reply, Response::DesktopDefaults { .. })
+    })?;
     request_kind(host, Command::StartAudio, |reply| {
         matches!(reply, Response::AudioStarting { .. })
     })?;

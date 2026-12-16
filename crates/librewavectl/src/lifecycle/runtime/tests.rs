@@ -378,6 +378,7 @@ fn startup_and_partial_default_failures_restore_every_owned_change() {
     for phase in [
         "service StartDaemon",
         "service RestartWirePlumber",
+        "request GetDesktopDefaults",
         "request StartAudio",
         "request SelectDefaults",
         "partial",
