@@ -4,6 +4,7 @@ use librewave_ipc::{
     Response, ResponseEnvelope, decode_request, decode_response, encode_request, encode_response,
     process_request,
 };
+use std::cell::Cell;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -207,11 +208,13 @@ where
     F: FnOnce(Command) -> Result<Response, IpcError>,
     T: FnMut(),
 {
-    let mut client = Connection::new(stream, policy, timeout)?;
+    let mut client = Connection::new(stream, policy, timeout, Instant::now())?;
     let mut handler = Some(handler);
-    while !client
-        .advance(|command| handler.take().expect("one request per connection")(command), tick)?
-    {
+    while !client.advance(
+        |command| handler.take().expect("one request per connection")(command),
+        tick,
+        Instant::now,
+    )? {
         client.transfer.wait(&client.stream)?;
     }
     Ok(())
@@ -228,20 +231,22 @@ impl Connection {
         stream: UnixStream,
         policy: PeerCredentialPolicy,
         timeout: Duration,
+        now: Instant,
     ) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         policy
             .check(peer_credentials(&stream)?)
             .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
-        Ok(Self { stream, transfer: Transfer::new(Frame::Length([0; 4]), timeout), timeout })
+        Ok(Self { stream, transfer: Transfer::new(Frame::Length([0; 4]), now + timeout), timeout })
     }
 
     fn advance(
         &mut self,
         handler: impl FnOnce(Command) -> Result<Response, IpcError>,
         tick: &mut impl FnMut(),
+        now: impl Fn() -> Instant,
     ) -> io::Result<bool> {
-        if !self.transfer.advance(&mut self.stream, tick, Instant::now)? {
+        if !self.transfer.advance(&mut self.stream, tick, &now)? {
             return Ok(false);
         }
         let Frame::Payload(payload) = &self.transfer.frame else {
@@ -255,8 +260,30 @@ impl Connection {
             ),
         };
         let frame = encode_response(&response).map_err(|error| codec_io_error(&error))?;
-        self.transfer = Transfer::new(Frame::Outgoing(frame), self.timeout);
-        self.transfer.advance(&mut self.stream, tick, Instant::now)
+        self.transfer = Transfer::new(Frame::Outgoing(frame), now() + self.timeout);
+        self.transfer.advance(&mut self.stream, tick, now)
+    }
+}
+
+struct SocketClock {
+    started: Instant,
+    daemon_time: Cell<Duration>,
+}
+
+impl SocketClock {
+    fn new() -> Self {
+        Self { started: Instant::now(), daemon_time: Cell::new(Duration::ZERO) }
+    }
+
+    fn now(&self) -> Instant {
+        self.started + self.started.elapsed().saturating_sub(self.daemon_time.get())
+    }
+
+    fn exclude<T>(&self, work: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = work();
+        self.daemon_time.set(self.daemon_time.get() + start.elapsed());
+        result
     }
 }
 
@@ -282,6 +309,11 @@ where
     let listener = bind_private_socket(socket_path)?;
     listener.listener.set_nonblocking(true)?;
     let policy = PeerCredentialPolicy::current_user();
+    let clock = SocketClock::new();
+    let mut handler = |command| clock.exclude(|| handler(command));
+    let mut control_tick = || clock.exclude(&mut control_tick);
+    let mut maintenance_tick = || clock.exclude(&mut maintenance_tick);
+    let mut report_connection_error = |error| clock.exclude(|| report_connection_error(error));
     let mut connections: Vec<Connection> = Vec::with_capacity(MAX_CONNECTIONS);
     let mut descriptors = Vec::with_capacity(MAX_CONNECTIONS + 1);
     while !should_shutdown() {
@@ -293,7 +325,7 @@ where
         }
         descriptors.clear();
         let mut timeout = TICK_INTERVAL;
-        let now = Instant::now();
+        let now = clock.now();
         for connection in &connections {
             timeout = timeout.min(connection.transfer.deadline.saturating_duration_since(now));
             descriptors.push(libc::pollfd {
@@ -315,17 +347,18 @@ where
         let mut events = descriptors.iter().map(|fd| fd.revents != 0);
         connections.retain_mut(|connection| {
             if stopping
-                || (events.next() != Some(true) && Instant::now() < connection.transfer.deadline)
+                || (events.next() != Some(true) && clock.now() < connection.transfer.deadline)
             {
                 return true;
             }
-            let pending = match connection.advance(&mut handler, &mut maintenance_tick) {
-                Ok(complete) => !complete,
-                Err(error) => {
-                    report_connection_error(error);
-                    false
-                }
-            };
+            let pending =
+                match connection.advance(&mut handler, &mut maintenance_tick, || clock.now()) {
+                    Ok(complete) => !complete,
+                    Err(error) => {
+                        report_connection_error(error);
+                        false
+                    }
+                };
             stopping = should_shutdown();
             pending
         });
@@ -353,12 +386,14 @@ where
             }
             Err(error) => return Err(error),
         };
-        let result = Connection::new(stream, policy, FRAME_TIMEOUT).and_then(|mut connection| {
-            if !connection.advance(&mut handler, &mut maintenance_tick)? {
-                connections.push(connection);
-            }
-            Ok(())
-        });
+        let result = Connection::new(stream, policy, FRAME_TIMEOUT, clock.now()).and_then(
+            |mut connection| {
+                if !connection.advance(&mut handler, &mut maintenance_tick, || clock.now())? {
+                    connections.push(connection);
+                }
+                Ok(())
+            },
+        );
         if let Err(error) = result {
             report_connection_error(error);
         }
@@ -395,8 +430,8 @@ struct Transfer {
 }
 
 impl Transfer {
-    fn new(frame: Frame, timeout: Duration) -> Self {
-        Self { frame, offset: 0, deadline: Instant::now() + timeout }
+    fn new(frame: Frame, deadline: Instant) -> Self {
+        Self { frame, offset: 0, deadline }
     }
 
     fn events(&self) -> i16 {
@@ -476,7 +511,7 @@ fn read_frame(
     timeout: Duration,
     tick: &mut impl FnMut(),
 ) -> io::Result<Vec<u8>> {
-    let transfer = Transfer::new(Frame::Length([0; 4]), timeout);
+    let transfer = Transfer::new(Frame::Length([0; 4]), Instant::now() + timeout);
     let Frame::Payload(payload) = transfer.finish(stream, tick)? else {
         unreachable!("a complete incoming frame contains the payload")
     };
@@ -489,7 +524,7 @@ fn write_frame(
     timeout: Duration,
     tick: &mut impl FnMut(),
 ) -> io::Result<()> {
-    Transfer::new(Frame::Outgoing(frame), timeout).finish(stream, tick)?;
+    Transfer::new(Frame::Outgoing(frame), Instant::now() + timeout).finish(stream, tick)?;
     Ok(())
 }
 
@@ -784,7 +819,8 @@ mod tests {
         };
         assert_eq!(result, 0, "{}", io::Error::last_os_error());
         let bytes: Vec<_> = (0..=250_u8).cycle().take(64 * 1024).collect();
-        let mut transfer = Transfer::new(Frame::Outgoing(bytes.clone()), Duration::from_secs(2));
+        let mut transfer =
+            Transfer::new(Frame::Outgoing(bytes.clone()), Instant::now() + Duration::from_secs(2));
         let mut received = vec![0; bytes.len()];
         client.set_read_timeout(Some(Duration::from_secs(1))).expect("read deadline");
         let mut offset = 0;
@@ -801,11 +837,17 @@ mod tests {
         assert_eq!(received, bytes);
     }
 
-    fn dispatch_control_ticks(partial_clients: usize, stop_after: usize) -> Vec<usize> {
-        use std::cell::{Cell, OnceCell, RefCell};
+    fn dispatch_control_ticks(
+        partial_clients: usize,
+        stop_after: usize,
+        first_command_time: Duration,
+    ) -> Vec<usize> {
+        use std::cell::{OnceCell, RefCell};
 
-        let path = std::env::temp_dir()
-            .join(format!("librewave-batch-{}-{partial_clients}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "librewave-batch-{}-{partial_clients}-{stop_after}.sock",
+            std::process::id()
+        ));
         let frame = encode_request(&RequestEnvelope {
             version: PROTOCOL_VERSION,
             request_id: 7,
@@ -820,6 +862,9 @@ mod tests {
         serve_with_tick(
             &path,
             |_| {
+                if dispatched.borrow().is_empty() && !first_command_time.is_zero() {
+                    std::thread::sleep(first_command_time);
+                }
                 dispatched.borrow_mut().push(ticks.get());
                 Ok(Response::Status { snapshot: librewave_core::Snapshot::empty() })
             },
@@ -854,12 +899,17 @@ mod tests {
 
     #[test]
     fn completing_the_last_pending_request_keeps_control_work_before_the_next_accept() {
-        assert_eq!(dispatch_control_ticks(1, 2), [1, 2]);
+        assert_eq!(dispatch_control_ticks(1, 2, Duration::ZERO), [1, 2]);
     }
 
     #[test]
     fn shutdown_skips_other_ready_requests_and_the_queued_client() {
-        assert_eq!(dispatch_control_ticks(2, 1), [2]);
+        assert_eq!(dispatch_control_ticks(2, 1, Duration::ZERO), [2]);
+    }
+
+    #[test]
+    fn a_slow_command_does_not_expire_another_ready_request() {
+        assert_eq!(dispatch_control_ticks(2, 3, Duration::from_millis(300)), [2, 2, 3]);
     }
 
     #[test]
