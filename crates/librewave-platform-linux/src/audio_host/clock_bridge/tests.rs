@@ -906,27 +906,76 @@ fn capture_warmup_outlasts_fifo_capacity_and_primes_only_with_fresh_frames() {
 }
 
 #[test]
-fn capture_priming_leaves_fifo_room_for_graph_construction() {
+fn capture_priming_leaves_room_for_a_full_hardware_buffer() {
     let mut parts = simulation_parts();
     parts.control.start_capture().expect("start capture");
     let mut positions = Positions::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
         assert_eq!(parts.control.state(), BridgeState::CapturePriming);
     }
     publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
     assert_eq!(parts.control.state(), BridgeState::CaptureFilterDelay);
+    let queued = parts.graph.capture_consumer.available_frames().expect("initial capture fill");
     assert_eq!(
-        parts.graph.capture_consumer.available_frames(),
-        Ok(SIMULATION_TARGET_FILL - SIMULATION_STARTUP_GUARD),
+        queued,
+        SIMULATION_TARGET_FILL - SIMULATION_STARTUP_GUARD + SIMULATION_CAPTURE_PERIOD
     );
-
-    for _ in 0..8 {
+    let buffer = usize::try_from(SIMULATION_CAPTURE_BUFFER).expect("capture buffer");
+    for _ in 0..buffer / SIMULATION_CAPTURE_PERIOD {
         publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
     }
     let fill = parts.graph.capture_consumer.available_frames().expect("capture fill");
-    assert_eq!(fill, SIMULATION_TARGET_FILL + SIMULATION_STARTUP_GUARD);
+    assert_eq!(fill, queued + buffer);
     assert!(SIMULATION_FIFO_CAPACITY - fill >= SIMULATION_CAPTURE_PERIOD);
+}
+
+#[test]
+fn capture_periods_do_not_delay_activation_after_both_clocks_are_ready() {
+    let mut parts = simulation_parts();
+    parts.control.start_capture().expect("capture");
+    let mut positions = Positions::new();
+    let mut output = OutputStorage::new();
+    let mut submitter = ExactSubmitter::new(SIMULATION_PLAYBACK_PERIOD);
+    while parts.control.state() == BridgeState::CapturePriming {
+        publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
+    }
+    let mut stabilizing = 0;
+    for cycle in 0..256 {
+        if cycle > 0 && cycle % (SIMULATION_CAPTURE_PERIOD / SIMULATION_PLAYBACK_PERIOD) == 0 {
+            publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
+        }
+        process_graph(
+            &mut parts,
+            &mut positions,
+            SIMULATION_PLAYBACK_PERIOD,
+            GraphInputSignal::unconnected(),
+            &mut output,
+        );
+        if matches!(
+            parts.control.state(),
+            BridgeState::PlaybackFilterDelay
+                | BridgeState::PlaybackEstimatorPriming
+                | BridgeState::PlaybackStabilizing
+        ) {
+            if parts.control.state() == BridgeState::PlaybackStabilizing {
+                stabilizing += 1;
+            }
+            process_playback(
+                &mut parts,
+                &mut positions,
+                &mut submitter,
+                SIMULATION_PLAYBACK_PERIOD,
+            );
+        }
+        if parts.control.progress_priming_check().expect("staged activation") == BridgeState::Primed
+        {
+            parts.control.activate().expect("ready");
+            assert!(stabilizing <= SIMULATION_CAPTURE_PERIOD / SIMULATION_PLAYBACK_PERIOD);
+            return;
+        }
+    }
+    panic!("still waiting for activation after 256 graph callbacks");
 }
 
 #[test]

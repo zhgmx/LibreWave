@@ -493,6 +493,11 @@ impl SharedAttempt {
         }
     }
 
+    fn capture_primed(&self, fill: usize, period: usize) -> bool {
+        let minimum = self.capture_target - self.capture_guard;
+        fill >= self.capture_target || fill.saturating_sub(period) >= minimum
+    }
+
     fn within_startup_guards(&self, capture_fill: usize, playback_fill: usize) -> bool {
         within_guard(capture_fill, self.capture_target, self.capture_guard)
             && within_guard(playback_fill, self.playback_target, self.playback_guard)
@@ -1118,7 +1123,7 @@ impl CaptureReadBoundary<'_> {
         };
         ingress.last_observation = Some(clock);
         if ingress.shared.state() == BridgeState::CapturePriming
-            && fill >= ingress.shared.capture_target.saturating_sub(ingress.shared.capture_guard)
+            && ingress.shared.capture_primed(fill, ingress.maximum_frames)
         {
             let _ = ingress
                 .shared
