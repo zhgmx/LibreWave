@@ -1372,7 +1372,7 @@ fn decode_position(
     if left < 0 || right < 0 || left >= left_limit || right >= right_limit {
         return None;
     }
-    let difference = u32::try_from((right - left + right_limit) % right_limit).ok()?;
+    let difference = u32::try_from((right - left).rem_euclid(right_limit)).ok()?;
     Some(u32::try_from(left).ok()? + left_mod * ((difference * inverse) % right_mod))
 }
 
@@ -1391,6 +1391,15 @@ fn last_os_error() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphone_codes_identify_every_frame_in_a_full_cycle() {
+        for frame in 0..988_027 {
+            let left = i32::try_from(frame % 997).expect("left code");
+            let right = i32::try_from(frame % 991).expect("right code");
+            assert_eq!(decode_position(left, right, 997, 991, 826), Some(frame));
+        }
+    }
 
     struct StartupProcessor(Arc<AtomicU32>, usize);
 
