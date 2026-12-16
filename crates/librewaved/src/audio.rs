@@ -98,6 +98,21 @@ struct RunningAttempt<H> {
     host: H,
 }
 
+impl<H> RunningAttempt<H> {
+    fn matches_audio_device(&self, current: &UsbDeviceCandidate) -> bool {
+        let ([active], [observed]) =
+            (self.candidate.alsa_cards.as_slice(), current.alsa_cards.as_slice())
+        else {
+            return false;
+        };
+        self.candidate.identity == current.identity
+            && self.candidate.topology == current.topology
+            && active.number == observed.number
+            && active.id.is_some()
+            && active.id == observed.id
+    }
+}
+
 type HostFactory<H> = dyn FnMut(ClockAttemptEpoch, &MixerProfile) -> Result<H, LinuxAudioError>;
 
 #[derive(Clone, Copy)]
@@ -288,7 +303,8 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             return None;
         }
         if let Some(attempt) = self.attempt.as_mut() {
-            let same_candidate = candidate == Some(&attempt.candidate);
+            let same_candidate =
+                candidate.is_some_and(|current| attempt.matches_audio_device(current));
             let ready = attempt.lifecycle.state() == LifecycleState::Ready;
             let can_continue = [pipewire, wireplumber].iter().all(|state| {
                 matches!(
