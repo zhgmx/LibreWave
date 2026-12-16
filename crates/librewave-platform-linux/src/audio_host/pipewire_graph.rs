@@ -1710,7 +1710,8 @@ mod tests {
             let player = application_player(&server, Some("librewave.system"));
             let (_, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
             let rules = [ApplicationAssignment { application, source: input }];
-            let mut peers = extra_streams(&graph, "org.librewave.PersistencePlayer");
+            let mut peers =
+                extra_streams(&graph, "org.librewave.PersistencePlayer", applications::MAX_STREAMS);
             let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
             let revision = loop {
                 graph.iterate(LOOP_ITERATION);
@@ -1766,7 +1767,7 @@ mod tests {
             graph.route_application(revision, application, SYSTEM_SOURCE_ID).expect("manual move");
             wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
 
-            let others = extra_streams(&graph, "org.librewave.Other");
+            let others = extra_streams(&graph, "org.librewave.Other", applications::MAX_STREAMS);
             let wait_for_stream_count = |graph: &mut ActiveGraph<LayoutProbe>, count| {
                 let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
                 loop {
@@ -1800,10 +1801,46 @@ mod tests {
             graph.teardown().expect("release graph");
         }
 
-        fn extra_streams(graph: &ActiveGraph<LayoutProbe>, application: &str) -> Vec<TestPeer> {
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; private policy session"]
+        fn private_idle_client_changes_leave_routing_observations_valid() {
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 40);
+            let _policy = server.start_wireplumber();
+            let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoint plans");
+            let mut graph = application_graph(&plans);
+            let peers = extra_streams(&graph, "org.librewave.Ephemeral", 1);
+            wait_application(&mut graph, None);
+            let idle_client = {
+                let id = graph.application_clients.keys().next().expect("observed client");
+                let state = graph.inner.registry_state.borrow();
+                graph
+                    .inner
+                    .registry
+                    .bind::<pw::client::Client, _>(&state.objects[id])
+                    .expect("bind private stream owner")
+            };
+            drop(peers);
+            wait_no_applications(&mut graph);
+
+            let after_close = graph.applications();
+            idle_client.update_properties(
+                pw::properties::properties! { "application.name" => "Inactive" }.as_ref(),
+            );
+            roundtrip(&graph.inner.main_loop, &graph.inner.core)
+                .expect("publish inactive client change");
+            assert_eq!(graph.applications(), after_close);
+            graph.teardown().expect("release private graph");
+        }
+
+        fn extra_streams(
+            graph: &ActiveGraph<LayoutProbe>,
+            application: &str,
+            count: usize,
+        ) -> Vec<TestPeer> {
             let driver = graph.node_ids().expect("graph nodes")[0];
             let mut peers = Vec::new();
-            for i in 0..applications::MAX_STREAMS {
+            for i in 0..count {
                 let mut properties = producer_properties("private.peer");
                 properties.insert("node.name", format!("private.peer.{i}"));
                 properties.insert("media.class", "Stream/Output/Audio");
