@@ -609,3 +609,56 @@ fn physical_recovery_reuses_graph_through_failed_admission_and_stop() {
     assert!(!control.live_graph.get());
     assert!(!audio.needs_tick());
 }
+
+#[test]
+fn losing_the_alsa_summary_keeps_audio_until_the_card_id_disappears() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let fixture = crate::manager::tests::discovery_fixture();
+    let paths = &fixture.paths;
+    let card = paths.sound_cards.join("card7");
+    fs::create_dir(&card).expect("card");
+    symlink(paths.usb_devices.join("1-8.3"), card.join("device")).expect("device link");
+    let proc_card = paths.asound_root.join("card7");
+    fs::create_dir(&proc_card).expect("card details");
+    fs::write(proc_card.join("id"), "Wave3\n").expect("card ID");
+    fs::write(&paths.asound_cards, " 7 [Wave3]: USB-Audio - Elgato Wave:3\n").expect("summary");
+    let discover = || LinuxInventory::new().discover(paths).devices.remove(0);
+    let (mut audio, control) = supervisor();
+    let initial = discover();
+    assert_eq!(initial.alsa_cards[0].name.as_deref(), Some("Elgato Wave:3"));
+    tick(&mut audio, Some(&initial), true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+
+    fs::remove_file(&paths.asound_cards).expect("summary unavailable");
+    let without_name = discover();
+    assert_eq!(without_name.alsa_cards[0].name, None);
+    tick(&mut audio, Some(&without_name), true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    assert!(!control.events.borrow().contains(&"cleanup"));
+    assert_eq!(control.creates.get(), 1);
+
+    fs::remove_file(proc_card.join("id")).expect("lost ID");
+    tick(&mut audio, Some(&discover()), true);
+    assert_eq!(reason(&audio), MixerInactiveReason::AudioAttemptFailed);
+    assert!(control.events.borrow().contains(&"cleanup"));
+}
+
+#[test]
+fn a_renumbered_replaced_or_ambiguous_card_still_stops_the_attempt() {
+    let original = candidate();
+    let mut renumbered = original.clone();
+    renumbered.alsa_cards[0].number += 1;
+    let mut replaced = original.clone();
+    replaced.alsa_cards[0].id = Some("Wave3Alt".into());
+    let mut ambiguous = original.clone();
+    ambiguous.alsa_cards.push(renumbered.alsa_cards[0].clone());
+    for changed in [renumbered, replaced, ambiguous] {
+        let (mut audio, control) = supervisor();
+        tick(&mut audio, Some(&original), true);
+        tick(&mut audio, Some(&changed), true);
+        assert_eq!(reason(&audio), MixerInactiveReason::AudioAttemptFailed);
+        assert!(control.events.borrow().contains(&"cleanup"));
+    }
+}
