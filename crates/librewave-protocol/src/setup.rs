@@ -1,6 +1,5 @@
 use crate::{ApiVersion, Direction, MessageSchema};
 
-/// An eight-byte USB control setup packet, without its data stage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SetupPacket {
     pub request_type: u8,
@@ -48,7 +47,6 @@ impl core::fmt::Display for SetupError {
 
 impl core::error::Error for SetupError {}
 
-/// Builds the Wave:3 legacy UAC1 version probe.
 #[must_use]
 pub const fn version_probe(interface: u8) -> SetupPacket {
     SetupPacket {
@@ -65,10 +63,7 @@ pub const fn decode_version_response(response: [u8; 2]) -> ApiVersion {
     ApiVersion::new(response[0], response[1])
 }
 
-/// Builds a Wave:3 legacy UAC1 transfer for an already admitted message.
-///
 /// # Errors
-///
 /// Returns an error when the direction violates the message access metadata or the payload size
 /// cannot fit USB's 16-bit length field.
 pub fn message_transfer(

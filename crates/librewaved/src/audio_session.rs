@@ -1,4 +1,3 @@
-//! Durable daemon-owned audio intent and default restoration baseline.
 use crate::persistence::{PersistenceError, load_json, save_json};
 use librewave_core::DesktopDefaults;
 use serde::{Deserialize, Serialize};

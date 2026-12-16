@@ -110,7 +110,6 @@ fn acl_restoration_uses_the_pinned_inode_and_exact_mask() {
 fn privileged_helper_bounds_input_and_requires_invoking_credentials() {
     assert!(restore_access_input(&mut &b"not JSON"[..]).is_err());
     assert!(restore_access_input(&mut &vec![b' '; 65_537][..]).is_err());
-    // Ordinary workspace tests have no privilege to restore a real USB ACL.
     if std::env::var_os("PKEXEC_UID").is_none() {
         assert!(restore_access_input(&mut &b"[]"[..]).is_err());
     }

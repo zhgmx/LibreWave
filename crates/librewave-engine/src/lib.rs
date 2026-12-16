@@ -1,5 +1,3 @@
-#![doc = "Portable, bounded realtime mixing for `LibreWave`."]
-
 mod config;
 mod engine;
 mod meter;

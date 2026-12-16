@@ -1,4 +1,3 @@
-//! Control-side mapping from stable product identities to fixed DSP slots.
 use librewave_core::{
     FaderGain, InputName, MixRoute, MixerProfile, SourceControls, SourceId, SourceRole,
 };

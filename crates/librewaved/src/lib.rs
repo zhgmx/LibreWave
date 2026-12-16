@@ -1,5 +1,3 @@
-#![doc = "The `LibreWave` user-session daemon and its composition root."]
-
 mod audio;
 mod audio_session;
 mod control;
@@ -88,10 +86,7 @@ fn service_state(availability: ServiceAvailability) -> ServiceState {
     }
 }
 
-/// Runs the daemon loop on its private user-session socket.
-///
 /// # Errors
-///
 /// Returns the operating-system error when the daemon socket cannot be created or accepted.
 pub fn run(socket_path: impl Into<PathBuf>) -> std::io::Result<()> {
     let socket_path = socket_path.into();
@@ -116,16 +111,12 @@ pub fn run(socket_path: impl Into<PathBuf>) -> std::io::Result<()> {
     }
 }
 
-/// Returns the daemon socket path selected by the environment.
 #[must_use]
 pub fn socket_path() -> PathBuf {
     librewave_platform_linux::ipc::configured_socket_path()
 }
 
-/// Checks the selected profile files without starting a service or opening hardware.
-///
 /// # Errors
-///
 /// Returns the exact profile path and validation error. Pending writes are preserved.
 pub fn check_config() -> Result<(), PersistenceError> {
     let mut root = manager::profile_state_path("mixer-state.json")?;

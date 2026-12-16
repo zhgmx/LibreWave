@@ -37,10 +37,7 @@ use std::time::Duration;
 const STATUS_INTERVAL: Duration = Duration::from_millis(500);
 const TITLEBAR: f32 = 52.;
 
-/// Opens the optional desktop client.
-///
 /// # Errors
-///
 /// Returns an error if no display is available, or if the fonts or window cannot load.
 pub fn run(view: LaunchView) -> Result<(), String> {
     let startup_error = Rc::new(Cell::new(None));
@@ -63,7 +60,6 @@ pub fn run(view: LaunchView) -> Result<(), String> {
                         title: Some("LibreWave".into()),
                         ..Default::default()
                     }),
-                    // The installed desktop entry has this ID and the application icon.
                     app_id: Some("com.zhgmx.LibreWave".to_owned()),
                     ..WindowOptions::default()
                 };
@@ -108,7 +104,6 @@ pub fn run(view: LaunchView) -> Result<(), String> {
     startup_error.take().map_or(Ok(()), Err)
 }
 
-/// The view requested when the native client starts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LaunchView {
     Mixer,
@@ -121,26 +116,18 @@ enum SessionExpectation {
     Stopped,
 }
 
-/// A level that a pointer is dragging. The daemon applies software levels to
-/// the running mixer without saving them. A hardware level stays in the
-/// window. Releasing the pointer commits the last value once.
 struct Preview {
     edit: MixerEdit,
-    /// The value changed since the last preview request.
     dirty: bool,
     sent: Option<std::time::Instant>,
 }
 
-/// A released drag that waits for its commit.
 #[derive(Clone, Copy)]
 struct Release {
     edit: MixerEdit,
-    /// The daemon applied a preview of this drag.
     previewed: bool,
 }
 
-/// A held drag repeats its preview so the daemon does not restore the
-/// saved level while the pointer is still down.
 const PREVIEW_REPEAT: Duration = Duration::from_secs(1);
 
 struct SettingsModal {
@@ -158,7 +145,6 @@ struct Shell {
     application_input: Option<librewave_core::SourceId>,
     channel_name: Option<gpui::Entity<text_field::TextField>>,
     assignment_name: Option<gpui::Entity<text_field::TextField>>,
-    /// A rule identity chosen with the file picker, with the kind it was chosen as.
     picked_rule: Option<(String, applications::RuleKind)>,
     installed_applications: applications::Installed,
     meters: Option<librewave_core::MeterFrame>,
@@ -170,31 +156,17 @@ struct Shell {
     in_flight_fader: Option<MixerEdit>,
     queued_fader: Option<MixerEdit>,
     linked_faders: std::collections::BTreeSet<librewave_core::SourceId>,
-    /// The level control that a pointer drag is moving.
     level_gesture: Option<gesture::LevelControl>,
-    /// The level that the last wheel notches changed, and the travel toward
-    /// the next notch.
     wheel_control: Option<gesture::LevelControl>,
     wheel_travel: f32,
     wheel_at: Option<std::time::Instant>,
-    /// When a wheel event last scrolled the page or the strip row. A scroll
-    /// that passes over a level control keeps scrolling instead of
-    /// changing the level.
     scrolled_at: Option<std::time::Instant>,
-    /// The sideways scroll position of the input strips.
     input_scroll: gpui::ScrollHandle,
-    /// Where the pointer holds the strip scrollbar thumb, during a drag.
     scrollbar_grab: Option<gpui::Pixels>,
-    /// Where the stage glow is drawn in the last frame. The strip edge fades
-    /// match the backdrop that it lights.
     glow_area: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
-    /// Whether the compositor shows any part of the window. Meter reads
-    /// pause while it does not.
     window_visibility: gpui::WindowVisibility,
     visibility_subscription: Option<gpui::Subscription>,
-    /// Reads the daemon state again when the system wakes from sleep.
     wake_subscription: Option<gpui::Subscription>,
-    /// The daemon IPC socket for status, mixer, and device requests.
     socket: std::path::PathBuf,
     poll_in_flight: bool,
     request_epoch: u64,
@@ -210,7 +182,6 @@ struct Shell {
     confirmation: Option<confirm::Confirmation>,
     preview: Option<Preview>,
     release: Option<Release>,
-    /// When the running preview request was sent. One runs at a time.
     preview_in_flight: Option<std::time::Instant>,
 }
 
@@ -285,8 +256,6 @@ impl Shell {
         shell.send(Command::GetStatus, cx);
         let woken = cx.weak_entity();
         shell.wake_subscription = Some(cx.on_system_wake(move |cx| {
-            // Device and audio state can change during sleep. Do not wait
-            // for the next poll.
             let _ = woken.update(cx, |this, cx| {
                 this.poll_status(cx);
                 this.poll_meters(cx);
@@ -351,20 +320,14 @@ impl Shell {
         }
     }
 
-    /// A start, stop, or setup operation is running. Controls are disabled
-    /// only then. A short daemon request leaves them as they are, and `send`
-    /// ignores input until it completes.
     fn busy(&self) -> bool {
         self.lifecycle_pending.is_some()
     }
 
-    /// Sends one request, as [`Self::try_send`] does.
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         self.try_send(command, cx);
     }
 
-    /// Sends one request. Returns whether it was sent: nothing is sent while
-    /// another request runs, or a mixer or device change while Settings is open.
     fn try_send(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
         let command = self.linked_command(command);
         if self.pending
@@ -413,7 +376,6 @@ impl Shell {
                 if let Some(edit) = this.finish_fader(succeeded) {
                     this.send_fader(edit, cx);
                 }
-                // A released drag waits for the previous request.
                 this.pump_preview(cx);
                 cx.notify();
             });
@@ -442,7 +404,6 @@ impl Shell {
 
     fn send_fader(&mut self, edit: impl Into<MixerEdit>, cx: &mut Context<Self>) {
         let edit = edit.into();
-        // A newer edit of the same control replaces a commit that waits.
         if self.release.is_some_and(|release| {
             gesture::edit_control(release.edit) == gesture::edit_control(edit)
         }) {
@@ -459,8 +420,6 @@ impl Shell {
         }
     }
 
-    /// The value a control shows: a dragged value, then a waiting or sent
-    /// edit. `None` means the control shows the daemon state.
     fn shown_edit(&self) -> Option<MixerEdit> {
         self.preview
             .as_ref()
@@ -470,7 +429,6 @@ impl Shell {
             .or(self.in_flight_fader)
     }
 
-    /// Follows a pointer drag on a level control.
     fn preview_fader(&mut self, edit: impl Into<MixerEdit>, cx: &mut Context<Self>) {
         let edit = edit.into();
         if self.settings_modal.is_some() {
@@ -490,7 +448,6 @@ impl Shell {
         self.pump_preview(cx);
     }
 
-    /// Ends a drag. The last value is committed once.
     fn release_preview(&mut self, cx: &mut Context<Self>) {
         if let Some(preview) = self.preview.take() {
             self.release = Some(Release { edit: preview.edit, previewed: preview.sent.is_some() });
@@ -521,10 +478,6 @@ impl Shell {
         Some(Command::PreviewMixer { expected_generation: snapshot.mixer.generation(), level })
     }
 
-    /// Sends the next preview, or the commit after release. One preview
-    /// request is in flight at a time and only the latest value waits.
-    /// Sends the next drag request: a waiting commit first, then a preview.
-    /// One request runs at a time, and none while another request runs.
     fn pump_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview_in_flight.is_some() || self.pending {
             return;
@@ -535,12 +488,9 @@ impl Shell {
                     if self.try_send(command, cx) {
                         self.in_flight_fader = Some(release.edit);
                     } else {
-                        // Settings is open: commit once it closes.
                         self.release = Some(release);
                     }
                 }
-                // The drag ended on the saved value. A last preview of that
-                // value replaces the earlier preview in the running mixer.
                 None if release.previewed => {
                     if let Some(command) = self.preview_command(release.edit) {
                         self.send_preview(command, cx);
@@ -577,7 +527,6 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.preview_in_flight = None;
                 if let Err(error) = result {
-                    // A failed preview ends the drag without a commit.
                     let _ = this.apply_error(&error);
                     this.cancel_level_gesture(cx);
                 }
@@ -597,7 +546,6 @@ impl Shell {
             return false;
         }
         if self.in_flight_fader.is_some() {
-            // One pending user intent. Mouse events never create a request backlog.
             self.queued_fader = Some(edit);
         }
         true
@@ -606,7 +554,6 @@ impl Shell {
     fn finish_fader(&mut self, succeeded: bool) -> Option<MixerEdit> {
         self.in_flight_fader = None;
         let queued = self.queued_fader.take();
-        // Never replay a drag after a stale generation, disconnect or write error.
         succeeded.then_some(queued).flatten()
     }
 
@@ -756,8 +703,6 @@ impl Shell {
 }
 
 impl Shell {
-    /// Closes the Edit input pop-up and drops a removal confirmation when
-    /// their input is gone, for example after a removal elsewhere or a stop.
     fn drop_stale_input_state(&mut self) {
         let exists = |shell: &Self, source| {
             shell.snapshot.as_ref().is_some_and(|s| s.mixer.profile.source(source).is_some())
@@ -899,7 +844,6 @@ mod tests {
             channel_name: None,
             assignment_name: None,
             picked_rule: None,
-            // Tests never read the host's desktop entries.
             installed_applications: applications::Installed::Ready(vec![
                 librewave_platform_linux::desktop_entries::InstalledApplication {
                     id: "org.test.Player".to_owned(),
@@ -929,7 +873,6 @@ mod tests {
             window_visibility: gpui::WindowVisibility::Visible,
             visibility_subscription: None,
             wake_subscription: None,
-            // Tests never reach the session daemon.
             socket: std::env::temp_dir().join("librewave-ui-tests-no-daemon.sock"),
             poll_in_flight: false,
             request_epoch: 0,
@@ -1113,7 +1056,6 @@ mod tests {
                 shell.action_error = Some("Restoration pending: retry Stop.".to_owned());
                 shell
             });
-            // Fractional desktop scales snap edges to device pixels.
             for (scale, width) in [1., 1.25, 1.5]
                 .into_iter()
                 .flat_map(|scale| [1200., 850.].into_iter().map(move |width| (scale, width)))
@@ -1415,7 +1357,6 @@ mod tests {
             fader: FaderGain::MIN,
         };
         shell.pending = true;
-        // An unrelated in-flight request does not acquire a fader backlog.
         assert!(shell.defer_fader(edit));
         assert!(shell.queued_fader.is_none());
         shell.in_flight_fader = Some(edit.into());
@@ -1597,7 +1538,6 @@ mod tests {
     fn a_level_drag_follows_the_pointer_and_ends_on_release(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut shell = shell_with(Snapshot::empty());
-            // An earlier preview is in flight, so the drag sends nothing.
             shell.preview_in_flight = Some(std::time::Instant::now());
             shell
         });
@@ -1607,7 +1547,6 @@ mod tests {
             gesture::LevelControl::Fader(librewave_core::SourceId::new(1), MixTarget::Monitor);
         cx.simulate_mouse_down(top, gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| assert_eq!(view.level_gesture, Some(control)));
-        // The pointer can leave the control and the gesture still follows it.
         let below = gpui::point(fader.center().x, fader.bottom() + gpui::px(200.));
         cx.simulate_mouse_move(below, gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
@@ -1670,7 +1609,6 @@ mod tests {
         assert_eq!(cx.debug_bounds("mixer").expect("mixer").top(), page.top(), "the page stays");
         view.read_with(cx, |view, _| assert_eq!(view.input_scroll.offset().x, px(-120.)));
 
-        // A sideways swipe outside the strips does not scroll the page.
         let output = cx.debug_bounds("output-monitor-level").expect("output level");
         wheel(cx, gpui::point(output.left() - px(40.), output.center().y), -80., 0.);
         assert_eq!(cx.debug_bounds("mixer").expect("mixer").top(), page.top());
@@ -1683,7 +1621,6 @@ mod tests {
         let heading = cx.debug_bounds("edit-input-3").expect("strip heading");
         let requests = view.read_with(cx, |view, _| view.request_epoch);
         wheel(cx, heading.center(), 0., -48.);
-        // The same scroll moves on over a fader: the row keeps scrolling.
         let fader = cx.debug_bounds("fader-3-monitor").expect("fader");
         wheel(cx, fader.center(), 0., -48.);
         view.read_with(cx, |view, _| {
@@ -1700,13 +1637,11 @@ mod tests {
         let (view, cx) = crowded_mixer(cx);
         let fader = cx.debug_bounds("fader-1-monitor").expect("fader");
         let requests = view.read_with(cx, |view, _| view.request_epoch);
-        // One notch up. Tests have no daemon, so the request itself fails.
         wheel(cx, fader.center(), 0., 24.);
         view.read_with(cx, |view, _| {
             assert_eq!(view.input_scroll.offset().x, px(0.), "the strips stay");
             assert_eq!(view.request_epoch, requests.wrapping_add(1), "one level request");
         });
-        // Touchpad travel below one notch sends nothing.
         wheel(cx, fader.center(), 0., 10.);
         view.read_with(cx, |view, _| {
             assert_eq!(view.request_epoch, requests.wrapping_add(1));
@@ -1774,7 +1709,6 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_settings(window, cx)));
         cx.simulate_mouse_up(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
         cx.update(|window, cx| view.update(cx, |view, cx| view.close_settings(window, cx)));
-        // A later click anywhere has no drag to end.
         cx.simulate_mouse_up(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
             assert!(view.level_gesture.is_none());
@@ -1813,17 +1747,14 @@ mod tests {
         };
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut shell = shell_with(Snapshot::empty());
-            // A request runs, so edits wait instead of being sent.
             shell.pending = true;
             shell.in_flight_fader = Some(edit(2, FaderGain::UNITY));
             shell
         });
         view.update(cx, |view, cx| {
             view.release = Some(Release { edit: edit(1, FaderGain::MIN), previewed: true });
-            // An edit of another level keeps the waiting commit.
             view.send_fader(edit(2, FaderGain::MAX), cx);
             assert!(view.release.is_some());
-            // A wheel notch or key on the same level replaces it.
             view.send_fader(edit(1, FaderGain::MAX), cx);
             assert!(view.release.is_none());
             assert_eq!(view.queued_fader, Some(edit(1, FaderGain::MAX)));
@@ -1835,7 +1766,6 @@ mod tests {
     fn a_failed_preview_ends_the_level_drag(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
         let fader = cx.debug_bounds("fader-1-monitor").expect("Microphone Monitor fader");
-        // Tests have no daemon, so the first preview request fails.
         cx.simulate_mouse_down(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
             assert_eq!(view.level_gesture, None);
@@ -1924,14 +1854,11 @@ mod tests {
         let mixer = cx.debug_bounds("mixer").expect("mixer bounds");
         assert!(stage.size.width > px(0.) && stage.size.height > px(0.));
         assert!(cx.debug_bounds("device-panel").is_some());
-        // The stage and the mixer never overlap in either layout.
         assert!(mixer.left() >= stage.right() || mixer.top() >= stage.bottom());
-        // Only a small handle at the top of a strip starts a channel drag.
         let handle = cx.debug_bounds("drag-channel-1").expect("drag handle");
         let fader = cx.debug_bounds("fader-1-monitor").expect("fader");
         assert!(handle.size.height <= px(16.) && handle.size.width <= px(48.));
         assert!(handle.bottom() < fader.top());
-        // Each input has a fader for each mix.
         assert!(cx.debug_bounds("add-input").is_some());
         for fader in ["fader-1-monitor", "fader-1-stream", "fader-2-monitor", "fader-2-stream"] {
             assert!(cx.debug_bounds(fader).is_some(), "{fader} is missing");
@@ -2036,7 +1963,6 @@ mod tests {
         let settings = cx.debug_bounds("settings").expect("settings bounds");
         cx.simulate_click(settings.center(), gpui::Modifiers::none());
         assert!(view.read_with(cx, |view, _| view.settings_modal.is_some()));
-        // This point is outside the modal, over the device stage.
         cx.simulate_click(gpui::point(px(70.), px(180.)), gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
             assert!(view.settings_modal.is_none());

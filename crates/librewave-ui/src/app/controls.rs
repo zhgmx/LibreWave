@@ -1,4 +1,3 @@
-//! Shared controls. Each one has visible hover, focus, and disabled states.
 use super::Shell;
 use super::theme::{
     BACKGROUND, BODY, BODY_LINE, CAPTION, CAPTION_LINE, CONTROL, DANGER, FAINT, FOCUS, ICON_SMALL,
@@ -17,7 +16,6 @@ pub(super) enum Tone {
     Primary,
     Secondary,
     Quiet,
-    /// Confirms a change that cannot be undone.
     Danger,
 }
 
@@ -25,7 +23,6 @@ pub(super) fn icon(name: &'static str, color: u32, extent: f32) -> Svg {
     svg().path(name).size(px(extent)).flex_shrink_0().text_color(rgb(color))
 }
 
-/// A small uppercase heading for a group of controls.
 pub(super) fn label(text: &str) -> Div {
     div()
         .text_size(px(LABEL))
@@ -43,12 +40,10 @@ pub(super) fn caption(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// Fixed-width digits keep a changing level from moving its neighbors.
 pub(super) fn tabular() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
 }
 
-/// A surface that is set apart by its fill, not by an outline.
 pub(super) fn card() -> Div {
     div().rounded(px(RADIUS_CARD)).bg(rgb(PANEL))
 }
@@ -57,7 +52,6 @@ pub(super) fn dot(color: u32) -> Div {
     div().size(px(8.)).flex_shrink_0().rounded_full().bg(rgb(color))
 }
 
-/// A square tile that carries one icon, tinted with the icon color.
 pub(super) fn icon_tile(name: &'static str, color: u32, extent: f32) -> Div {
     div()
         .size(px(extent))
@@ -89,7 +83,6 @@ impl Render for Tip {
     }
 }
 
-/// Names an icon-only control when the pointer rests on it.
 pub(super) fn tip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
@@ -97,8 +90,6 @@ pub(super) fn tip(
     move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
-/// Adds pointer and keyboard activation to a focusable control. Assistive
-/// technology sees it as a button.
 pub(super) fn activate(
     control: Stateful<Div>,
     enabled: bool,
@@ -115,8 +106,6 @@ pub(super) fn activate(
         .cursor_pointer()
         .active(|style| style.opacity(0.8))
         .focus_visible(|style| style.border_color(rgb(FOCUS)))
-        // Enter and Space act on key-down below. GPUI also turns their key-up
-        // into a click, which must not run the action a second time.
         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
             if !event.is_keyboard() {
                 click(this, window, cx);
@@ -125,7 +114,6 @@ pub(super) fn activate(
         .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 cx.stop_propagation();
-                // A held key repeats. One press is one activation.
                 if !event.is_held {
                     action(this, window, cx);
                 }
@@ -138,7 +126,6 @@ pub(super) fn identified(id: &str) -> Stateful<Div> {
     div().id(id.to_owned()).debug_selector(move || selector)
 }
 
-/// The fill, ink, and hover fill of a button tone.
 const fn tone_colors(tone: Tone) -> (Option<u32>, u32, u32) {
     match tone {
         Tone::Primary => (Some(INK), BACKGROUND, 0x00FF_FFFF),
@@ -148,7 +135,6 @@ const fn tone_colors(tone: Tone) -> (Option<u32>, u32, u32) {
     }
 }
 
-/// An empty button surface. The transparent outline only shows keyboard focus.
 pub(super) fn button_face(id: &str, tone: Tone) -> Stateful<Div> {
     let (fill, ink, hover) = tone_colors(tone);
     identified(id)
@@ -186,7 +172,6 @@ pub(super) fn action_button(
     )
 }
 
-/// A button with a leading icon.
 pub(super) fn labeled_icon_button(
     id: &str,
     glyph: &'static str,
@@ -208,7 +193,6 @@ pub(super) fn labeled_icon_button(
     )
 }
 
-/// A square button that shows only an icon. `hint` names it on hover.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn icon_button(
     id: &str,

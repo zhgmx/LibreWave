@@ -1,18 +1,12 @@
-//! Portable relative clock-rate estimation from checked frame/time observations.
-
 use crate::RateMatchRatioBounds;
 use std::fmt;
 use std::num::NonZeroU64;
 
-/// A nonzero identity for one attempt whose clock history is continuous.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ClockAttemptEpoch(NonZeroU64);
 
 impl ClockAttemptEpoch {
-    /// Constructs a nonzero attempt epoch.
-    ///
     /// # Errors
-    ///
     /// Returns an error when `value` is zero.
     pub const fn try_new(value: u64) -> Result<Self, ClockAttemptEpochError> {
         match NonZeroU64::new(value) {
@@ -27,7 +21,6 @@ impl ClockAttemptEpoch {
     }
 }
 
-/// Why an attempt epoch was rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockAttemptEpochError {
     Zero,
@@ -41,7 +34,6 @@ impl fmt::Display for ClockAttemptEpochError {
 
 impl std::error::Error for ClockAttemptEpochError {}
 
-/// A checked integer frame position in one clock domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ClockFramePosition(u64);
 
@@ -65,7 +57,6 @@ impl ClockFramePosition {
     }
 }
 
-/// Nanoseconds from an externally observed monotonic clock.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MonotonicNanoseconds(u64);
 
@@ -81,7 +72,6 @@ impl MonotonicNanoseconds {
     }
 }
 
-/// One frame position and timestamp from one continuous attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockObservation {
     epoch: ClockAttemptEpoch,
@@ -115,7 +105,6 @@ impl ClockObservation {
     }
 }
 
-/// Caller-selected positive evidence bounds for one clock domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockDeltaBounds {
     minimum_frames: u64,
@@ -125,13 +114,7 @@ pub struct ClockDeltaBounds {
 }
 
 impl ClockDeltaBounds {
-    /// Constructs frame/time evidence bounds without assuming a fixed quantum.
-    ///
-    /// Every positive delta up to the configured maximum is accepted. A delta
-    /// below either minimum is valid priming evidence.
-    ///
     /// # Errors
-    ///
     /// Returns an error for zero or unordered bounds.
     pub const fn try_new(
         minimum_frames: u64,
@@ -175,7 +158,6 @@ impl ClockDeltaBounds {
     }
 }
 
-/// Caller-selected policy for one output-rate/input-rate estimator.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClockRateEstimatorConfig {
     input: ClockDeltaBounds,
@@ -202,7 +184,6 @@ impl ClockRateEstimatorConfig {
         }
     }
 
-    /// Accumulate longer measurements after the first valid rate is available.
     #[must_use]
     pub const fn with_running_minimum(mut self, nanoseconds: u64) -> Self {
         self.running_minimum_ns = nanoseconds;
@@ -230,7 +211,6 @@ impl ClockRateEstimatorConfig {
     }
 }
 
-/// Why estimator policy could not be constructed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockRateEstimatorConfigError {
     InvalidFrameDeltaBounds { minimum: u64, maximum: u64 },
@@ -254,14 +234,12 @@ impl fmt::Display for ClockRateEstimatorConfigError {
 
 impl std::error::Error for ClockRateEstimatorConfigError {}
 
-/// Input or output side of a relative-rate estimate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockRateSide {
     Input,
     Output,
 }
 
-/// The candidate estimator state after one accepted observation pair.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClockRateEstimate {
     Priming,
@@ -278,7 +256,6 @@ impl ClockRateEstimate {
     }
 }
 
-/// Why an observation pair could not extend one continuous rate history.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClockRateEstimatorError {
     CrossClockEpoch {
@@ -350,7 +327,6 @@ struct ObservationPair {
     output: ClockObservation,
 }
 
-/// Transactional estimator for `output_rate / input_rate`.
 #[derive(Clone, Debug)]
 pub struct ClockRateEstimator {
     config: ClockRateEstimatorConfig,
@@ -371,14 +347,7 @@ impl ClockRateEstimator {
         self.config
     }
 
-    /// Previews one observation pair without changing committed history.
-    ///
-    /// The estimator calculates `output_rate / input_rate`. A positive delta
-    /// below a configured minimum is committed priming evidence. Fixed block
-    /// size and scheduling policy remain outside this portable estimator.
-    ///
     /// # Errors
-    ///
     /// Returns an error for an epoch mismatch, repeated or regressing values,
     /// excessive delta/skew, checked-product failure, non-finite ratio, or a
     /// ratio outside caller policy. History remains unchanged.
@@ -477,7 +446,6 @@ impl ClockRateEstimator {
         })
     }
 
-    /// Clears all observation and ratio history.
     pub fn reset(&mut self) {
         self.epoch = None;
         self.anchor = None;
@@ -507,7 +475,6 @@ impl ClockRateEstimator {
     }
 }
 
-/// A borrow-scoped estimator candidate that can be committed once.
 pub struct ClockRateEstimatorStep<'a> {
     estimator: &'a mut ClockRateEstimator,
     epoch: ClockAttemptEpoch,
@@ -528,7 +495,6 @@ impl ClockRateEstimatorStep<'_> {
         self.estimate.ratio()
     }
 
-    /// Commits this candidate to the exact estimator it borrowed.
     pub fn commit(self) {
         self.estimator.epoch = Some(self.epoch);
         self.estimator.anchor = Some(self.anchor);

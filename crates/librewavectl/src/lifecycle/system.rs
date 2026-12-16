@@ -257,8 +257,6 @@ impl UdevSystem for ProductionUdev {
         self.validate(path)?;
         let expected_hash =
             crate::lifecycle::hash::bytes(Wave3AudioPolicy::new().render_udev().as_bytes());
-        // The check and removal run in one fixed privileged process. User input
-        // cannot select the destination, expected content, or command.
         let status = Command::new("/usr/bin/pkexec")
             .args([
                 "/bin/sh",

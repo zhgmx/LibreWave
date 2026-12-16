@@ -1,9 +1,3 @@
-//! The saved microphone and headphone levels of each device.
-//!
-//! ALSA writes stale card volumes when a Wave:3 card appears after a replug
-//! or a boot. The daemon saves the last levels it read and writes them back
-//! on the first admission of a new USB connection. A daemon restart keeps the
-//! connection, so it writes nothing and keeps any change made meanwhile.
 use crate::control;
 use crate::persistence::{PersistenceError, load_json, save_json};
 use librewave_core::{FixedPointValue, Wave3ConfigSnapshot, Wave3Control};
@@ -15,12 +9,9 @@ use std::path::PathBuf;
 
 const LEVEL_STATE_SCHEMA: u16 = 1;
 
-/// The levels of one device and the USB connection they were read on.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeviceLevels {
-    /// From [`usb_connection_id`]. `None` when it could not be read; such
-    /// levels are written back on every admission.
     pub(crate) connection: Option<String>,
     pub(crate) input_gain: FixedPointValue,
     pub(crate) microphone_mute: bool,
@@ -39,13 +30,10 @@ impl DeviceLevels {
         }
     }
 
-    /// Whether these levels belong to an earlier connection, so ALSA may have
-    /// overwritten them since.
     pub(crate) fn due_on(&self, connection: Option<&String>) -> bool {
         self.connection.is_none() || connection.is_none() || self.connection.as_ref() != connection
     }
 
-    /// Takes a level that a client wrote while the restore waited.
     pub(crate) fn update(&mut self, control: Wave3Control) {
         match control {
             Wave3Control::InputGain(value) => self.input_gain = value,
@@ -56,9 +44,6 @@ impl DeviceLevels {
         }
     }
 
-    /// The writes that put these levels back on `observed`. A level that is
-    /// already right is left alone. A gain or headphone level is written at
-    /// the nearest 0.5 dB step, because the dial can set one between steps.
     pub(crate) fn controls_for(&self, observed: &Wave3ConfigSnapshot) -> Vec<Wave3Control> {
         [
             (observed.input_gain != self.input_gain)
@@ -87,7 +72,6 @@ impl DeviceLevels {
     }
 }
 
-/// Rounds a Q8.8 level to the nearest 0.5 dB write step (raw multiple of 128).
 fn nearest_step(value: FixedPointValue) -> FixedPointValue {
     if value.fractional_bits != 8 {
         return value;
@@ -168,14 +152,10 @@ impl LevelStore for MemoryLevelStore {
     }
 }
 
-/// Holds the ALSA level controls locked until it is dropped.
 pub(crate) type LevelLock = Box<dyn std::any::Any>;
 
-/// The host side of the level restore.
 pub(crate) trait LevelHost {
-    /// Names the current USB connection of the device, when it can be read.
     fn connection_id(&mut self, candidate: &UsbDeviceCandidate) -> Option<String>;
-    /// Locks the device's ALSA level controls against other ALSA writers.
     fn lock_levels(&mut self, candidate: &UsbDeviceCandidate) -> Result<LevelLock, String>;
 }
 
@@ -197,7 +177,6 @@ impl LevelHost for LinuxLevelHost {
     }
 }
 
-/// A daemon without host audio: it names no connection and locks nothing.
 pub(crate) struct NoLevelHost;
 
 impl LevelHost for NoLevelHost {
@@ -238,7 +217,7 @@ mod tests {
     fn every_changed_level_is_put_back_at_the_nearest_step() {
         let alsa = config();
         let mut saved = DeviceLevels::read(Some("a".into()), &alsa);
-        saved.input_gain = level(4726); // 18.46 dB, set with the dial.
+        saved.input_gain = level(4726);
         saved.microphone_mute = true;
         saved.headphone_level = level(-1536);
         saved.headphone_mute = true;
@@ -251,7 +230,6 @@ mod tests {
                 Wave3Control::HeadphoneMute(true),
             ]
         );
-        // An unmute is put back too.
         let mut muted = alsa.clone();
         muted.input_mute = true;
         assert_eq!(

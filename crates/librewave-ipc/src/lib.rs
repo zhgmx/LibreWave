@@ -1,153 +1,113 @@
-#![doc = "Portable versioned messages and codecs for `LibreWave` IPC."]
-
 use librewave_core::{
     Command, DeviceId, DeviceSnapshot, MixerGeneration, MixerSnapshot, Snapshot, SourceId,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The current local request/response protocol version.
 pub const PROTOCOL_VERSION: u16 = 13;
-/// The maximum encoded JSON payload accepted by the local protocol.
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
-/// One framed request sent by a client.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestEnvelope {
-    /// The protocol version selected by the client.
     pub version: u16,
-    /// A client-local request identifier.
     pub request_id: u64,
-    /// The command for the daemon.
     pub command: Command,
 }
 
-/// The successful payload returned by the daemon.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum Response {
-    /// Active application groups and observed route progress.
     Applications { applications: librewave_core::ApplicationSnapshot },
-    /// The complete current daemon snapshot.
     Status { snapshot: Snapshot },
-    /// The devices in the complete current daemon snapshot.
     Devices { devices: Vec<DeviceSnapshot> },
-    /// The refresh completed and a new snapshot is available.
     Refreshed { snapshot: Snapshot },
-    /// One device snapshot from the daemon's retained connection and admission state.
     DeviceInspection { device: DeviceSnapshot },
-    /// The retained device snapshot after a verified semantic hardware control request.
     ControlChanged { device: DeviceSnapshot },
-    /// The complete current portable mixer snapshot.
     Mixer { mixer: MixerSnapshot },
-    /// Transient software meters, separate from control generations.
     Meters { meters: librewave_core::MeterSnapshot },
-    /// The mixer snapshot after an accepted route request.
     MixerChanged { mixer: MixerSnapshot },
-    /// Audio start was accepted. Readiness is reported by the mixer snapshot.
     AudioStarting { mixer: MixerSnapshot },
-    /// All audio resources were released and automatic recovery was disabled.
     AudioStopped { mixer: MixerSnapshot },
-    /// Exact device access and read-only schema admission succeeded.
     AudioAccessChecked,
-    /// Product node names observed in the desktop graph, including internal nodes.
     AudioEndpoints { names: Vec<String> },
-    /// The configured and effective desktop defaults.
     DesktopDefaults { defaults: librewave_core::DesktopDefaults },
 }
 
-/// A framed response sent by the daemon.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseEnvelope {
-    /// The protocol version used by the daemon.
     pub version: u16,
-    /// The request identifier being answered.
     pub request_id: u64,
-    /// Exactly one successful result or error.
     pub result: Result<Response, IpcError>,
 }
 
 impl ResponseEnvelope {
-    /// Creates a successful response envelope.
     #[must_use]
     pub fn success(request_id: u64, response: Response) -> Self {
         Self { version: PROTOCOL_VERSION, request_id, result: Ok(response) }
     }
 
-    /// Creates a failed response envelope.
     #[must_use]
     pub fn failure(request_id: u64, error: IpcError) -> Self {
         Self { version: PROTOCOL_VERSION, request_id, result: Err(error) }
     }
 }
 
-/// Stable categories for daemon-side IPC failures.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum IpcErrorKind {
-    /// The peer requested a protocol version this daemon does not implement.
-    VersionMismatch { expected: u16, actual: u16 },
-    /// The peer credentials do not satisfy the local-user policy.
+    VersionMismatch {
+        expected: u16,
+        actual: u16,
+    },
     PermissionDenied,
-    /// The request envelope was structurally invalid.
     InvalidRequest,
-    /// The daemon could not complete the requested operation.
     Internal,
-    /// The requested logical device is not in the current inventory.
-    DeviceNotFound { id: DeviceId },
-    /// The client's device baseline is older than the daemon's observation.
+    DeviceNotFound {
+        id: DeviceId,
+    },
     StaleDeviceGeneration {
         expected: librewave_core::DeviceGeneration,
         actual: librewave_core::DeviceGeneration,
     },
-    /// The hardware generation cannot advance further.
     DeviceGenerationExhausted,
-    /// The physical baseline changed outside the daemon before a write.
     StaleDeviceBaseline,
-    /// The semantic control value is outside its reviewed schema.
     InvalidControl,
-    /// The daemon does not currently permit hardware writes.
-    DeviceWriteLocked { reason: librewave_core::DeviceWriteLockReason },
-    /// The device disconnected during the request.
-    DeviceDisconnected { id: DeviceId },
-    /// The daemon could not persist desired state before the write.
+    DeviceWriteLocked {
+        reason: librewave_core::DeviceWriteLockReason,
+    },
+    DeviceDisconnected {
+        id: DeviceId,
+    },
     Persistence,
-    /// Desired-state intent or crash durability is unresolved.
     PersistenceAmbiguous,
-    /// The reviewed transaction failed.
     TransactionFailed,
-    /// The requested logical mixer source is not in the current product profile.
-    MixerSourceNotFound { id: SourceId },
-    /// The client's mixer baseline is older than the daemon's desired state.
-    StaleMixerGeneration { expected: MixerGeneration, actual: MixerGeneration },
-    /// The mixer generation cannot advance beyond its integer range.
+    MixerSourceNotFound {
+        id: SourceId,
+    },
+    StaleMixerGeneration {
+        expected: MixerGeneration,
+        actual: MixerGeneration,
+    },
     MixerGenerationExhausted,
-    /// The mixer profile could not be replaced before rename.
     MixerPersistence,
-    /// The mixer profile was renamed, but directory-sync durability is ambiguous.
     MixerPersistenceAmbiguous,
-    /// Audio cleanup failed. The owner remains retained and cannot be replaced.
     AudioCleanupPending,
-    /// Audio must be ready before desktop defaults can be selected.
     AudioNotReady,
-    /// Exact read-only admission or USB access failed before takeover.
-    AudioAccess { error: librewave_core::AdmissionError },
+    AudioAccess {
+        error: librewave_core::AdmissionError,
+    },
 }
 
-/// An explicit error returned over the local interface.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IpcError {
-    /// The stable failure category.
     pub kind: IpcErrorKind,
-    /// A short diagnostic intended for humans.
     pub message: String,
 }
 
 impl IpcError {
-    /// Creates a protocol-version failure.
     #[must_use]
     pub fn version_mismatch(actual: u16) -> Self {
         Self {
@@ -158,7 +118,6 @@ impl IpcError {
         }
     }
 
-    /// Creates a permission failure.
     #[must_use]
     pub fn permission_denied() -> Self {
         Self {
@@ -167,7 +126,6 @@ impl IpcError {
         }
     }
 
-    /// Creates a missing logical-device failure.
     #[must_use]
     pub fn device_not_found(id: DeviceId) -> Self {
         Self {
@@ -185,7 +143,6 @@ impl fmt::Display for IpcError {
 
 impl std::error::Error for IpcError {}
 
-/// Errors produced while encoding or decoding a frame.
 #[derive(Debug)]
 pub enum CodecError {
     Json(serde_json::Error),
@@ -205,37 +162,25 @@ impl fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-/// Encodes a request into one length-prefixed frame.
-///
 /// # Errors
-///
 /// Returns an error when JSON serialization fails or the encoded frame exceeds the size limit.
 pub fn encode_request(request: &RequestEnvelope) -> Result<Vec<u8>, CodecError> {
     encode_json(request)
 }
 
-/// Decodes one request payload.
-///
 /// # Errors
-///
 /// Returns an error when the payload is not a valid, strictly shaped request JSON object.
 pub fn decode_request(payload: &[u8]) -> Result<RequestEnvelope, CodecError> {
     serde_json::from_slice(payload).map_err(CodecError::Json)
 }
 
-/// Encodes a response into one length-prefixed frame.
-///
 /// # Errors
-///
 /// Returns an error when JSON serialization fails or the encoded frame exceeds the size limit.
 pub fn encode_response(response: &ResponseEnvelope) -> Result<Vec<u8>, CodecError> {
     encode_json(response)
 }
 
-/// Decodes one response payload.
-///
 /// # Errors
-///
 /// Returns an error when the payload is not a valid, strictly shaped response JSON object.
 pub fn decode_response(payload: &[u8]) -> Result<ResponseEnvelope, CodecError> {
     serde_json::from_slice(payload).map_err(CodecError::Json)
@@ -254,7 +199,6 @@ fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
     Ok(frame)
 }
 
-/// Processes one decoded request without performing I/O.
 #[must_use]
 pub fn process_request<F>(request: RequestEnvelope, handler: F) -> ResponseEnvelope
 where

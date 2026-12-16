@@ -1,5 +1,3 @@
-//! Fake-backed regressions for the production host orchestration path.
-
 use super::alsa::{
     select_revalidated_card, validate_applied_pcm, validate_applied_software, validate_card_id,
 };

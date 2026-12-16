@@ -7,7 +7,6 @@ use crate::transfer::{
 use librewave_core::{EndpointId, OutputControls, SourceControls, SourceId};
 use std::fmt;
 
-/// One explicitly identified stereo interleaved input buffer.
 #[derive(Clone, Copy, Debug)]
 pub struct InputBuffer<'a> {
     source: SourceId,
@@ -31,7 +30,6 @@ impl<'a> InputBuffer<'a> {
     }
 }
 
-/// One explicitly identified stereo interleaved output buffer.
 #[derive(Debug)]
 pub struct OutputBuffer<'a> {
     endpoint: EndpointId,
@@ -50,12 +48,6 @@ impl<'a> OutputBuffer<'a> {
     }
 }
 
-/// The fixed-capacity portable mixer.
-///
-/// Construction allocates the SPSC control slot. After construction,
-/// [`Self::process`] does not allocate, lock, block, log, spawn, perform I/O,
-/// call platform code, or use trait-object dispatch. It also does not clone or
-/// drop the Arc that owns the handoff slot.
 #[derive(Debug)]
 pub struct MixerEngine {
     config: MixerConfig,
@@ -64,12 +56,7 @@ pub struct MixerEngine {
 }
 
 impl MixerEngine {
-    /// Constructs a mixer with one coherent initial control snapshot.
-    ///
-    /// Fader coefficients are calculated during construction.
-    ///
     /// # Errors
-    ///
     /// Returns an error unless the initial controls identify each configured
     /// source exactly once.
     pub fn new(
@@ -87,22 +74,7 @@ impl MixerEngine {
         &self.config
     }
 
-    /// Processes one coherent block with a negotiated variable frame count.
-    ///
-    /// The call validates every identity, length, and input sample before it
-    /// changes an output or consumes a pending control snapshot. Finite input
-    /// samples may exceed unity. Each endpoint sample is clipped to the
-    /// inclusive range `-1.0..=1.0` after its complete sum is calculated.
-    ///
-    /// The microphone endpoint receives its designated source at unity and is
-    /// independent of both mix routes. Monitor and stream use their own route
-    /// enable and fader values.
-    ///
-    /// Zero frames is accepted when every buffer is empty. That call returns
-    /// zero meters and leaves a pending control snapshot untouched.
-    ///
     /// # Errors
-    ///
     /// Returns [`ProcessError`] for an overflowing or excessive frame count,
     /// an incoherent buffer mapping, an inexact buffer length, or a non-finite
     /// input sample.
@@ -182,7 +154,6 @@ impl MixerEngine {
 
 #[allow(clippy::cast_possible_truncation)]
 fn clip_mix(sample: f64) -> f32 {
-    // Clipping proves that the f64 value is finite and inside the f32 range.
     sample.clamp(-1.0, 1.0) as f32
 }
 
@@ -194,7 +165,6 @@ fn configured_output_index(endpoint: EndpointId) -> usize {
     mixer_output_index(endpoint).expect("engine output is present in MIXER_OUTPUT_ENDPOINTS")
 }
 
-/// The fixed-capacity result of one accepted block.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProcessReport {
     control_update_applied: bool,
@@ -213,7 +183,6 @@ impl ProcessReport {
     }
 }
 
-/// Why a processing call was rejected before output mutation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessError {
     FrameSampleCountOverflow { actual_frames: usize },

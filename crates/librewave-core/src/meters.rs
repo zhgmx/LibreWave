@@ -1,8 +1,6 @@
-//! Transient software meters. Amplitudes are linear millionths of full scale.
 use crate::{MixerInactiveReason, SourceId};
 use serde::{Deserialize, Serialize};
 
-/// The bounded source count shared by profiles, meters, and the engine.
 pub const MAX_MIXER_SOURCES: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -21,13 +19,11 @@ pub struct SourceLevels {
     pub levels: StereoLevels,
 }
 
-/// One processed-block observation. This data is never saved in a profile.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "FrameWire")]
 pub struct MeterFrame {
     pub sequence: u64,
     pub sources: Vec<SourceLevels>,
-    /// Microphone, Monitor mix, and Stream mix, in output contract order.
     pub outputs: [StereoLevels; 3],
 }
 
@@ -59,14 +55,9 @@ impl TryFrom<FrameWire> for MeterFrame {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum MeterSnapshot {
-    Unavailable {
-        reason: MixerInactiveReason,
-    },
-    /// No recent processed block is available. This is not measured silence.
+    Unavailable { reason: MixerInactiveReason },
     Waiting,
-    Live {
-        frame: MeterFrame,
-    },
+    Live { frame: MeterFrame },
 }
 
 #[cfg(test)]

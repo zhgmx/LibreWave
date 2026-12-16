@@ -32,8 +32,6 @@ impl Daemon {
         candidate: &librewave_platform_linux::UsbDeviceCandidate,
         origin: librewave_core::Origin,
     ) -> Result<(), IpcError> {
-        // Reconcile identity and ALSA correlation again at the attempt boundary.
-        // A stale inventory candidate must never authorize a replacement device.
         ignore_reconciliation_event(self.refresh_inventory(origin));
         let id = self
             .candidates
@@ -144,8 +142,6 @@ impl Daemon {
             baseline.effective_sink = None;
             baseline.effective_source = None;
             session.defaults = Some(baseline);
-            // Retain the confirmed user selections if WirePlumber replays an
-            // earlier owned default during the policy restart.
         }
         session.selected = false;
         self.save_audio_session(session)?;

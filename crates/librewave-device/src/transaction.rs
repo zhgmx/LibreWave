@@ -9,11 +9,6 @@ use librewave_protocol::{
     config_schema, message_transfer,
 };
 
-/// One reviewed host-to-device transfer created by an admitted session.
-///
-/// The device layer keeps construction private. Platform transports can inspect
-/// the exact setup packet and complete payload, but cannot create another write
-/// path through this trait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ControlWriteRequest<'a> {
     setup: SetupPacket,
@@ -32,15 +27,8 @@ impl ControlWriteRequest<'_> {
     }
 }
 
-/// A transport that can perform one host-to-device USB control transfer.
-///
-/// Transaction callers must also provide [`ReadOnlyTransport`] so every write
-/// can be checked against the device and restored after a failure.
 pub trait ControlWriteTransport {
-    /// Performs the exact control write created by an admitted session.
-    ///
     /// # Errors
-    ///
     /// Returns a classified platform transport failure.
     fn write_control(
         &mut self,
@@ -49,7 +37,6 @@ pub trait ControlWriteTransport {
     ) -> Result<usize, TransportError>;
 }
 
-/// The step that produced a transaction transfer failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransactionPhase {
     PreflightRead,
@@ -59,7 +46,6 @@ pub enum TransactionPhase {
     RestorationReadback,
 }
 
-/// A precise failure from one Wave:3 control transaction step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransactionError {
     NeedsReprobe,
@@ -112,16 +98,12 @@ impl core::error::Error for TransactionError {
     }
 }
 
-/// The write and verification results from one restoration attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RestorationOutcome {
-    /// The result of sending the complete original payload.
     pub write: Result<(), TransactionError>,
-    /// The result of reading and matching the complete original payload.
     pub verification: Result<Wave3Config, TransactionError>,
 }
 
-/// The complete result of one control transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransactionOutcome {
     Applied { config: Wave3Config },

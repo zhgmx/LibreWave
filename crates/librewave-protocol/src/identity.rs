@@ -1,7 +1,6 @@
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
-/// A device API version reported by the device's version request.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApiVersion {
@@ -22,7 +21,6 @@ impl fmt::Display for ApiVersion {
     }
 }
 
-/// A device family admitted by this crate.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum DeviceModel {
     Wave3,
@@ -38,7 +36,6 @@ impl fmt::Display for DeviceModel {
     }
 }
 
-/// The message path family used by the Wave protocol.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum MessageKind {
     Config,
@@ -65,7 +62,6 @@ impl fmt::Display for MessageKind {
     }
 }
 
-/// The protocol identity of one message path.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MessageIdentity {
     pub kind: MessageKind,
@@ -79,7 +75,6 @@ impl MessageIdentity {
     }
 }
 
-/// All values needed to admit a message schema exactly.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SchemaIdentity {
     pub model: DeviceModel,
@@ -100,7 +95,6 @@ impl SchemaIdentity {
     }
 }
 
-/// The direction of a protocol data transfer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
     In,

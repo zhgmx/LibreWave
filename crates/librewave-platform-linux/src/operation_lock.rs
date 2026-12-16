@@ -1,4 +1,3 @@
-//! Exclusive, process-scoped lock for installation and runtime ownership changes.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -7,7 +6,6 @@ use std::path::Path;
 
 pub struct OperationLock(File);
 impl OperationLock {
-    /// Acquire a private lock without following a symbolic link.
     /// # Errors
     /// Returns an error for unsafe metadata or a concurrent lifecycle operation.
     pub fn acquire(path: &Path) -> io::Result<Self> {

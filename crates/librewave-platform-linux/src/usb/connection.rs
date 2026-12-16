@@ -13,22 +13,12 @@ use librewave_protocol::{
 use rusb::{Context, Device, DeviceHandle, UsbContext};
 use std::time::Duration;
 
-/// An exclusive Linux connection to one admitted Wave:3 control interface.
-///
-/// The connection owns one libusb handle and the session admitted through that
-/// handle. It claims only the exact `0xff/0xf0/0x00` vendor interface. An active
-/// kernel driver causes the connection to fail before the claim. Automatic
-/// driver detachment is never enabled.
 pub struct Wave3UsbConnection {
     inner: Connection<RusbControlHandle>,
 }
 
 impl Wave3UsbConnection {
-    /// Opens the exact serial-free topology in `candidate` and admits its
-    /// Wave:3 API and complete configuration through the claimed handle.
-    ///
     /// # Errors
-    ///
     /// Returns a classified topology, descriptor, claim, transport, admission,
     /// or cleanup failure.
     pub fn open(candidate: &super::super::UsbDeviceCandidate) -> Result<Self, UsbProbeError> {
@@ -36,57 +26,39 @@ impl Wave3UsbConnection {
         open_with_backend(candidate, backend).map(|inner| Self { inner })
     }
 
-    /// Returns the admitted serial-free device identity.
     #[must_use]
     pub const fn identity(&self) -> DeviceIdentity {
         self.inner.session.identity()
     }
 
-    /// Returns the admitted API version.
     #[must_use]
     pub const fn api(&self) -> ApiVersion {
         self.inner.session.api()
     }
 
-    /// Returns the current complete configuration baseline.
     #[must_use]
     pub const fn config(&self) -> &Wave3Config {
         self.inner.session.config()
     }
 
-    /// Returns the typed hardware controls from the current baseline.
-    ///
     /// # Errors
-    ///
     /// Returns an error if the stored configuration cannot be decoded.
     pub fn controls(&self) -> Result<Wave3ControlState, CodecError> {
         self.inner.session.controls()
     }
 
-    /// Returns whether the admitted session can start a control transaction.
     #[must_use]
     pub const fn write_state(&self) -> Wave3WriteState {
         self.inner.session.write_state()
     }
 
-    /// Reads the complete configuration again through the retained libusb handle.
-    ///
-    /// This operation sends only the exact reviewed device-to-host configuration
-    /// request. It does not open another handle and cannot send a USB write.
-    ///
     /// # Errors
-    ///
     /// Returns a classified transfer or schema failure. A failure locks later
     /// writes on this admitted session until a new connection is admitted.
     pub fn refresh_config(&mut self) -> Result<Wave3RefreshOutcome, SessionError> {
         self.inner.refresh_config()
     }
 
-    /// Applies one reviewed change using the caller's exact baseline.
-    ///
-    /// The transaction uses this connection's admitted session, claimed
-    /// interface, and libusb handle. It performs the portable preflight,
-    /// complete-payload write, readback, and restoration rules.
     #[must_use]
     pub fn transact_control(
         &mut self,
@@ -96,14 +68,7 @@ impl Wave3UsbConnection {
         self.inner.transact_control(expected_baseline, change)
     }
 
-    /// Releases the vendor control interface and closes the libusb handle.
-    ///
-    /// Dropping the connection also makes one release attempt before libusb
-    /// closes the handle. Use this method when the caller needs the release
-    /// result.
-    ///
     /// # Errors
-    ///
     /// Returns the classified libusb release failure. The handle still closes
     /// after a failed release.
     pub fn close(self) -> Result<(), TransportError> {

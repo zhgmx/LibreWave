@@ -1,8 +1,6 @@
-//! Bounded user-facing software input names.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-/// A nonempty UTF-8 input name with at most 64 bytes and no control characters.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct InputName {
     bytes: [u8; 64],
@@ -10,7 +8,6 @@ pub struct InputName {
 }
 
 impl InputName {
-    /// Validates an input name before it enters a profile or platform property.
     /// # Errors
     /// Returns an error for an empty, overlong, or control-character name.
     pub fn try_new(value: &str) -> Result<Self, InputNameError> {
@@ -27,7 +24,6 @@ impl InputName {
     }
 
     #[must_use]
-    /// Returns the validated UTF-8 name.
     /// # Panics
     /// Panics if the private UTF-8 invariant is violated. Public constructors preserve it.
     pub fn as_str(&self) -> &str {

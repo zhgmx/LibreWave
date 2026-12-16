@@ -1,5 +1,3 @@
-//! Transfers one validated `PipeWire` graph boundary to the portable clock bridge.
-
 use super::clock_bridge::observation::CopySlotPublisher;
 use super::clock_bridge::{
     BridgeError, GraphClockObservation, GraphClockProcessor, GraphInput, GraphInputSignal,
@@ -51,8 +49,6 @@ impl GraphProcessor for ClockBridgeGraphProcessor {
         if silence.map_err(|error| self.bridge_error(error))? {
             return Ok(());
         }
-        // A removed link can leave old samples in the adapter's mapped buffer.
-        // The drain state is semantic silence from the first detached cycle.
         let system = match block.system_state {
             SystemCycleState::Idle | SystemCycleState::Draining => GraphInputSignal::unconnected(),
             SystemCycleState::Priming | SystemCycleState::Active => {

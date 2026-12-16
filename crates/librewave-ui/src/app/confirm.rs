@@ -1,22 +1,18 @@
-//! A dialog that asks before a change that cannot be undone.
 use super::Shell;
 use super::controls::{Tone, action_button, caption};
 use super::theme::{PANEL, RADIUS_CARD, SPACE_LG, SPACE_SM, SPACE_XL, TITLE, TITLE_LINE};
 use gpui::{BoxShadow, Context, FontWeight, IntoElement, div, prelude::*, px, rgb, rgba};
 use librewave_core::Command;
 
-/// A daemon request that waits for the person to confirm it.
 pub(super) struct Confirmation {
     pub(super) title: String,
     pub(super) detail: String,
-    /// The label of the button that sends the request.
     pub(super) action: &'static str,
     pub(super) command: Command,
     pub(super) focus: gpui::FocusHandle,
 }
 
 impl Shell {
-    /// Shows the dialog. The request is sent only after confirmation.
     pub(super) fn ask(
         &mut self,
         title: impl Into<String>,
@@ -44,8 +40,6 @@ impl Shell {
         }
     }
 
-    /// Sends the confirmed request. The dialog stays open if the request
-    /// cannot be sent yet.
     pub(super) fn accept_confirmation(&mut self, cx: &mut Context<Self>) {
         if let Some(confirmation) = self.confirmation.take()
             && !self.try_send(confirmation.command, cx)
@@ -146,13 +140,11 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_settings(window, cx)));
         let reset = cx.debug_bounds("reset-configuration").expect("reset button");
         cx.simulate_click(reset.center(), gpui::Modifiers::none());
-        // Enter right after the dialog opens confirms nothing.
         cx.simulate_keystrokes("enter");
         view.read_with(cx, |view, _| {
             assert!(view.confirmation.is_some());
             assert!(!view.pending);
         });
-        // While another request runs, accepting keeps the dialog open.
         view.update(cx, |view, cx| {
             view.pending = true;
             view.accept_confirmation(cx);

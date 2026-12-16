@@ -1,6 +1,3 @@
-//! Draws the device illustration once at build time. The application then
-//! shows it on the first frame without a vector renderer on the startup path.
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/devices/wave3.svg");
@@ -13,7 +10,6 @@ mod device_art {
     use resvg::{tiny_skia, usvg};
     use std::{env, fs, path::PathBuf};
 
-    // Twice the largest size the application shows. Keep in step with `device_art.rs`.
     const WIDTH: u32 = 720;
     const HEIGHT: u32 = 1080;
 
@@ -39,13 +35,10 @@ mod device_art {
         render_knob(&tree, WIDTH as f32 / tree.size().width(), &out);
     }
 
-    /// Extracts the opaque cap from the same SVG. Placement comes from its
-    /// canvas bounds, not a second copy of the knob geometry in UI code.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
     fn render_knob(tree: &usvg::Tree, scale: f32, out: &std::path::Path) {
         let node = tree.node_by_id("knob-face").expect("the illustration has a foreground cap");
         let bounds = node.abs_layer_bounding_box().expect("the knob has nonzero bounds");
-        // The checked-in SVG bounds are positive and fit within the small art canvas.
         let width = (bounds.width() * scale).ceil() as u32;
         let height = (bounds.height() * scale).ceil() as u32;
         let mut pixmap = tiny_skia::Pixmap::new(width, height).expect("non-zero knob canvas");
@@ -81,7 +74,6 @@ mod device_art {
         .expect("knob placement must be writable");
     }
 
-    // GPUI frames hold straight-alpha BGRA.
     fn frame(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
         let mut frame = Vec::with_capacity(pixmap.data().len());
         for pixel in pixmap.pixels() {

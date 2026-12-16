@@ -1,4 +1,3 @@
-//! Control-side stream projection and conditional metadata transactions.
 use librewave_core::{
     Application, ApplicationId, ApplicationMovement, ApplicationRoute, InputName, SourceId,
 };
@@ -110,8 +109,6 @@ impl Router {
             else {
                 continue;
             };
-            // Apply once per stream incarnation or changed rule. An external
-            // routing change after this attempt remains under the user's control.
             self.remembered.insert(rule.application, signature);
             return writes;
         }
@@ -208,9 +205,6 @@ impl Router {
         if *target_serial == 0 {
             return Err("The selected input lacks a verified incarnation.".into());
         }
-        // WirePlumber resolves this serial and saves the stable node name for
-        // stream restoration. A node name moves streams but is not saved by
-        // its target.object restoration hook.
         let desired =
             MetadataValue { type_: Some("Spa:Id".into()), value: target_serial.to_string() };
         let members = group
@@ -347,13 +341,6 @@ impl Router {
     }
 }
 
-/// Resolves a stream's application from its node and, when the node does not
-/// name one, from the client that created it.
-///
-/// Stream nodes keep their earlier identity first, so remembered rules still
-/// match. A sandboxed client, such as a Flatpak application, often sets only
-/// `application.name` on its node. Its client then carries the portal app ID,
-/// which `PipeWire` sets from the sandbox and the application cannot change.
 pub(super) fn identity(
     node: &pw::spa::utils::dict::DictRef,
     client: Option<&pw::spa::utils::dict::DictRef>,
@@ -551,8 +538,6 @@ mod tests {
 
     #[test]
     fn sandboxed_streams_take_the_portal_app_id_from_their_client() {
-        // The observed Flatpak Spotify node names only itself; its client
-        // carries the binary and the portal app ID.
         let node = pipewire::properties::properties! {
             "application.name" => "Spotify", "media.name" => "Spotify", "client.id" => "130"
         };

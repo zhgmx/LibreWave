@@ -1,34 +1,17 @@
-//! Portable adaptive sample-rate matching for bounded mono or stereo streams.
-//!
-//! Rubato is intentionally confined to this module. Callers own interleaved
-//! buffers. The matcher owns the resampler and preallocated planar scratch.
-//! The controller owns one stream's feedback state and can be instantiated
-//! independently for capture and playback.
-
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters};
 use std::fmt;
 
 const NOMINAL_RATIO: f64 = 1.0;
 
-/// Smallest output capacity accepted before the platform's quantum policy.
 pub const MIN_RATE_MATCH_RESOURCE_OUTPUT_FRAMES: usize = 1;
 
-/// Largest output capacity allowed by the portable dependency-safety budget.
-///
-/// With rubato 5.0.1's default 256-point sinc filter and a dependency ratio
-/// limit of 2.0, `input_frames_max()` is about 2178 frames at the maximum
-/// output size. Rubato's own history buffer adds `2 * sinc_len`, for about
-/// 2690 frames per channel in total.
 pub const MAX_RATE_MATCH_RESOURCE_OUTPUT_FRAMES: usize = 1_024;
 
-/// Smallest dependency-relative ratio accepted by the resource budget.
 pub const MIN_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO: f64 = 0.5;
 
-/// Largest dependency-relative ratio accepted by the resource budget.
 pub const MAX_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO: f64 = 2.0;
 
-/// Checked relative-ratio bounds shared by a matcher and its controller.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateMatchRatioBounds {
     dependency_ratio_limit: f64,
@@ -37,14 +20,7 @@ pub struct RateMatchRatioBounds {
 }
 
 impl RateMatchRatioBounds {
-    /// Constructs product correction bounds within rubato's dependency limit.
-    ///
-    /// The dependency limit is deliberately separate from product bounds. It
-    /// is a memory-safety ceiling for the pinned dependency. The product
-    /// bounds are caller-selected policy.
-    ///
     /// # Errors
-    ///
     /// Returns an error for non-finite, unordered, non-positive, unsupported,
     /// or dependency-incompatible bounds.
     pub fn try_new(
@@ -96,7 +72,6 @@ impl RateMatchRatioBounds {
     }
 }
 
-/// Why ratio bounds were rejected.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RateMatchRatioBoundsError {
     InvalidDependencyLimit { actual: f64 },
@@ -125,7 +100,6 @@ impl fmt::Display for RateMatchRatioBoundsError {
 
 impl std::error::Error for RateMatchRatioBoundsError {}
 
-/// Configuration for one matcher. The channel count is exactly 1 or 2.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateMatcherConfig {
     max_output_frames: usize,
@@ -134,13 +108,7 @@ pub struct RateMatcherConfig {
 }
 
 impl RateMatcherConfig {
-    /// Constructs a checked matcher capacity and channel shape.
-    ///
-    /// `max_output_frames` is an engine resource ceiling. A platform may
-    /// choose a smaller operating quantum for a particular attempt.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the capacity exceeds the dependency-safety
     /// ceiling or channels is not 1 or 2.
     pub fn try_new(
@@ -177,7 +145,6 @@ impl RateMatcherConfig {
     }
 }
 
-/// Why matcher capacity or shape was rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RateMatcherConfigError {
     OutputCapacityOutsideResourceLimit { actual: usize },
@@ -200,7 +167,6 @@ impl fmt::Display for RateMatcherConfigError {
 
 impl std::error::Error for RateMatcherConfigError {}
 
-/// Configuration for one stateful realtime-safe fill controller.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateMatchControllerConfig {
     target_fill_frames: usize,
@@ -212,10 +178,7 @@ pub struct RateMatchControllerConfig {
 }
 
 impl RateMatchControllerConfig {
-    /// Constructs checked controller gains, slew, integral, and shared bounds.
-    ///
     /// # Errors
-    ///
     /// Returns an error for a zero target or non-finite or negative control
     /// parameters.
     pub fn try_new(
@@ -262,7 +225,6 @@ impl RateMatchControllerConfig {
     }
 }
 
-/// Why controller configuration or preview was rejected.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RateMatchControllerError {
     ZeroTargetFill,
@@ -285,7 +247,6 @@ pub enum RateMatchControllerError {
     },
 }
 
-/// The intermediate arithmetic stage that rejected a controller preview.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RateMatchControllerArithmetic {
     IntegralHistory,
@@ -366,7 +327,6 @@ impl fmt::Display for RateMatchControllerError {
 
 impl std::error::Error for RateMatchControllerError {}
 
-/// Stateful, allocation-free feedback controller.
 #[derive(Clone, Debug)]
 pub struct RateMatchController {
     config: RateMatchControllerConfig,
@@ -482,8 +442,6 @@ impl RateMatchController {
         Ok(RateMatchControllerStep { controller: self, integral, ratio })
     }
 
-    /// Clears controller history. A preview token must not be live here; its
-    /// mutable borrow prevents reset in safe Rust.
     pub fn reset(&mut self) {
         self.integral = 0.0;
         self.previous_ratio = NOMINAL_RATIO;
@@ -496,13 +454,10 @@ impl RateMatchController {
 
     #[must_use]
     pub const fn ratio(&self) -> f64 {
-        // This is the final measured-feed-forward × phase-trim ratio after
-        // final-ratio slew and bounds, not the phase trim alone.
         self.previous_ratio
     }
 }
 
-/// A borrow-scoped, non-copyable candidate controller state.
 pub struct RateMatchControllerStep<'a> {
     controller: &'a mut RateMatchController,
     integral: f64,
@@ -515,7 +470,6 @@ impl RateMatchControllerStep<'_> {
         self.ratio
     }
 
-    /// Commits this candidate to the exact controller it borrowed.
     pub fn commit(self) {
         self.controller.integral = self.integral;
         self.controller.previous_ratio = self.ratio;
@@ -532,7 +486,6 @@ impl fmt::Debug for RateMatchControllerStep<'_> {
     }
 }
 
-/// A fixed-output processing report.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateMatchReport {
     input_frames: usize,
@@ -557,7 +510,6 @@ impl RateMatchReport {
     }
 }
 
-/// A sticky fault after a changed cycle cannot safely continue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RateMatchFault {
     DependencyRejected,
@@ -583,7 +535,6 @@ impl fmt::Display for RateMatchFault {
 
 impl std::error::Error for RateMatchFault {}
 
-/// Why a matcher operation was rejected.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RateMatchError {
     InvalidQuantum { actual: usize, maximum: usize },
@@ -659,7 +610,6 @@ enum RateMatcherLifecycle {
     Faulted(RateMatchFault),
 }
 
-/// One portable adaptive matcher with a fixed output quantum per cycle.
 pub struct RateMatcher {
     config: RateMatcherConfig,
     resampler: Async<f32>,
@@ -669,18 +619,13 @@ pub struct RateMatcher {
 }
 
 impl RateMatcher {
-    /// Constructs an unwarmed matcher and allocates all scratch off realtime.
-    ///
     /// # Errors
-    ///
     /// Returns a dependency fault if the pinned resampler rejects the checked
     /// resource configuration.
     pub fn new(config: RateMatcherConfig) -> Result<Self, RateMatchError> {
         let resampler = Async::<f32>::new_sinc(
             NOMINAL_RATIO,
             config.ratio_bounds.dependency_ratio_limit,
-            // Rubato 5.0.1's default: 256-point sinc, automatic cutoff,
-            // oversampling 128, cubic interpolation, BlackmanHarris2 window.
             &SincInterpolationParameters::default(),
             config.max_output_frames,
             config.channels,
@@ -705,7 +650,6 @@ impl RateMatcher {
         self.config
     }
 
-    /// Returns the largest input block reserved by the pinned dependency.
     #[must_use]
     pub fn maximum_input_frames(&self) -> usize {
         self.resampler.input_frames_max()
@@ -743,13 +687,7 @@ impl RateMatcher {
         }
     }
 
-    /// Performs an actual zero-input warmup at the configured maximum off RT.
-    ///
-    /// The warmup validates the exact input/output counts and finite output,
-    /// then resets the resampler to its nominal clean state.
-    ///
     /// # Errors
-    ///
     /// Returns a sticky dependency fault if warmup or its exact-count checks
     /// fail. This method itself resets the resampler and lifecycle, so retry it
     /// directly off realtime; [`Self::reset`] is only needed to leave the
@@ -794,7 +732,6 @@ impl RateMatcher {
         Ok(())
     }
 
-    /// Clears the matcher to an unwarmed nominal state off realtime.
     pub fn reset(&mut self) {
         self.resampler.reset();
         self.lifecycle = RateMatcherLifecycle::Unwarmed;
@@ -980,10 +917,7 @@ impl PreparedRateMatch<'_> {
         self.output_frames
     }
 
-    /// Consumes the transaction with one exact interleaved input block.
-    ///
     /// # Errors
-    ///
     /// Returns a terminal error for an input shortage, non-finite input, or a
     /// dependency failure. The matcher then requires off-realtime reset.
     pub fn process(mut self, input: &[f32]) -> Result<RateMatchReport, RateMatchError> {

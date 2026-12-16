@@ -191,7 +191,6 @@ impl ManagedWave3Connection for SharedConnection {
     }
 }
 
-/// The USB connection name, ALSA lock, and saved levels of a test daemon.
 #[derive(Clone)]
 struct FakeLevels {
     connection: Rc<RefCell<Option<String>>>,
@@ -1080,16 +1079,15 @@ fn saved_levels(h: &Harness) -> Option<DeviceLevels> {
 
 #[test]
 fn a_new_connection_puts_back_the_saved_levels() {
-    // ALSA writes its saved card volumes when the card reappears.
     let mut alsa = wave3_config();
     alsa.input_gain.raw = 4096;
     alsa.headphone_volume.raw = -6016;
     let mut before = alsa.clone();
-    before.input_gain.raw = 4726; // 18.46 dB, set with the dial between write steps.
+    before.input_gain.raw = 4726;
     before.headphone_volume.raw = -1536;
     before.headphone_mute = true;
     let mut gain = alsa.clone();
-    gain.input_gain.raw = 4736; // 18.5 dB, the nearest write step.
+    gain.input_gain.raw = 4736;
     let mut headphone = gain.clone();
     headphone.headphone_volume = before.headphone_volume;
     let mut both = headphone.clone();
@@ -1126,14 +1124,11 @@ fn a_new_connection_puts_back_the_saved_levels() {
         "the restored levels are saved for the new connection"
     );
 
-    // A first connection has nothing to put back.
     let mut fresh = harness(DesiredState::default(), alsa, vec![], vec![]);
     fresh.daemon.observe_controls(Instant::now());
     assert!(fresh.calls.borrow().is_empty());
 }
 
-/// Connects with `connected`, observes `before`, then sees the device
-/// disconnect. The next observation reconnects with `connected` again.
 fn unplug_after(
     connected: &Wave3ConfigSnapshot,
     before: &Wave3ConfigSnapshot,
@@ -1153,7 +1148,6 @@ fn unplug_after(
     h
 }
 
-/// Reconnects on a new USB connection, as after a replug or a reboot.
 fn replug(h: &mut Harness) {
     *h.levels.connection.borrow_mut() = Some(SECOND_CONNECTION.to_owned());
     observe_again(h);
@@ -1166,7 +1160,6 @@ fn observe_again(h: &mut Harness) {
 
 #[test]
 fn a_new_connection_unmutes_and_leaves_an_unchanged_dial_level() {
-    // ALSA muted the microphone; the dial gain between steps is unchanged.
     let mut alsa = wave3_config();
     alsa.input_gain.raw = 4726;
     let before = alsa.clone();
@@ -1179,7 +1172,7 @@ fn a_new_connection_unmutes_and_leaves_an_unchanged_dial_level() {
 #[test]
 fn a_daemon_restart_on_the_same_connection_keeps_the_device_levels() {
     let mut device = wave3_config();
-    device.headphone_volume.raw = -2048; // Changed with the dial while stopped.
+    device.headphone_volume.raw = -2048;
     let mut h = harness(DesiredState::default(), device.clone(), vec![], vec![]);
     let mut saved = SavedLevels::default();
     saved.set(
@@ -1191,7 +1184,6 @@ fn a_daemon_restart_on_the_same_connection_keeps_the_device_levels() {
     assert!(h.calls.borrow().is_empty(), "the same connection writes nothing");
     assert_eq!(saved_levels(&h), Some(DeviceLevels::read(Some(FIRST_CONNECTION.into()), &device)));
 
-    // After a reboot or replug, the saved levels come back.
     let mut h = harness(DesiredState::default(), device, vec![], vec![]);
     let mut saved = SavedLevels::default();
     saved.set(
@@ -1891,9 +1883,9 @@ fn exhausted_hardware_generation_stops_before_persistence_and_usb() {
 #[test]
 fn raw_gain_readback_and_reconnect_never_become_unmanaged_desired_state() {
     let mut before = wave3_config();
-    before.input_gain.raw = 4_726; // Physical readback: 18.4609375 dB, between authorable steps.
+    before.input_gain.raw = 4_726;
     let mut after = before.clone();
-    after.input_gain.raw = 4_096; // Observed after reconnect: 16 dB.
+    after.input_gain.raw = 4_096;
     after.volume_select = librewave_core::VolumeSelection::Headphone;
     let mut test = harness(DesiredState::default(), before.clone(), vec![], vec![]);
     assert_eq!(inspect(&mut test.daemon).admission.config(), Some(&before));
@@ -1903,7 +1895,6 @@ fn raw_gain_readback_and_reconnect_never_become_unmanaged_desired_state() {
     assert_eq!(*test.saves.borrow(), 0);
     assert_eq!(*test.store_state.borrow(), DesiredState::default());
 
-    // A new daemon/connection adopts the new baseline, without restoring an observation.
     let mut reopened = harness(test.store_state.borrow().clone(), after.clone(), vec![], vec![]);
     assert_eq!(inspect(&mut reopened.daemon).admission.config(), Some(&after));
     assert!(reopened.calls.borrow().is_empty());
@@ -1948,7 +1939,6 @@ fn audio_commands_preserve_profiles_and_repeated_start_is_idempotent() {
         .handle(Command::StartAudio, librewave_core::Origin::Client)
         .expect("valid fake-device operation");
     assert_eq!(daemon.snapshot().generation, generation);
-    // In-frame maintenance must not construct a real host.
     daemon.audio_maintenance_tick();
     let response = daemon
         .handle(Command::StopAudio, librewave_core::Origin::Client)
@@ -2278,7 +2268,6 @@ fn a_no_op_or_unsaved_commit_ends_the_preview() {
     let saved_route = |daemon: &Daemon| {
         daemon.snapshot().mixer.profile.source(SourceId::new(2)).expect("System").controls.monitor()
     };
-    // The drag ended on the saved level: the commit changes nothing.
     let (mut daemon, _, saves) = mixer_daemon(vec![]);
     preview(&mut daemon);
     let route = saved_route(&daemon);
@@ -2296,7 +2285,6 @@ fn a_no_op_or_unsaved_commit_ends_the_preview() {
     assert!(daemon.preview_since.is_none(), "the saved level replaces the preview");
     assert_eq!(*saves.borrow(), 0);
 
-    // The commit is not saved: the saved level replaces the preview too.
     let (mut daemon, _, _) = mixer_daemon(vec![SaveAction::Before]);
     preview(&mut daemon);
     daemon
@@ -2477,7 +2465,6 @@ fn audio_access_reuses_the_observed_connection_without_restoring_managed_control
     let mut h = harness(desired.clone(), wave3_config(), vec![], vec![]);
     h.daemon.observe_controls(Instant::now());
     assert_eq!(*h.connections.borrow(), 1);
-    // Any second connection is a defect even if a platform probe could read it.
     h.daemon.connector = Box::new(|_| panic!("audio access opened a second USB connection"));
     let mut physical = wave3_config();
     physical.input_gain.raw = 4726;

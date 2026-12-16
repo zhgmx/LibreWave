@@ -1,4 +1,3 @@
-//! Native registry and metadata listeners on the existing graph connection.
 use super::applications::{MetadataValue, Stream, Write};
 use super::{
     ActiveGraph, EndpointPlan, GraphProcessor, Instant, ObjectType, Rc, RegistryState, Router,
@@ -84,8 +83,6 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         self.refresh_metadata(true);
     }
 
-    /// Binds the client that owns each observed stream to read its full
-    /// properties. The registry publishes only a subset of them.
     fn observe_stream_clients(&mut self) {
         self.application_clients
             .retain(|id, _| self.inner.registry_state.borrow().objects.contains_key(id));
@@ -282,7 +279,6 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         Ok(())
     }
 }
-/// The client that created a stream node, from the node's registry properties.
 fn stream_client(state: &RegistryState, node: u32) -> Option<u32> {
     state.objects.get(&node)?.props.as_ref()?.get("client.id")?.parse().ok()
 }

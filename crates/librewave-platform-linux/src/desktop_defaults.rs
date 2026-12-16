@@ -1,5 +1,3 @@
-//! Daemon-owned desktop default metadata. This adapter never changes ALSA controls.
-
 use librewave_core::DesktopDefaults;
 use pipewire as pw;
 use pw::loop_::Timeout;
@@ -18,21 +16,16 @@ const KEYS: [&str; 4] = [
     "default.audio.source",
 ];
 
-/// One authority for desktop default selection and restoration.
 pub trait DesktopDefaultStore {
-    /// Read configured and effective defaults without changing the graph.
     /// # Errors
     /// Returns a connection, metadata, or decoding failure.
     fn read(&mut self) -> io::Result<DesktopDefaults>;
-    /// Select the deliberate `LibreWave` endpoints after audio is ready.
     /// # Errors
     /// Returns a metadata failure; the caller must retain its restoration baseline.
     fn select(&mut self) -> io::Result<DesktopDefaults>;
-    /// Reapply owned or automatic selections after graph recovery; preserve user choices.
     /// # Errors
     /// Returns a metadata or verification failure.
     fn recover(&mut self) -> io::Result<DesktopDefaults>;
-    /// Restore each configured default only if it still selects `LibreWave`.
     /// # Errors
     /// Returns a metadata failure. A caller can retry safely after partial progress.
     fn restore(&mut self, saved: &DesktopDefaults) -> io::Result<DesktopDefaults>;
@@ -86,7 +79,6 @@ impl DesktopDefaultStore for PipeWireDesktopDefaults {
     }
 }
 
-/// Validate only software endpoint names, before any metadata write.
 /// # Errors
 /// Returns an error for an invalid or oversized endpoint name.
 pub fn validate_defaults(defaults: &DesktopDefaults) -> io::Result<()> {
@@ -163,9 +155,6 @@ impl MetadataClient {
             })
             .register();
         roundtrip(&core, &loop_)?;
-        // The service can be running before WirePlumber publishes its
-        // metadata after a restart. Keep the registry listener alive while
-        // waiting for that exact object; do not substitute empty defaults.
         let deadline = Instant::now() + Duration::from_secs(2);
         while found.borrow().is_empty() && Instant::now() < deadline {
             loop_.loop_().iterate(Timeout::Finite(Duration::from_millis(5)));
@@ -229,9 +218,6 @@ impl MetadataClient {
         action: &str,
     ) -> io::Result<DesktopDefaults> {
         self.roundtrip()?;
-        // A core sync flushes the request to the metadata owner. WirePlumber
-        // publishes the resulting property event asynchronously, after that
-        // sync can complete. Verify the owner acknowledgement, not the flush.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let observed = match &*self.defaults.borrow() {
@@ -324,7 +310,6 @@ fn roundtrip(core: &pw::core::CoreRc, loop_: &pw::main_loop::MainLoopRc) -> io::
     Ok(())
 }
 
-/// Read product node names without opening ALSA or changing metadata.
 /// # Errors
 /// Returns a connection or registry round-trip error.
 pub fn audio_endpoints() -> io::Result<Vec<String>> {

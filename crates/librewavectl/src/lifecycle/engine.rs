@@ -107,10 +107,7 @@ pub struct Check {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UninstallOutcome {
-    /// Removed, apart from the listed files that `LibreWave` does not own.
-    Removed {
-        kept: Vec<PathBuf>,
-    },
+    Removed { kept: Vec<PathBuf> },
     NotInstalled,
     Modified(Vec<PathBuf>),
 }
@@ -287,11 +284,9 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         Ok(())
     }
 
-    /// Removes the empty state directories. Returns the files that kept them.
     fn remove_state_directories(&self) -> io::Result<Vec<PathBuf>> {
         let mut kept = remove_if_unused(&self.paths.backup_root())?;
         kept.extend(remove_if_unused(&self.paths.state_root)?);
-        // The backup directory is listed once, as kept content of the state root.
         kept.retain(|path| path != &self.paths.backup_root());
         Ok(kept)
     }

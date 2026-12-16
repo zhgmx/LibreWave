@@ -1,5 +1,3 @@
-//! Wave:3 hardware controls. Each change is one typed daemon command that
-//! carries the observed device generation.
 use super::controls::{
     Tone, action_button, activate, caption, icon, icon_button, identified, tabular, tip,
 };
@@ -20,7 +18,6 @@ type Toggle = fn(bool) -> Wave3Control;
 
 const READ_CAUTION: &str = "Reading may restore saved device settings.";
 
-/// The device identity that every control command needs.
 #[derive(Clone, Copy)]
 struct Target {
     id: DeviceId,
@@ -32,7 +29,6 @@ struct Level {
     name: &'static str,
     key: &'static str,
     value: FixedPointValue,
-    /// The value being dragged to, or the device value.
     shown: FixedPointValue,
     minimum: i32,
     maximum: i32,
@@ -220,7 +216,6 @@ fn levels(
         ))
 }
 
-/// One hardware level: its mute button, name, value, range bar, and steppers.
 fn level_row(
     level: &Level,
     target: Target,
@@ -285,8 +280,6 @@ fn level_row(
 
 const THUMB: f32 = 14.;
 
-/// A pointer and key slider along a hardware level. Each position snaps to
-/// the 0.5 dB device step inside the reviewed range.
 fn level_slider(
     level: &Level,
     ink: u32,
@@ -321,7 +314,6 @@ fn level_slider(
             }) => value,
             _ => shown,
         };
-        // 1 dB per notch, held inside the reviewed range.
         let raw = base.raw.saturating_add(notches.saturating_mul(256)).clamp(minimum, maximum);
         edit(stepped(FixedPointValue { raw, ..base }, 0, minimum, maximum))
     };
@@ -382,7 +374,6 @@ fn level_slider(
     slider
 }
 
-/// The rail with its filled part, and the thumb when the slider is usable.
 fn slider_marks(fraction: f32, ink: u32, enabled: bool) -> [Div; 2] {
     [
         div()
@@ -406,7 +397,6 @@ fn slider_marks(fraction: f32, ink: u32, enabled: bool) -> [Div; 2] {
     ]
 }
 
-/// The snapped level under a pointer position on a slider.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn level_at_pixel(
     x: f32,
@@ -422,13 +412,11 @@ fn level_at_pixel(
         return None;
     }
     let fraction = ((x - left - THUMB / 2.) / travel).clamp(0., 1.);
-    // Reviewed ranges are a few thousand raw steps, far inside exact f32 integers.
     let steps = ((maximum - minimum) / HALF_DB_RAW) as f32;
     let raw = minimum + (fraction * steps).round() as i32 * HALF_DB_RAW;
     Some(FixedPointValue { raw: raw.clamp(minimum, maximum), ..current })
 }
 
-/// The request for a level, or `None` when the device already has it.
 pub(super) fn level_command(
     snapshot: &librewave_core::Snapshot,
     device: DeviceId,
@@ -499,7 +487,6 @@ fn processing(config: &Wave3ConfigSnapshot, target: Target, cx: &mut Context<She
     row
 }
 
-/// A tile that is lit when its hardware option is on.
 fn toggle_tile(
     name: &str,
     key: &str,
@@ -539,7 +526,6 @@ fn toggle_tile(
     let tile = activate(tile, target.writable, cx, move |this, _, cx| {
         this.send(control_command(target, control(!on)), cx);
     });
-    // An on and off setting, not a plain button, for assistive technology.
     tile.role(gpui::Role::Switch).aria_label(name.to_owned()).aria_toggled(on.into())
 }
 
@@ -580,7 +566,6 @@ fn decibels(value: FixedPointValue) -> String {
 
 #[allow(clippy::cast_precision_loss)]
 fn span_fraction(value: FixedPointValue, minimum: i32, maximum: i32) -> f32 {
-    // Reviewed ranges are a few thousand raw steps, far inside exact f32 integers.
     let offset = i64::from(value.raw) - i64::from(minimum);
     let span = i64::from(maximum) - i64::from(minimum);
     (offset as f32 / span as f32).clamp(0., 1.)

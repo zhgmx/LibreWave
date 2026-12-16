@@ -123,8 +123,6 @@ impl CaptureWorker {
         let CaptureThreadExit { mut pcm, ingress, terminal } =
             self.join.join().map_err(|_| CaptureWorkerJoinError::Panicked)?;
         let drop_stream_result = pcm.drop_stream();
-        // The safe ALSA wrapper releases the handle through RAII here, on the
-        // control thread. It does not expose the underlying close result.
         drop(pcm);
         Ok(CaptureWorkerShutdown { terminal, drop_stream_result, ingress })
     }
@@ -169,8 +167,6 @@ impl CaptureLoop {
             }
             Err(terminal) => terminal,
         };
-        // Publish the cause before the bridge fault becomes visible to the
-        // control thread. This one-shot slot cannot be full.
         let _ = self.terminal_publisher.try_publish(terminal);
         self.signals.set_phase(WorkerPhase::Terminal);
         if terminal != CaptureWorkerTerminal::Stopped {

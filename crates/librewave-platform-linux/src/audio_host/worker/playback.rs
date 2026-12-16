@@ -186,8 +186,6 @@ impl ParkedPlaybackWorker {
                     },
                 ));
             }
-            // A write can complete before the USB hardware position advances.
-            // Wait outside the graph callback rather than submitting a duplicate clock boundary.
             thread::park_timeout(Duration::from_millis(1));
         }
     }
@@ -260,8 +258,6 @@ impl PlaybackWorker {
         let PlaybackThreadExit { egress, mut submitter, terminal } =
             self.join.join().map_err(|_| PlaybackWorkerJoinError::Panicked)?;
         let drop_stream_result = submitter.drop_stream();
-        // Safe alsa 0.12.1 performs the final handle release through RAII and
-        // does not return the underlying snd_pcm_close result.
         drop(submitter);
         Ok(PlaybackWorkerShutdown { terminal, drop_stream_result, egress })
     }

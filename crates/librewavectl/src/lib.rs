@@ -1,5 +1,3 @@
-#![doc = "The complete headless `LibreWave` command-line client."]
-
 use librewave_core::{
     DeviceAdmissionSnapshot, DeviceGeneration, DeviceId, DeviceSnapshot, FaderGain,
     FixedPointValue, MeterAvailability, MixRoute, MixTarget, MixerGeneration, MixerRuntimeState,
@@ -14,7 +12,6 @@ use std::path::Path;
 
 mod lifecycle;
 
-/// User-initiated application lifecycle actions shared by the CLI and `GPUI` client.
 #[derive(Clone, Debug)]
 pub enum SessionAction {
     Start { suspend_config: Option<std::path::PathBuf> },
@@ -22,7 +19,6 @@ pub enum SessionAction {
     SetupPlan,
 }
 
-/// Runs the same installation lifecycle used by the CLI, without a second authority.
 /// # Errors
 /// Returns a setup, readiness, or restoration error. No privilege grant is applied here.
 pub fn session_action(action: SessionAction) -> io::Result<String> {
@@ -56,10 +52,7 @@ pub fn session_action(action: SessionAction) -> io::Result<String> {
     String::from_utf8(output).map_err(io::Error::other)
 }
 
-/// Runs the CLI against one explicit daemon socket.
-///
 /// # Errors
-///
 /// Returns an output error when the CLI cannot write its result or diagnostic.
 #[allow(clippy::too_many_lines, reason = "one dispatch table for the CLI grammar")]
 pub fn run<I, O, E>(
@@ -689,10 +682,7 @@ fn validate_fixed<T>(
     validate(value.raw).map(|_| value).map_err(|error| format!("{name} {error}"))
 }
 
-/// Runs the CLI using `LIBREWAVE_SOCKET` or the default user runtime path.
-///
 /// # Errors
-///
 /// Returns an output error when the CLI cannot write its result or diagnostic.
 pub fn run_default<I, O, E>(arguments: I, output: &mut O, errors: &mut E) -> io::Result<i32>
 where
@@ -851,7 +841,6 @@ fn write_mixer<W: Write>(output: &mut W, mixer: &MixerSnapshot) -> io::Result<()
     }
     writeln!(output, "Saved assignments:")?;
     for rule in &mixer.profile.assignments {
-        // The same form that `apps assign` accepts.
         let (kind, identity) = match rule.application {
             librewave_core::ApplicationId::Desktop(name) => ("desktop", name),
             librewave_core::ApplicationId::Executable(name) => ("executable", name),

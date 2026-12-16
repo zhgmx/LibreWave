@@ -7,17 +7,12 @@ const EMPTY: u8 = 0;
 const WRITING: u8 = 1;
 const FULL: u8 = 2;
 
-/// The single producer for a bounded meter handoff.
-///
-/// The slot holds at most one processed-block observation. A full slot is not
-/// overwritten, so a slow reader cannot block realtime processing.
 #[derive(Debug)]
 pub struct MeterPublisher {
     slot: Arc<MeterSlot>,
 }
 
 impl MeterPublisher {
-    /// Creates one empty, single-producer/single-consumer meter slot.
     #[must_use]
     pub fn channel() -> (Self, MeterReader) {
         let slot =
@@ -25,9 +20,6 @@ impl MeterPublisher {
         (Self { slot: Arc::clone(&slot) }, MeterReader { slot })
     }
 
-    /// Publishes one real processed-block observation without waiting.
-    ///
-    /// Returns false when an older observation is pending.
     #[must_use]
     pub fn try_publish(&mut self, meters: BlockMeters) -> bool {
         if self
@@ -48,17 +40,12 @@ impl MeterPublisher {
     }
 }
 
-/// The single consumer for a bounded meter handoff.
 #[derive(Debug)]
 pub struct MeterReader {
     slot: Arc<MeterSlot>,
 }
 
 impl MeterReader {
-    /// Takes the pending processed-block observation, when one exists.
-    ///
-    /// An empty slot means that no new live observation is available. It does
-    /// not represent a zero-valued meter block.
     pub fn try_take(&mut self) -> Option<BlockMeters> {
         if self.slot.state.load(Ordering::Acquire) != FULL {
             return None;

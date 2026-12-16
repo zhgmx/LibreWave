@@ -1,6 +1,3 @@
-//! Serial-free installation ownership of a connected Wave:3 node's ACL.
-//! Permission inspection uses sysfs and filesystem metadata, never USB requests.
-
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +10,6 @@ use std::process::{Command, Stdio};
 const SYS_USB: &str = "/sys/bus/usb/devices";
 const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 
-/// An exact node incarnation and its pre-installation permissions.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessSnapshot {
@@ -29,7 +25,6 @@ pub struct AccessSnapshot {
     pub original_acl: String,
 }
 
-/// Required permission state at an installation boundary.
 #[derive(Clone, Copy)]
 pub enum AccessState {
     Granted,
@@ -37,7 +32,6 @@ pub enum AccessState {
     Restorable,
 }
 
-/// Validate a permission record before using it in a privileged operation.
 /// # Errors
 /// Rejects arbitrary paths, users, ACL fields, and duplicate nodes.
 pub fn validate_snapshots(snapshots: &[AccessSnapshot]) -> io::Result<()> {
@@ -76,7 +70,6 @@ pub fn validate_snapshots(snapshots: &[AccessSnapshot]) -> io::Result<()> {
     Ok(())
 }
 
-/// Read connected normal-mode Wave:3 ACLs before the access rule is installed.
 /// # Errors
 /// Rejects inaccessible, ambiguous, or independently managed permissions.
 pub fn snapshot_access() -> io::Result<Vec<AccessSnapshot>> {
@@ -104,12 +97,6 @@ pub fn snapshot_access() -> io::Result<Vec<AccessSnapshot>> {
     Ok(result)
 }
 
-/// Check the permissions of every connected Wave:3 node.
-///
-/// A recorded node must match its owned state exactly. A node that connected
-/// after setup, for example after a reconnect or a reboot, has no baseline:
-/// `LibreWave` never changes its ACL, but checks that the user has access while
-/// the rule is installed and has none after it is removed.
 /// # Errors
 /// Returns missing ownership, identity, independently changed ACL, or
 /// unrecorded-node access errors.
@@ -118,7 +105,6 @@ pub fn verify_access(snapshots: &[AccessSnapshot], state: AccessState) -> io::Re
     verify_unrecorded(snapshots, state)
 }
 
-/// Check that recorded nodes that are still connected have an unchanged ACL.
 fn verify_owned(snapshots: &[AccessSnapshot], state: AccessState) -> io::Result<()> {
     for (saved, file) in owned_nodes(snapshots)? {
         let original = canonical_acl(&saved.original_acl)?;
@@ -139,7 +125,6 @@ fn verify_owned(snapshots: &[AccessSnapshot], state: AccessState) -> io::Result<
     Ok(())
 }
 
-/// Check the user's access on connected nodes that have no record.
 fn verify_unrecorded(snapshots: &[AccessSnapshot], state: AccessState) -> io::Result<()> {
     // SAFETY: getuid reads the calling user's identity and has no pointer arguments.
     let uid = snapshots.first().map_or_else(|| unsafe { libc::getuid() }, |saved| saved.grant_uid);
@@ -167,8 +152,6 @@ fn verify_unrecorded(snapshots: &[AccessSnapshot], state: AccessState) -> io::Re
     Ok(())
 }
 
-/// Restore original ACLs in the exact privileged installer helper.
-/// Already restored records are idempotent. Foreign changes are preserved.
 /// # Errors
 /// Rejects non-root callers, forged users, or changed ACLs.
 pub fn restore_access(snapshots: &[AccessSnapshot]) -> io::Result<()> {
@@ -190,7 +173,6 @@ pub fn restore_access(snapshots: &[AccessSnapshot]) -> io::Result<()> {
         return Err(invalid("remove the owned access rule before restoring USB ACLs"));
     }
     let nodes = owned_nodes(snapshots)?;
-    // Validate every live ACL before changing any node.
     let mut changes = Vec::new();
     for (saved, file) in nodes {
         let original = canonical_acl(&saved.original_acl)?;
@@ -216,11 +198,9 @@ pub fn restore_access(snapshots: &[AccessSnapshot]) -> io::Result<()> {
             return Err(invalid("original USB ACL restoration was not verified"));
         }
     }
-    // The helper restores recorded nodes only. The caller checks the rest.
     verify_owned(snapshots, AccessState::Restored)
 }
 
-/// Run the bounded privileged helper input. No USB control API is reachable here.
 /// # Errors
 /// Returns decoding, credential, identity, ACL, or output failures.
 pub fn restore_access_input(input: &mut impl Read) -> io::Result<()> {
@@ -233,7 +213,6 @@ pub fn restore_access_input(input: &mut impl Read) -> io::Result<()> {
     restore_access(&records)
 }
 
-/// The connected nodes that match no record: they connected after setup.
 fn unrecorded_nodes(snapshots: &[AccessSnapshot]) -> io::Result<Vec<(PathBuf, File)>> {
     let owned: BTreeSet<PathBuf> =
         owned_nodes(snapshots)?.into_iter().map(|(saved, _)| saved.node.clone()).collect();
@@ -247,8 +226,6 @@ fn unrecorded_nodes(snapshots: &[AccessSnapshot]) -> io::Result<Vec<(PathBuf, Fi
     Ok(result)
 }
 
-/// The connected nodes that match a record exactly. A reconnect or a reboot
-/// creates a new node incarnation, which has no record and is skipped.
 fn owned_nodes(snapshots: &[AccessSnapshot]) -> io::Result<Vec<(&AccessSnapshot, File)>> {
     validate_snapshots(snapshots)?;
     let boot = fs::read_to_string(BOOT_ID)?;
@@ -301,7 +278,6 @@ fn connected_nodes() -> io::Result<Vec<(String, PathBuf)>> {
 }
 
 fn open_node(path: &Path) -> io::Result<File> {
-    // O_PATH obtains metadata authority only. It cannot perform USB I/O.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -312,8 +288,6 @@ fn open_node(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 fn descriptor_path(file: &File) -> PathBuf {
-    // Helpers access this process's pinned O_PATH descriptor, never a device
-    // pathname that could be replaced after identity validation.
     PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()))
 }
 fn read_acl(path: &Path) -> io::Result<String> {

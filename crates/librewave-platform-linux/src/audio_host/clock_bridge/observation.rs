@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const EMPTY: u8 = 0;
 const FULL: u8 = 1;
 
-/// One exact Wave capture clock sample supplied by the capture worker.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CaptureClockObservation {
     clock: ClockObservation,
@@ -26,7 +25,6 @@ impl CaptureClockObservation {
     }
 }
 
-/// One exact `PipeWire` graph position and quantum sample.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphClockObservation {
     clock: ClockObservation,
@@ -34,11 +32,7 @@ pub struct GraphClockObservation {
 }
 
 impl GraphClockObservation {
-    /// Constructs an observation. A graph quantum must contain at least one
-    /// frame; the configured attempt ceiling is checked by the processor.
-    ///
     /// # Errors
-    ///
     /// Returns an error when `quantum_frames` is zero.
     pub const fn try_new(
         clock: ClockObservation,
@@ -61,7 +55,6 @@ impl GraphClockObservation {
     }
 }
 
-/// Why a graph observation was rejected before processing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GraphClockObservationError {
     ZeroQuantum,
@@ -75,7 +68,6 @@ impl fmt::Display for GraphClockObservationError {
 
 impl std::error::Error for GraphClockObservationError {}
 
-/// One exact Wave playback hardware sample and its ALSA application position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlaybackClockObservation {
     hardware: ClockObservation,

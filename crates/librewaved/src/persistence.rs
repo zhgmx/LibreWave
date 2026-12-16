@@ -68,7 +68,6 @@ pub(crate) struct DeviceDesiredState {
     pub(crate) pending: Option<Wave3Control>,
 }
 
-/// Only controls explicitly changed through `LibreWave` become desired state.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
@@ -284,9 +283,6 @@ impl MixerStateStore for FileMixerStateStore {
                 &librewave_platform_linux::desktop_entries::default_assignments(),
             )
         })?;
-        // Saving the first-run profile keeps its detected assignments fixed
-        // across restarts. Without a writable profile, the daemon runs on it
-        // from memory, as it does until a later save succeeds.
         if first_run && let Err(error) = self.save(&profile) {
             eprintln!("librewaved: the first-run mixer profile is not saved: {error}");
         }
@@ -301,8 +297,6 @@ impl MixerStateStore for FileMixerStateStore {
     }
 }
 
-/// Decodes the saved profile. With no saved profile, `first_run` creates the
-/// defaults.
 fn decode_mixer_state(
     value: Option<serde_json::Value>,
     first_run: impl FnOnce() -> MixerProfile,
@@ -326,7 +320,6 @@ fn decode_mixer_state(
     Ok(profile)
 }
 
-/// Validates persisted profiles without recovery, writes, or device access.
 pub(crate) fn check_profiles(root: &Path) -> Result<(), PersistenceError> {
     let device = root.join("device-state.json");
     let mixer = root.join("mixer-state.json");

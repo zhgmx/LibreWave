@@ -1,5 +1,3 @@
-//! Direction-specific ALSA workers and checked runtime observations.
-
 use super::clock_bridge::{BridgeState, ClockBridgeControl};
 use super::pcm::PhysicalPcmParameters;
 use librewave_engine::ClockAttemptEpoch;

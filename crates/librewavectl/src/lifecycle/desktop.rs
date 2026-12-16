@@ -2,8 +2,6 @@ use super::{artifacts::quote_unit_value, engine::InstallPaths, model::DesktopCon
 use std::{io, path::PathBuf};
 
 pub(super) const UNIT: &str = "librewave-desktop.service";
-/// The desktop ID. The client window uses the same application ID, so the
-/// desktop shows this entry's icon for it.
 const APPLICATION_ID: &str = "com.zhgmx.LibreWave";
 const ENTRY: &str = "com.zhgmx.LibreWave.desktop";
 const ICON: &str = include_str!("../../../../assets/librewave.svg");
@@ -16,12 +14,10 @@ pub(super) fn application_entry(paths: &InstallPaths) -> io::Result<PathBuf> {
     Ok(data_home(paths)?.join("applications").join(ENTRY))
 }
 
-/// The application icon in the user `hicolor` theme.
 pub(super) fn application_icon(paths: &InstallPaths) -> io::Result<PathBuf> {
     Ok(data_home(paths)?.join(format!("icons/hicolor/scalable/apps/{APPLICATION_ID}.svg")))
 }
 
-/// Desktop artifacts that live outside the `LibreWave` roots.
 pub(super) fn is_shared_path(path: &std::path::Path, paths: &InstallPaths) -> io::Result<bool> {
     Ok(path == application_entry(paths)? || path == application_icon(paths)?)
 }

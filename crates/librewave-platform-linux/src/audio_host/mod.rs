@@ -1,10 +1,3 @@
-//! Checked ALSA workers and `PipeWire` graph inspection for the Linux host.
-//!
-//! The ALSA adapters open only revalidated PCMs on the card correlated to the
-//! admitted USB candidate. Fake composition tests the direction-specific workers
-//! with the independent-clock bridge. The production host refuses before opening
-//! ALSA until the `PipeWire` graph can own that composition.
-
 use self::alsa::SelectedPcmCard;
 use self::pipewire::RealPipeWireFacade;
 use self::worker::{CapturePcm, PlaybackPcm};
@@ -52,36 +45,23 @@ pub use pcm::{
 #[cfg(test)]
 mod tests;
 
-/// `PipeWire`'s direction for one deliberate endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PipeWireEndpointDirection {
-    /// The node receives frames rendered by applications.
     Input,
-    /// The node produces frames for applications to capture.
     Output,
 }
 
-/// A complete, inspectable plan for one public `PipeWire` endpoint.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointPlan {
-    /// Portable endpoint identity.
     pub endpoint: EndpointId,
-    /// Direction derived from [`EndpointFlow`].
     pub direction: PipeWireEndpointDirection,
-    /// Stable `PipeWire` node name.
     pub node_name: String,
-    /// Human-readable node description.
     pub node_description: String,
-    /// Explicit `PipeWire` media class.
     pub media_class: &'static str,
-    /// Whether `node.virtual` is true.
     pub node_virtual: bool,
 }
 
-/// Builds endpoint plans from the portable allowlist and flow contract.
-///
 /// # Errors
-///
 /// Returns an error for a duplicate endpoint or an endpoint outside
 /// [`DELIBERATE_ENDPOINTS`].
 pub fn endpoint_plans(endpoints: &[EndpointId]) -> Result<Vec<EndpointPlan>, LinuxAudioError> {
@@ -121,7 +101,6 @@ pub fn endpoint_plans(endpoints: &[EndpointId]) -> Result<Vec<EndpointPlan>, Lin
             node_description,
             media_class: match endpoint.flow() {
                 EndpointFlow::PublicSink => "Audio/Sink",
-                // WirePlumber keeps the input and capture ports of a virtual source.
                 EndpointFlow::PublicSource => "Audio/Source/Virtual",
             },
             node_virtual: true,
@@ -130,41 +109,25 @@ pub fn endpoint_plans(endpoints: &[EndpointId]) -> Result<Vec<EndpointPlan>, Lin
     Ok(plans)
 }
 
-/// Coarse resource activity without ALSA card numbers or `PipeWire` object IDs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceActivity {
-    /// No resource is owned.
     Closed,
-    /// The resource exists but is not ready to carry frames.
     Starting,
-    /// The processing path is active.
     Active,
-    /// The resource failed and requires teardown.
     Failed,
 }
 
-/// Why a graph cannot be reported as ready.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GraphNotReady {
-    /// The production adapter cannot create frame-carrying endpoint streams.
     EndpointStreamTransportUnavailable,
 }
 
-/// Inspectable production resource state for reconciliation and diagnostics.
-///
-/// This state contains portable endpoint identities and aggregate counters. It
-/// does not expose card numbers, PCM names, USB topology, or `PipeWire` object IDs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AudioResourceState {
-    /// Whether the host owns a `PipeWire` core connection resource.
     pub pipewire_connection_owned: bool,
-    /// Physical capture state.
     pub capture: ResourceActivity,
-    /// Physical playback state.
     pub playback: ResourceActivity,
-    /// Endpoints created by the current host attempt.
     pub published_endpoints: Vec<EndpointId>,
-    /// Explicit readiness boundary, when present.
     pub not_ready: Option<GraphNotReady>,
 }
 
@@ -180,46 +143,26 @@ impl Default for AudioResourceState {
     }
 }
 
-/// A classified Linux audio host failure.
 #[derive(Debug, Eq, PartialEq)]
 pub enum LinuxAudioError {
-    /// A reviewed read-only USB admission probe failed.
     DeviceAdmission(librewave_core::AdmissionError),
-    /// The admitted candidate did not identify exactly one ALSA card.
     AmbiguousAlsaCard,
-    /// The candidate had no stable ALSA card identifier.
     MissingAlsaCardId,
-    /// The ALSA card identifier cannot be interpolated into a safe PCM name.
     InvalidAlsaCardId,
-    /// The candidate no longer resolves to the same USB topology and ALSA card.
     AlsaCardChanged,
-    /// The selected ALSA card has zero or multiple PCMs for a required direction.
     AmbiguousPcmDirection { direction: &'static str },
-    /// A safe ALSA wrapper operation failed.
     Alsa(String),
-    /// ALSA did not apply packed signed `S24_3LE` for the requested direction.
     UnsupportedPcmFormat { direction: PcmDirection },
-    /// ALSA adjusted the exact rate, channels, period, buffer, or access mode.
     PcmConfigurationAdjusted { direction: PcmDirection },
-    /// ALSA adjusted the required monotonic timestamp configuration.
     PcmTimestampConfigurationAdjusted { direction: PcmDirection },
-    /// ALSA adjusted the playback threshold that prevents automatic start.
     PlaybackStartThresholdAdjusted,
-    /// A `PipeWire` wrapper operation failed.
     PipeWire(String),
-    /// `PipeWire` still exposes the admitted physical card or one of its nodes.
     PhysicalNodeExposed,
-    /// The lifecycle requested an unknown set of physical nodes to hide.
     InvalidHiddenPhysicalNodeContract,
-    /// A requested endpoint is not part of the portable product contract.
     EndpointNotAllowed(EndpointId),
-    /// An endpoint appeared more than once in one publication request.
     DuplicateEndpoint(EndpointId),
-    /// The production adapter cannot create frame-carrying endpoint streams.
     EndpointStreamTransportUnavailable,
-    /// One or more owned resources could not be closed.
     TeardownFailed,
-    /// An owned audio attempt failed at a named startup or progress boundary.
     AudioAttempt { phase: &'static str, reason: String },
 }
 
@@ -306,10 +249,6 @@ trait PipeWireFacade {
     fn owns_connection(&self) -> bool;
 }
 
-/// The production Linux implementation of [`AudioHost`].
-///
-/// Stage 2 can inspect `PipeWire`, but it refuses audio startup before ALSA
-/// opens until the production graph can own the clock bridge.
 pub struct LinuxAudioHost {
     pipewire: Box<dyn PipeWireFacade>,
     not_ready: Option<GraphNotReady>,
@@ -325,7 +264,6 @@ impl fmt::Debug for LinuxAudioHost {
 }
 
 impl LinuxAudioHost {
-    /// Creates the production host at its Stage 2 readiness boundary.
     #[must_use]
     pub fn new() -> Self {
         Self::with_facade(Box::new(RealPipeWireFacade::default()))
@@ -335,7 +273,6 @@ impl LinuxAudioHost {
         Self { pipewire, not_ready: None }
     }
 
-    /// Returns a current snapshot of resources owned by this host.
     #[must_use]
     pub fn resource_state(&self) -> AudioResourceState {
         AudioResourceState {

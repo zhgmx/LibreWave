@@ -1,5 +1,3 @@
-//! Exact Wave:3 PCM geometry and packed signed 24-bit conversion.
-
 use std::fmt;
 
 pub const WAVE3_PCM_RATE_HZ: u32 = 48_000;
@@ -22,7 +20,6 @@ const S24_MIN: i32 = -8_388_608;
 const S24_MAX: i32 = 8_388_607;
 const S24_SCALE: f64 = 8_388_608.0;
 
-/// One physical Wave:3 PCM direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PcmDirection {
     Capture,
@@ -38,7 +35,6 @@ impl PcmDirection {
     }
 }
 
-/// Independent period and buffer geometry for one PCM direction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PcmBufferConfig {
     period_frames: u32,
@@ -46,10 +42,7 @@ pub struct PcmBufferConfig {
 }
 
 impl PcmBufferConfig {
-    /// Constructs nonzero geometry whose period fits in its buffer.
-    ///
     /// # Errors
-    ///
     /// Returns an error for a zero value or a period larger than its buffer.
     pub fn try_new(period_frames: u32, buffer_frames: u32) -> Result<Self, PcmConfigError> {
         if period_frames == 0 {
@@ -75,7 +68,6 @@ impl PcmBufferConfig {
     }
 }
 
-/// The only admitted Wave:3 physical PCM mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Wave3PhysicalIoConfig {
     capture: PcmBufferConfig,
@@ -83,13 +75,7 @@ pub struct Wave3PhysicalIoConfig {
 }
 
 impl Wave3PhysicalIoConfig {
-    /// Constructs independent capture and playback geometry.
-    ///
-    /// Both directions use packed signed `S24_3LE` at exactly 48 kHz. Capture
-    /// is mono and playback is stereo. Those properties are not configurable.
-    ///
     /// # Errors
-    ///
     /// Returns an error for invalid direction geometry or arithmetic overflow.
     pub fn try_new(
         capture_period_frames: u32,
@@ -117,10 +103,7 @@ impl Wave3PhysicalIoConfig {
         self.playback
     }
 
-    /// Returns the checked byte count for one capture period.
-    ///
     /// # Errors
-    ///
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn capture_period_bytes(self) -> Result<usize, PcmConfigError> {
         checked_audio_bytes(
@@ -130,10 +113,7 @@ impl Wave3PhysicalIoConfig {
         )
     }
 
-    /// Returns the checked byte count for the capture buffer.
-    ///
     /// # Errors
-    ///
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn capture_buffer_bytes(self) -> Result<usize, PcmConfigError> {
         checked_audio_bytes(
@@ -143,10 +123,7 @@ impl Wave3PhysicalIoConfig {
         )
     }
 
-    /// Returns the checked byte count for one playback period.
-    ///
     /// # Errors
-    ///
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn playback_period_bytes(self) -> Result<usize, PcmConfigError> {
         checked_audio_bytes(
@@ -156,10 +133,7 @@ impl Wave3PhysicalIoConfig {
         )
     }
 
-    /// Returns the checked byte count for the playback buffer.
-    ///
     /// # Errors
-    ///
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn playback_buffer_bytes(self) -> Result<usize, PcmConfigError> {
         checked_audio_bytes(
@@ -193,7 +167,6 @@ pub(super) struct PhysicalPcmParameters {
     pub(super) buffer_frames: u32,
 }
 
-/// Why physical PCM geometry is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PcmConfigError {
     ZeroPeriod,
@@ -226,7 +199,6 @@ pub(super) fn checked_audio_bytes(frames: usize, channels: usize) -> Result<usiz
         .ok_or(PcmConfigError::GeometryOverflow)
 }
 
-/// Why one packed audio block is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackedS24Error {
     InvalidChannels { actual: usize },

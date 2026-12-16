@@ -1,7 +1,3 @@
-//! The channel pop-up: channel name, order, and application rules.
-//!
-//! Application selection stays on the versioned daemon interface. The list of
-//! installed applications comes from desktop entries and changes nothing.
 use super::{
     Shell,
     controls::{Tone, activate, button_face, caption, icon, icon_button, identified, label, tip},
@@ -27,7 +23,6 @@ use std::time::{Duration, Instant};
 
 const MENU_WIDTH: f32 = 380.;
 
-/// Installed applications, read once when a channel pop-up first opens.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) enum Installed {
     #[default]
@@ -44,8 +39,6 @@ impl Installed {
         }
     }
 
-    /// The installed entry for an application identity: the desktop ID, or
-    /// the program that the entry starts.
     fn find(&self, application: ApplicationId) -> Option<&InstalledApplication> {
         let list = self.list();
         match application {
@@ -91,7 +84,6 @@ fn kind_of(application: ApplicationId) -> (RuleKind, InputName) {
     }
 }
 
-/// One selectable row in the application list.
 struct Choice {
     key: String,
     application: ApplicationId,
@@ -131,8 +123,6 @@ impl Shell {
         self.load_installed_applications(cx);
     }
 
-    /// Sets the custom entry, creating it when the pop-up opens. It also
-    /// filters the list, so the pop-up redraws whenever its text changes.
     fn set_assignment_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(field) = &self.assignment_name {
             field.update(cx, |field, cx| field.set_value(text, cx));
@@ -194,12 +184,6 @@ impl Shell {
         self.send(command, cx);
     }
 
-    /// Decides whether typed text names an app ID or an executable.
-    ///
-    /// A file chosen with the picker keeps the kind it was chosen as. Text
-    /// that names an installed or playing application takes that kind. Other
-    /// text with a dot reads as a reverse-domain app ID, such as
-    /// `com.spotify.Client`, and anything else as an executable name.
     pub(super) fn rule_kind(&self, text: &str) -> RuleKind {
         let text = text.trim();
         if let Some((picked, kind)) = &self.picked_rule
@@ -222,8 +206,6 @@ impl Shell {
         if text.contains('.') { RuleKind::Desktop } else { RuleKind::Executable }
     }
 
-    /// Fills the custom entry from a chosen file. A desktop entry gives its
-    /// desktop ID; any other file gives its name as an executable.
     fn choose_application_file(cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -313,7 +295,6 @@ impl Shell {
 }
 
 impl Shell {
-    /// The pop-up for one channel, anchored under its strip heading.
     pub(super) fn channel_menu(
         &self,
         snapshot: &Snapshot,
@@ -326,7 +307,6 @@ impl Shell {
             .occlude()
             .w(px(MENU_WIDTH))
             .rounded(px(RADIUS_CARD))
-            // Lighter than the fields, so they read as inset entries.
             .bg(rgb(GROUP))
             .shadow(vec![
                 BoxShadow::new(px(0.), px(16.), gpui::black().opacity(0.55)).blur_radius(px(48.)),
@@ -338,7 +318,6 @@ impl Shell {
             .child(self.application_list(snapshot, source, cx))
             .child(div().h(px(1.)).bg(rgb(LINE)))
             .child(self.custom_entry(cx))
-            // The note keeps its line when empty, so the menu never changes height.
             .child(div().h(px(NOTE_HEIGHT)).flex().flex_col().children(self.routing_note()))
             .children(self.removal_footer(snapshot, source, cx));
         deferred(
@@ -396,7 +375,6 @@ impl Shell {
             ))
     }
 
-    /// Rules for this channel, then playing applications, then installed ones.
     fn application_list(
         &self,
         snapshot: &Snapshot,
@@ -494,7 +472,6 @@ impl Shell {
         list
     }
 
-    /// Whether an installed entry is already listed as a playing application.
     fn is_playing(&self, application: ApplicationId, entry: &InstalledApplication) -> bool {
         let Some(ApplicationSnapshot::Ready { applications, .. }) = &self.applications else {
             return false;
@@ -506,7 +483,6 @@ impl Shell {
         })
     }
 
-    /// Playing applications that are not assigned to this channel yet.
     fn active_choices(
         &self,
         snapshot: &Snapshot,
@@ -633,7 +609,6 @@ impl Shell {
         list
     }
 
-    /// A custom rule: its kind, its identity, and a file picker that fills it.
     fn custom_entry(&self, cx: &mut Context<Self>) -> Div {
         let text = self
             .assignment_name
@@ -682,7 +657,6 @@ impl Shell {
         ))
     }
 
-    /// Removes a software input after a confirmation. Built-in inputs have none.
     fn removal_footer(
         &self,
         snapshot: &Snapshot,
@@ -727,7 +701,6 @@ impl Shell {
         )
     }
 
-    /// Routing progress and conditions that limit assignment.
     fn routing_note(&self) -> Option<Div> {
         let text = match &self.applications {
             Some(ApplicationSnapshot::Ready { movement, route, unidentified_streams, .. }) => {
@@ -779,7 +752,6 @@ impl Shell {
     }
 }
 
-/// The application's own icon, or a generic glyph when it has none.
 fn application_icon(path: Option<std::path::PathBuf>, kind: RuleKind, assigned: bool) -> Div {
     let tile = div().size(px(28.)).flex_shrink_0().flex().items_center().justify_center();
     match path {
@@ -857,7 +829,6 @@ mod tests {
         cx.simulate_click(opener.center(), gpui::Modifiers::none());
         let menu = cx.debug_bounds("channel-menu").expect("open menu");
         assert_eq!(cx.debug_bounds("fader-2-monitor"), Some(before), "the strip moved");
-        // The fixture application is listed and the filter can hide it.
         assert!(cx.debug_bounds("app-installed-0").is_some());
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
@@ -902,7 +873,6 @@ mod tests {
         let music = cx.debug_bounds("edit-input-3").expect("music edit button");
         cx.simulate_click(music.center(), gpui::Modifiers::none());
         assert!(cx.debug_bounds("channel-menu").is_some());
-        // Another client removed the input.
         view.update(cx, |view, cx| {
             view.snapshot = Some(without);
             cx.notify();
@@ -910,7 +880,6 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert!(view.application_input.is_none()));
         assert!(cx.debug_bounds("channel-menu").is_none());
-        // Nothing invisible blocks the next click.
         let system = cx.debug_bounds("edit-input-2").expect("system edit button");
         cx.simulate_click(system.center(), gpui::Modifiers::none());
         view.read_with(cx, |view, _| assert_eq!(view.application_input, Some(SourceId::new(2))));
@@ -942,7 +911,6 @@ mod tests {
                 assert_eq!(view.picked_rule, Some((text.to_owned(), kind)), "{path}");
             });
         }
-        // Cancelling the dialog keeps the last choice.
         let choose = cx.debug_bounds("choose-application").expect("file picker button");
         cx.simulate_click(choose.center(), gpui::Modifiers::none());
         cx.simulate_path_prompt_response(|_| None);
@@ -1003,12 +971,10 @@ mod tests {
     #[test]
     fn typed_identities_choose_their_rule_kind_without_a_toggle() {
         let mut shell = shell_with(Snapshot::empty());
-        // The fixture installs `org.test.Player`, which starts `player`.
         assert_eq!(shell.rule_kind("org.test.Player"), RuleKind::Desktop);
         assert_eq!(shell.rule_kind(" player "), RuleKind::Executable);
         assert_eq!(shell.rule_kind("com.example.Unknown"), RuleKind::Desktop);
         assert_eq!(shell.rule_kind("unknown-tool"), RuleKind::Executable);
-        // A file chosen as an executable stays one even with a dot in its name.
         shell.picked_rule = Some(("tool.bin".to_owned(), RuleKind::Executable));
         assert_eq!(shell.rule_kind("tool.bin"), RuleKind::Executable);
         assert_eq!(shell.rule_kind("tool.bin2"), RuleKind::Desktop);

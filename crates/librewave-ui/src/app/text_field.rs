@@ -1,9 +1,3 @@
-//! The one single-line text entry used everywhere in the client.
-//!
-//! It supports the usual desktop editing set: character, word, and line
-//! movement with or without selection, word deletion, mouse and double- or
-//! triple-click selection, the clipboard, undo and redo, and input methods.
-//! Enter emits [`Submitted`], so the owner can save without a second button.
 use super::theme::{CONTROL, FAINT, FOCUS, INK, MONITOR, PANEL, RADIUS};
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
@@ -13,13 +7,10 @@ use gpui::{
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// The most undo steps a field keeps.
 const HISTORY: usize = 100;
 
-/// Emitted when the person presses Enter in a field.
 pub(super) struct Submitted;
 
-/// The kind of the last edit. Typing in a row joins one undo step.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Edit {
     #[default]
@@ -82,7 +73,6 @@ impl TextState {
         self.last_edit = Edit::None;
     }
 
-    /// Saves the state before an edit. Consecutive typing is one step.
     fn record(&mut self, edit: Edit) {
         if !(edit == Edit::Typing && self.last_edit == Edit::Typing) {
             self.undo.push(self.snapshot());
@@ -122,7 +112,6 @@ impl TextState {
         inserted
     }
 
-    /// Deletes the selection, or the text between the cursor and `to`.
     fn delete_to(&mut self, to: usize) {
         if self.selection().is_empty() {
             self.anchor = to;
@@ -158,7 +147,6 @@ impl TextState {
             .map_or(self.cursor, |g| self.cursor + g.len())
     }
 
-    /// The start of the word before the cursor, skipping spaces.
     fn word_start(&self) -> usize {
         self.value[..self.cursor]
             .split_word_bound_indices()
@@ -166,7 +154,6 @@ impl TextState {
             .map_or(0, |(index, _)| index)
     }
 
-    /// The end of the word after the cursor, skipping spaces.
     fn word_end(&self) -> usize {
         self.value[self.cursor..]
             .split_word_bound_indices()
@@ -174,7 +161,6 @@ impl TextState {
             .map_or(self.value.len(), |(index, word)| self.cursor + index + word.len())
     }
 
-    /// The word, space run, or punctuation mark at a byte offset.
     fn word_at(&self, offset: usize) -> Range<usize> {
         self.value
             .split_word_bound_indices()
@@ -216,7 +202,6 @@ impl TextField {
         }
     }
 
-    /// Text shown in a faint color while the field is empty.
     pub(super) const fn with_placeholder(mut self, placeholder: &'static str) -> Self {
         self.placeholder = placeholder;
         self
@@ -226,7 +211,6 @@ impl TextField {
         &self.text.value
     }
 
-    /// Replaces the whole value as one undoable edit.
     pub(super) fn set_value(&mut self, value: &str, cx: &mut Context<Self>) {
         self.text.record(Edit::Other);
         self.text.value = value.replace(['\r', '\n', '\t'], " ");
@@ -286,7 +270,6 @@ impl TextField {
             (false, _, "backspace") => self.text.delete_to(self.text.previous()),
             (false, false, "delete") => self.text.delete_to(self.text.next()),
             (_, _, "enter") => {
-                // A held key repeats. One press submits once.
                 if !event.is_held {
                     cx.emit(Submitted);
                 }
@@ -593,7 +576,6 @@ mod tests {
 
     #[test]
     fn words_skip_spaces_and_typing_joins_one_undo_step() {
-        // Unicode word boundaries keep a dotted ID such as `org.kde` together.
         let mut text = TextState::new("org.kde ark");
         assert_eq!(text.word_start(), 8);
         text.cursor = 0;

@@ -9,12 +9,6 @@ const EMPTY: u8 = 0;
 const WRITING: u8 = 1;
 const FULL: u8 = 2;
 
-/// The single producer for the bounded control handoff.
-///
-/// The handoff holds one complete pending snapshot. `ControlStager` is not
-/// cloneable, and staging requires mutable access. One producer may move the
-/// handle between threads, but concurrent producers are outside the contract.
-/// A full slot is never overwritten.
 #[derive(Debug)]
 pub struct ControlStager {
     config: MixerConfig,
@@ -22,12 +16,7 @@ pub struct ControlStager {
 }
 
 impl ControlStager {
-    /// Validates and stages a complete snapshot for the next nonzero block.
-    ///
-    /// Fader coefficients are calculated here, outside realtime processing.
-    ///
     /// # Errors
-    ///
     /// Returns a mapping error for an incoherent source-control set or
     /// [`StageError::Full`] while a snapshot is pending.
     pub fn try_stage(
@@ -39,12 +28,6 @@ impl ControlStager {
         Ok(())
     }
 
-    /// Reserves a complete update without making it visible to the audio thread.
-    ///
-    /// Dropping the returned transaction cancels it. Commit only after graph
-    /// preparation and profile persistence succeed. The consumer keeps using
-    /// its previous controls while the transaction is prepared.
-    ///
     /// # Errors
     /// Returns a mapping error for invalid controls or [`StageError::Full`]
     /// when another prepared or published update occupies the slot.
@@ -77,7 +60,6 @@ pub struct PreparedControls {
 }
 
 impl PreparedControls {
-    /// Publishes the complete update for the next accepted audio block.
     pub fn commit(mut self) {
         self.slot.state.store(FULL, Ordering::Release);
         self.committed = true;
@@ -92,7 +74,6 @@ impl Drop for PreparedControls {
     }
 }
 
-/// Why a complete source-control mapping is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlMappingError {
     ControlCount { expected: usize, actual: usize },
@@ -116,7 +97,6 @@ impl fmt::Display for ControlMappingError {
 
 impl std::error::Error for ControlMappingError {}
 
-/// Why a control snapshot could not be staged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StageError {
     Controls(ControlMappingError),
@@ -148,7 +128,6 @@ impl ControlConsumer {
         (ControlStager { config, slot: Arc::clone(&slot) }, Self { slot })
     }
 
-    /// Consumes the published snapshot without cloning or dropping the Arc.
     pub(crate) fn take(&self) -> Option<ControlSnapshot> {
         if self.slot.state.load(Ordering::Acquire) != FULL {
             return None;

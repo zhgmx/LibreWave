@@ -1,5 +1,3 @@
-//! Offline bridges between the Wave capture, `PipeWire` graph, and Wave playback clocks.
-
 use super::pcm::{
     PackedS24Error, WAVE3_CAPTURE_CHANNELS, WAVE3_PLAYBACK_CHANNELS, Wave3PhysicalIoConfig,
     decode_s24_3le, encode_s24_3le, packed_frame_count,
@@ -37,7 +35,6 @@ use spsc::{
 #[path = "clock_bridge/tests.rs"]
 pub(super) mod tests;
 
-/// One of the three independent frame-position domains.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BridgeClockDomain {
     WaveCapture,
@@ -45,7 +42,6 @@ pub enum BridgeClockDomain {
     WavePlayback,
 }
 
-/// The explicit lifecycle of one offline bridge attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum BridgeState {
@@ -88,7 +84,6 @@ impl BridgeState {
     }
 }
 
-/// Caller-selected resources and controller policy for one direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionBridgeConfig {
     fifo_capacity_frames: usize,
@@ -99,10 +94,7 @@ pub struct DirectionBridgeConfig {
 }
 
 impl DirectionBridgeConfig {
-    /// Checks one direction's caller-selected resource and control policy.
-    ///
     /// # Errors
-    ///
     /// Returns an error for zero capacity, matcher/controller/estimator ratio
     /// bounds that differ, or a startup range that does not fit in the FIFO.
     pub fn try_new(
@@ -147,7 +139,6 @@ impl DirectionBridgeConfig {
     }
 }
 
-/// Complete caller-selected policy for the offline bridge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClockBridgeConfig {
     attempt_epoch: ClockAttemptEpoch,
@@ -166,10 +157,7 @@ impl ClockBridgeConfig {
         self.attempt_epoch
     }
 
-    /// Checks the two direction policies against the graph resource ceiling.
-    ///
     /// # Errors
-    ///
     /// Returns an error for a zero graph limit, wrong matcher channel count,
     /// or insufficient capture matcher output capacity.
     pub fn try_new(
@@ -206,7 +194,6 @@ impl ClockBridgeConfig {
     }
 }
 
-/// Why an offline bridge could not be built.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BridgeBuildError {
     ZeroFifoCapacity,
@@ -262,7 +249,6 @@ impl fmt::Display for BridgeBuildError {
 
 impl std::error::Error for BridgeBuildError {}
 
-/// Why a complete mixer profile could not be staged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BridgeControlError {
     Profile(MixerProfileError),
@@ -277,7 +263,6 @@ impl fmt::Display for BridgeControlError {
 
 impl std::error::Error for BridgeControlError {}
 
-/// Stable playback-submission failure classes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaybackWriteError {
     AgainRetryLimit { accepted_frames: usize },
@@ -306,18 +291,13 @@ impl PlaybackWriteError {
     }
 }
 
-/// Playback application progress reported after one worker submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlaybackSubmissionProgress {
     pub frames_submitted: usize,
 }
 
-/// The delivery boundary used by the offline playback worker.
 pub trait PlaybackPeriodSubmitter: Send {
-    /// Submits one complete packed period to ALSA's application side.
-    ///
     /// # Errors
-    ///
     /// Returns a classified worker failure if the period was not delivered.
     fn submit_packed_s24_3le(
         &mut self,
@@ -326,7 +306,6 @@ pub trait PlaybackPeriodSubmitter: Send {
     ) -> Result<PlaybackSubmissionProgress, PlaybackWriteError>;
 }
 
-/// Why an offline bridge boundary failed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BridgeError {
     AttemptFaulted,
@@ -537,7 +516,6 @@ impl Drop for ActivityGuard<'_> {
     }
 }
 
-/// Control-side ownership for lifecycle and mixer updates.
 #[derive(Debug)]
 pub struct ClockBridgeControl {
     stager: ControlStager,
@@ -552,12 +530,7 @@ impl ClockBridgeControl {
         self.shared.state()
     }
 
-    /// Completes a pending startup gate after the playback boundary commits.
-    /// Existing capture and graph boundaries can finish while the gate is
-    /// closed. New processing boundaries cannot start in `PrimingCheck`.
-    ///
     /// # Errors
-    ///
     /// Returns a terminal FIFO sequence error or a changed bridge state.
     pub fn progress_priming_check(&mut self) -> Result<BridgeState, BridgeError> {
         if self.state() != BridgeState::PrimingCheck {
@@ -591,7 +564,6 @@ impl ClockBridgeControl {
         self.shared.attempt_epoch
     }
 
-    /// Keep the PCM running during endpoint construction without queuing stale audio.
     pub(super) fn warm_up_capture(&mut self) -> Result<(), BridgeError> {
         if self.shared.transition(BridgeState::Allocated, BridgeState::CaptureWarmup) {
             Ok(())
@@ -600,10 +572,7 @@ impl ClockBridgeControl {
         }
     }
 
-    /// Starts capture FIFO priming when the graph is ready.
-    ///
     /// # Errors
-    ///
     /// Returns an error if priming has already started or the attempt stopped.
     pub fn start_capture(&mut self) -> Result<(), BridgeError> {
         let state = self.state();
@@ -616,10 +585,7 @@ impl ClockBridgeControl {
         }
     }
 
-    /// Enables offline delivery after all priming work completes.
-    ///
     /// # Errors
-    ///
     /// Returns an error unless the attempt is in `Primed` with no boundary in flight.
     pub fn activate(&mut self) -> Result<(), BridgeError> {
         match self.state() {
@@ -664,21 +630,13 @@ impl ClockBridgeControl {
         }
     }
 
-    /// Stages one complete mixer profile for the next graph boundary.
-    ///
     /// # Errors
-    ///
     /// Returns an error for an invalid profile or a full control handoff.
     pub fn try_stage_profile(&mut self, profile: &MixerProfile) -> Result<(), BridgeControlError> {
         self.try_prepare_profile(profile)?.commit();
         Ok(())
     }
 
-    /// Reserves a profile update without changing the current audio controls.
-    ///
-    /// The control owner commits after persistence and graph preparation.
-    /// Dropping the transaction cancels the update.
-    ///
     /// # Errors
     /// Returns an error for an invalid profile or an occupied handoff slot.
     pub fn try_prepare_profile(
@@ -695,10 +653,7 @@ impl ClockBridgeControl {
         }
     }
 
-    /// Marks teardown complete after every processing owner has quiesced.
-    ///
     /// # Errors
-    ///
     /// Returns an error before `Quiescing` or while any owner is in flight.
     pub fn finish_teardown(&mut self) -> Result<(), BridgeError> {
         let state = self.state();
@@ -719,7 +674,6 @@ impl ClockBridgeControl {
     }
 }
 
-/// All single-owner roles created for one offline attempt.
 pub struct ClockBridgeParts {
     pub capture_ingress: CaptureIngress,
     pub graph: GraphClockProcessor,
@@ -729,10 +683,7 @@ pub struct ClockBridgeParts {
 }
 
 impl ClockBridgeParts {
-    /// Allocates, warms, and splits one offline bridge before any worker starts.
-    ///
     /// # Errors
-    ///
     /// Returns an error for invalid physical geometry, profile or bridge
     /// policy, a matcher failure, or a failed bounded allocation.
     #[allow(clippy::too_many_lines)]
@@ -994,7 +945,6 @@ fn profile_controls(profile: &MixerProfile) -> Result<Vec<SourceControls>, Mixer
     Ok(profile.sources.iter().map(|source| source.controls).collect())
 }
 
-/// The capture-worker owner of the mono capture FIFO producer.
 #[derive(Debug)]
 pub struct CaptureIngress {
     producer: Producer<WAVE3_CAPTURE_CHANNELS>,
@@ -1006,7 +956,6 @@ pub struct CaptureIngress {
     shared: Arc<SharedAttempt>,
 }
 
-/// Whether a checked clock sample entered its no-overwrite handoff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObservationPublication {
     CaptureWarmup,
@@ -1014,7 +963,6 @@ pub enum ObservationPublication {
     NotPublishedHandoffFull,
 }
 
-/// One accepted capture-domain publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CapturePublishReport {
     pub application_start_frame: u64,
@@ -1025,7 +973,6 @@ pub struct CapturePublishReport {
     pub observation_publication: ObservationPublication,
 }
 
-/// One in-flight capture boundary from completed-read accounting through publication.
 pub struct CaptureReadBoundary<'a> {
     ingress: &'a mut CaptureIngress,
     application_start_frame: u64,
@@ -1045,22 +992,17 @@ impl fmt::Debug for CaptureReadBoundary<'_> {
 }
 
 impl CaptureReadBoundary<'_> {
-    /// Returns the attempt epoch used by the status validator.
     #[must_use]
     pub fn attempt_epoch(&self) -> ClockAttemptEpoch {
         self.ingress.shared.attempt_epoch
     }
 
-    /// Returns the application position immediately after the completed read.
     #[must_use]
     pub const fn application_end_frame(&self) -> u64 {
         self.application_end_frame
     }
 
-    /// Publishes the complete captured prefix and ends this capture boundary.
-    ///
     /// # Errors
-    ///
     /// Returns a terminal error for geometry, position, packed data,
     /// non-finite samples, or insufficient FIFO capacity.
     #[allow(
@@ -1145,8 +1087,6 @@ impl CaptureReadBoundary<'_> {
             ObservationPublication::NotPublishedHandoffFull
         };
         ingress.last_observation = Some(clock);
-        // Leave room for capture frames that arrive before the first mixer cycle.
-        // The final check still uses the full target and its configured guard.
         if ingress.shared.state() == BridgeState::CapturePriming
             && fill >= ingress.shared.capture_target.saturating_sub(ingress.shared.capture_guard)
         {
@@ -1189,10 +1129,7 @@ impl CaptureIngress {
         self.shared.state()
     }
 
-    /// Records one completed ALSA read before its status sample is obtained.
-    ///
     /// # Errors
-    ///
     /// Returns a state error, an invalid frame count, or checked position
     /// overflow. A terminal validation error faults the bridge attempt.
     pub fn record_completed_read(
@@ -1244,7 +1181,6 @@ impl CaptureIngress {
     }
 }
 
-/// Raw graph-side System buffers and their explicit connection state.
 #[derive(Clone, Copy, Debug)]
 pub struct GraphInputSignal<'a> {
     connected: bool,
@@ -1273,14 +1209,12 @@ impl<'a> GraphInputSignal<'a> {
     }
 }
 
-/// One identified software signal at a graph boundary.
 #[derive(Clone, Copy, Debug)]
 pub struct GraphInput<'a> {
     pub source: librewave_core::SourceId,
     pub signal: GraphInputSignal<'a>,
 }
 
-/// Direct graph-time output buffers for the three mixer endpoints.
 pub struct GraphOutputBuffers<'a> {
     pub microphone_left: &'a mut [f32],
     pub microphone_right: &'a mut [f32],
@@ -1290,7 +1224,6 @@ pub struct GraphOutputBuffers<'a> {
     pub stream_right: &'a mut [f32],
 }
 
-/// One successful graph-domain boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphProcessReport {
     pub start_frame: u64,
@@ -1302,7 +1235,6 @@ pub struct GraphProcessReport {
     pub observation_publication: ObservationPublication,
 }
 
-/// How one state-driven graph boundary treated its public outputs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GraphBoundaryDelivery {
     DiscardedFilterDelay,
@@ -1311,7 +1243,6 @@ pub enum GraphBoundaryDelivery {
     Delivered,
 }
 
-/// The PipeWire-data-loop owner of the mixer and capture bridge consumer.
 pub struct GraphClockProcessor {
     capture_consumer: Consumer<WAVE3_CAPTURE_CHANNELS>,
     playback_producer: Producer<WAVE3_PLAYBACK_CHANNELS>,
@@ -1348,18 +1279,11 @@ impl fmt::Debug for GraphClockProcessor {
 }
 
 impl GraphClockProcessor {
-    /// The ordered software inputs fixed when this graph was constructed.
     #[must_use]
     pub fn software_sources(&self) -> &[librewave_core::SourceId] {
         &self.software_sources
     }
 
-    /// Advances the graph clock while capture warms up or the workers are parked.
-    ///
-    /// `PipeWire` continues to call an active filter while the control owner
-    /// checks the final startup guards. No mixer or FIFO work is allowed at
-    /// that boundary, but its clock position must remain continuous when the
-    /// attempt becomes active.
     pub(super) fn try_silence_boundary(
         &mut self,
         observation: GraphClockObservation,
@@ -1431,10 +1355,7 @@ impl GraphClockProcessor {
         Ok(true)
     }
 
-    /// Processes one graph observation according to the attempt state.
-    ///
     /// # Errors
-    ///
     /// Returns a state error before work starts, or a terminal error for a
     /// clock observation, fixed quantum, buffer, FIFO, estimator, controller,
     /// ASRC, or mixer failure.
@@ -1829,7 +1750,6 @@ fn deinterleave(interleaved: &[f32], left: &mut [f32], right: &mut [f32]) {
     }
 }
 
-/// One successful playback-domain period.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlaybackProcessReport {
     pub application_start_frame: u64,
@@ -1840,7 +1760,6 @@ pub struct PlaybackProcessReport {
     pub delivery: PlaybackBoundaryDelivery,
 }
 
-/// How one state-driven playback boundary handled its output period.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlaybackBoundaryDelivery {
     DiscardedFilterDelay,
@@ -1849,7 +1768,6 @@ pub enum PlaybackBoundaryDelivery {
     SubmittedActive,
 }
 
-/// The playback-worker owner of the stereo matcher and FIFO consumer.
 pub struct PlaybackEgress {
     consumer: Consumer<WAVE3_PLAYBACK_CHANNELS>,
     capture_fill_observer: FillObserver<WAVE3_CAPTURE_CHANNELS>,
@@ -1898,10 +1816,7 @@ impl PlaybackEgress {
         self.shared.state()
     }
 
-    /// Processes one observed playback boundary according to attempt state.
-    ///
     /// # Errors
-    ///
     /// Returns a state error before work starts, or a terminal error for
     /// observation, FIFO, estimator, controller, ASRC, packed conversion,
     /// submitter failure, or wrong application progress.
@@ -2097,10 +2012,6 @@ impl PlaybackEgress {
         if state == BridgeState::PlaybackStabilizing
             && hardware_progress == HardwareProgress::Advanced
         {
-            // These fills are only a hint. The control owner checks both
-            // published sequences after all boundaries leave the gate.
-            // Avoid pausing a graph boundary when either FIFO is plainly
-            // outside its startup guard.
             let capture_near_target =
                 self.capture_fill_observer.stable_fill_frames().is_ok_and(|capture_fill| {
                     within_guard(

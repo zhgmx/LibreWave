@@ -1,4 +1,3 @@
-//! The Settings dialog: audio, setup, and the daemon connection.
 use super::chrome::error_banner;
 use super::controls::{
     Tone, action_button, activate, button_face, caption, dot, icon, icon_button, label,
@@ -15,7 +14,6 @@ use gpui::{
 };
 use librewave_core::{Command, MixerRuntimeState, ServiceState};
 
-/// One page of the Settings dialog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SettingsPane {
     Audio,
@@ -88,7 +86,6 @@ impl Shell {
                     .tab_stop(false)
                     .occlude()
                     .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                        // A click in the confirmation dialog keeps Settings open.
                         if this.confirmation.is_some() {
                             return;
                         }
@@ -229,7 +226,6 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Restores the default mixer profile after a confirmation.
     fn reset_row(&self, cx: &mut Context<Self>) -> Div {
         let generation = self.snapshot.as_ref().map(|snapshot| snapshot.mixer.generation());
         let enabled = !self.busy()
@@ -264,7 +260,6 @@ impl Shell {
         ))
     }
 
-    /// The `WirePlumber` file that start suspends while audio runs.
     fn conflict_row(&self, cx: &mut Context<Self>) -> Div {
         let enabled = !self.busy();
         let chosen = self.suspend_config.as_ref().map(|path| path.display().to_string());
@@ -417,7 +412,6 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The result of the last audio or setup action.
     fn outcome(&self) -> Option<Div> {
         self.lifecycle_message.clone().map(|message| {
             section(
@@ -434,7 +428,6 @@ impl Shell {
     }
 }
 
-/// The page title, its purpose, and the close button.
 fn pane_header(pane: SettingsPane, close: gpui::Stateful<Div>) -> Div {
     let (_, _, title) = pane.identity();
     div()
@@ -465,12 +458,10 @@ fn pane_header(pane: SettingsPane, close: gpui::Stateful<Div>) -> Div {
         .child(close)
 }
 
-/// A labeled group of related rows.
 fn section(name: &str, content: Div) -> Div {
     div().flex().flex_col().gap(px(SPACE_SM)).child(label(name).px(px(SPACE_XS))).child(content)
 }
 
-/// A filled surface that holds related rows.
 fn group() -> Div {
     div().w_full().rounded(px(RADIUS)).bg(rgb(GROUP)).flex().flex_col()
 }
@@ -479,7 +470,6 @@ fn separator() -> Div {
     div().mx(px(SPACE_LG)).h(px(1.)).bg(rgb(LINE))
 }
 
-/// A setting: its name and purpose on the left, its controls after it.
 fn row(title: &str, detail: String) -> Div {
     div()
         .min_h(px(56.))
@@ -500,7 +490,6 @@ fn row(title: &str, detail: String) -> Div {
         )
 }
 
-/// A row that leads with a state light.
 fn status_row(color: u32, title: &str, detail: String) -> Div {
     div()
         .min_h(px(64.))
@@ -536,7 +525,6 @@ fn code(text: &str) -> Div {
         .child(text.to_owned())
 }
 
-/// Starts a daemon status phrase with a capital letter and ends it with a period.
 fn sentence(phrase: &str) -> String {
     let mut characters = phrase.chars();
     characters.next().map_or_else(String::new, |first| {

@@ -1,7 +1,6 @@
 use crate::schema::{FieldCodec, FieldSpec, MessageSchema};
 use crate::wave3::{VolumeSelect, Wave3ConfigField};
 
-/// Exact semantic values accepted by the portable codecs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SemanticValue {
     Boolean(bool),
@@ -159,10 +158,7 @@ fn field_slice_mut(field: FieldSpec, payload: &mut [u8]) -> Result<&mut [u8], Co
     payload.get_mut(offset..end).ok_or(CodecError::FieldOutOfBounds { offset, length })
 }
 
-/// Decodes one field from a complete payload.
-///
 /// # Errors
-///
 /// Returns an error when the payload is not 16 bytes or the field contains an invalid wire value.
 pub(crate) fn decode_field(
     schema: &MessageSchema,
@@ -218,10 +214,7 @@ pub(crate) fn decode_field(
     }
 }
 
-/// Patches one writable field in a complete baseline payload.
-///
 /// # Errors
-///
 /// Returns an error when the payload size, field permission, schema membership, or value is
 /// invalid.
 pub(crate) fn patch_field(

@@ -1,4 +1,3 @@
-//! Control-thread preparation and cleanup of software input endpoints.
 use super::{
     ActiveGraph, EndpointPlan, FILTER_NODE_NAME, GraphError, GraphProcessor, InputLayout,
     LOOP_ITERATION, MAX_SOFTWARE_INPUTS, ProcessFault, ROUNDTRIP_TIMEOUT, create_adapter,
@@ -165,8 +164,6 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             .as_ref()
             .ok_or(GraphError::InvalidEndpointContract)?
             .active_mask();
-        // Removed slots become silent at a confirmed block boundary before
-        // their links are dropped. New slots remain silent until ports exist.
         self.activate_inputs(old_mask & next_mask)?;
         self.inner.registry_state.borrow_mut().set_input_playback_ports(prepared.playback_ports);
         self.inner.additional_nodes.extend(prepared.nodes);

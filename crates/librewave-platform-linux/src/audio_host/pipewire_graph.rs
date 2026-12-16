@@ -1,5 +1,3 @@
-//! Inactive construction and deterministic ownership for the `PipeWire` mixer graph.
-
 use super::input_layout::InputLayout;
 use super::pipewire_filter_ffi::{
     FILTER_STATE_STREAMING, FilterDiagnostics, FilterHandle, GraphProcessor, InputActivation,
@@ -48,8 +46,6 @@ struct RegistryState {
     input_presence: Vec<bool>,
     input_link_words: Arc<[AtomicU64; MAX_SOFTWARE_INPUTS]>,
     node_properties: HashMap<u32, pw::properties::PropertiesBox>,
-    // Full properties of clients that own playback streams. Sandboxed and
-    // PulseAudio clients keep their identity here, not on the stream node.
     client_properties: HashMap<u32, pw::properties::PropertiesBox>,
     router: Router,
     owned_application_sinks: Option<HashMap<librewave_core::SourceId, (u32, u64)>>,
@@ -360,8 +356,6 @@ impl<P: GraphProcessor> InactiveGraph<P> {
         }
         roundtrip(&main_loop, &core)?;
         roundtrip(&main_loop, &core)?;
-        // Only one component configures these ports. Once they exist,
-        // unrelated desktop port changes must not delay capture consumption.
         let port_deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let Err(error) = expected_adapter_ports(&registry_state.borrow(), endpoints) else {
@@ -596,9 +590,6 @@ impl<P: GraphProcessor> InactiveGraph<P> {
         {
             drop(node);
         }
-        // A confirmed core EPIPE makes server acknowledgement impossible.
-        // Local filter destruction and callback quiescence remain mandatory.
-        // A timeout on a connected peer still blocks replacement.
         if !self.peer_disconnected.get()
             && let Err(error) = teardown_roundtrip(&self.main_loop, &self.core)
             && !self.peer_disconnected.get()
@@ -727,9 +718,6 @@ fn create_adapter(
         "audio.position" => "[ FL FR ]",
         "monitor.passthrough" => "true"
     };
-    // An automatic port set can look complete before WirePlumber starts,
-    // then disappear when policy configures the adapter. Only private graphs
-    // without a session manager need PipeWire to create their own ports.
     if matches!(port_mode, AdapterPortMode::SelfConfigured) {
         properties.insert("adapter.auto-port-config", "{ mode = dsp monitor = true }");
     }
@@ -737,7 +725,6 @@ fn create_adapter(
         properties.insert("monitor.channel-volumes", "true");
     }
     if driver {
-        // System feeds the mixer through monitor ports, which are unscaled by default.
         properties.insert("monitor.channel-volumes", "true");
         properties.insert(*pw::keys::PRIORITY_DRIVER, "200001");
         properties.insert("node.force-quantum", quantum.get().to_string());
@@ -940,9 +927,6 @@ fn roundtrip(main_loop: &pw::main_loop::MainLoop, core: &pw::core::Core) -> Resu
     sync_core(main_loop, core, false)
 }
 
-/// Waits for the server to process every earlier request during teardown.
-/// An error for an object that no longer exists (`ENOENT`) means the object
-/// is already gone, which is the state teardown wants.
 fn teardown_roundtrip(
     main_loop: &pw::main_loop::MainLoop,
     core: &pw::core::Core,
@@ -1209,8 +1193,6 @@ mod tests {
             left: &[f32],
             right: &[f32],
         ) -> bool {
-            // The two adapter ports can acquire different buffer offsets.
-            // Each channel must still carry one continuous recent producer vector.
             let mut first_left = None;
             let mut first_right = None;
             for (index, (left, right)) in left.iter().zip(right).enumerate() {
@@ -1495,7 +1477,6 @@ mod tests {
                 }
                 assert!(Instant::now() < deadline, "move not verified: {:?}", graph.applications());
             }
-            // Prove WirePlumber stored the stable name, not just that links moved.
             let state_file = server.root.join("state/wireplumber/stream-properties");
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1509,7 +1490,6 @@ mod tests {
             }
             drop(player);
             wait_no_applications(&mut graph);
-            // A new stream has no target override and must use the stored assignment.
             let player = application_player(&server, None);
             wait_application(&mut graph, Some(SourceId::new(3)));
             drop(player);
@@ -2519,8 +2499,6 @@ context.modules = [
             for (cycle, rate) in [(9, "48000"), (10, "44100")] {
                 let server = PrivatePipeWire::start(256, cycle);
                 let policy = server.start_wireplumber();
-                // These clients exist before any LibreWave endpoint. Policy
-                // must link them as the graph is published and activated.
                 let player = TestChild(
                     server
                         .command("pw-play")

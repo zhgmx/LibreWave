@@ -1,5 +1,3 @@
-//! Private `pw_filter` ownership and realtime callback boundary.
-
 use pipewire as pw;
 use std::cell::UnsafeCell;
 use std::ffi::{CString, c_char, c_int, c_void};
@@ -319,8 +317,6 @@ impl SystemTracker {
             SystemCycleState::Draining => SystemCycleState::Idle,
             other => other,
         };
-        // Disconnected adapter buffers can retain data after the link disappears.
-        // The processor excludes Idle and Draining inputs from the mix.
         current
     }
 }
@@ -407,8 +403,6 @@ impl<P> CallbackState<P> {
 }
 
 pub(super) struct InputActivation {
-    /// The low 32 bits select active slots. The high bits identify a control
-    /// transaction, so a repeated mask cannot acknowledge an earlier edit.
     pub(super) requested: AtomicU64,
     pub(super) applied: AtomicU64,
 }
@@ -422,8 +416,6 @@ impl InputActivation {
 pub(super) struct SoftwareLayout {
     pub(super) sources: Vec<librewave_core::SourceId>,
     pub(super) links: Arc<[AtomicU64; MAX_SOFTWARE_INPUTS]>,
-    /// Bit zero is System and must remain set. Clear bits denote reserved
-    /// slots, not temporarily silent application streams.
     pub(super) active: Arc<InputActivation>,
 }
 
@@ -856,8 +848,6 @@ fn process_cycle<P: GraphProcessor>(
         if active & (1 << input) == 0 {
             for channel in 0..2 {
                 let port = input * 2 + channel;
-                // Each unused port has its own immutable zero region allocated
-                // before activation. Only input slices will reference it.
                 mapped[port] = realtime.silent_inputs[port * capacity..].as_ptr().cast_mut();
                 effective_missing &= !(1 << port);
             }
@@ -865,10 +855,6 @@ fn process_cycle<P: GraphProcessor>(
     }
     let buffers = mapped.as_mut_ptr();
     let missing_mask = effective_missing;
-    // PipeWire can schedule a new filter while only some ports are mapped.
-    // The bounded control-side startup waits for one complete cycle. Silence
-    // mapped outputs after validating their ranges so an incomplete startup
-    // cycle cannot publish stale samples. Later missing ports are faults.
     if missing_mask != 0 && callbacks.process_cycles.load(Ordering::Relaxed) == 0 {
         callbacks.startup_missing_mask.store(missing_mask, Ordering::Relaxed);
         callbacks.startup_quantum.store(quantum, Ordering::Relaxed);
@@ -1254,8 +1240,6 @@ fn test_peer_cycle(
 
 #[cfg(test)]
 fn record_test_peer_missing(state: &TestPeerState) {
-    // PipeWire may invoke an active test peer while ports are still being
-    // mapped. A missing buffer after the first complete cycle is a fault.
     let counter = if state.cycles.load(Ordering::Relaxed) == 0 {
         &state.startup_missing
     } else {
@@ -1469,9 +1453,6 @@ mod tests {
         let realtime = unsafe { &mut *callbacks.realtime.get() };
         let (faulted, allocations) = crate::audio_host::worker::tests::count_allocations(|| {
             for cycle in 0..1024 {
-                // Repeatedly remove and restore one input while System and
-                // the output buffers stay in place. The inactive input still
-                // has nonzero mapped samples, which must never enter the DSP.
                 callbacks.active_inputs.requested.store(
                     ((cycle + 1) << 32) | if cycle % 2 == 0 { 0b011 } else { 0b001 },
                     Ordering::Release,

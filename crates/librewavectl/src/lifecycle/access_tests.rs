@@ -28,7 +28,6 @@ impl UdevSystem for AccessUdev {
         Ok(())
     }
     fn remove_and_refresh(&mut self, path: &Path) -> io::Result<()> {
-        // A udev refresh does not remove the already granted ACL.
         self.rule.remove_and_refresh(path)
     }
     fn refresh_wave3_access(&mut self) -> io::Result<()> {
@@ -169,8 +168,6 @@ fn failed_acl_restoration_retains_records_and_binaries_and_resumes_idempotently(
     assert_eq!(lifecycle.uninstall(false).unwrap(), UninstallOutcome::NotInstalled);
 }
 
-/// Existing access is outside installation ownership. No permission operation,
-/// including read/snapshot/verification, belongs to this mode.
 struct ExternalAccess;
 impl UdevSystem for ExternalAccess {
     fn read(&self, _: &Path) -> io::Result<Option<Vec<u8>>> {

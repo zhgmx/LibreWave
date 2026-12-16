@@ -1,37 +1,21 @@
-//! Deterministic, host-independent capture-first audio lifecycle.
-//!
-//! The coordinator is host independent. The production Linux implementation
-//! lives in [`crate::audio_host`].
-
 use crate::UsbDeviceCandidate;
 use librewave_core::{DELIBERATE_ENDPOINTS, EndpointId};
 
-/// A physical node owned by the daemon and hidden from ordinary desktop
-/// listings.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HiddenPhysicalNode {
-    /// The raw physical capture node.
     Capture,
-    /// The raw physical playback node.
     Playback,
 }
 
-/// The exact physical nodes that must be hidden before graph ownership starts.
 pub const HIDDEN_PHYSICAL_NODES: [HiddenPhysicalNode; 2] =
     [HiddenPhysicalNode::Capture, HiddenPhysicalNode::Playback];
 
-/// An internal daemon-owned capture consumer.
-///
-/// This is intentionally not a desktop endpoint. The host implementation may
-/// associate it with an internal stream or link, but it cannot publish it as a
-/// keepalive sink through this contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CaptureConsumption {
     private: (),
 }
 
 impl CaptureConsumption {
-    /// Creates a host-owned internal capture-consumption handle.
     #[must_use]
     pub const fn new() -> Self {
         Self { private: () }
@@ -44,12 +28,9 @@ impl Default for CaptureConsumption {
     }
 }
 
-/// A confirmed capture observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CaptureObservation {
-    /// Whether the capture stream is active at the observation boundary.
     pub active: bool,
-    /// The number of frames consumed since capture started.
     pub frames_consumed: u64,
 }
 
@@ -68,26 +49,16 @@ pub struct AudioAdmission<'a> {
     candidate: &'a UsbDeviceCandidate,
 }
 impl<'a> AudioAdmission<'a> {
-    /// Returns the exact candidate validated at this attempt boundary.
     #[must_use]
     pub const fn candidate(&self) -> &'a UsbDeviceCandidate {
         self.candidate
     }
 }
 
-/// A host operation used by the lifecycle state machine.
-///
-/// Implementations own all host mutation. The Linux implementation opens only
-/// resources that belong to the admitted candidate.
 pub trait AudioHost {
-    /// The host-specific error type.
     type Error;
 
-    /// Verifies that raw physical nodes are hidden and not exposed as ordinary
-    /// desktop endpoints for this device.
-    ///
     /// # Errors
-    ///
     /// Returns the host-specific error when the verification cannot complete.
     fn verify_physical_nodes_hidden(
         &mut self,
@@ -95,20 +66,14 @@ pub trait AudioHost {
         hidden_nodes: &[HiddenPhysicalNode],
     ) -> Result<(), Self::Error>;
 
-    /// Starts consuming physical capture before playback exists.
-    ///
     /// # Errors
-    ///
     /// Returns the host-specific error when capture cannot start.
     fn start_capture(
         &mut self,
         admission: AudioAdmission<'_>,
     ) -> Result<CaptureConsumption, Self::Error>;
 
-    /// Observes whether physical capture is active and making progress.
-    ///
     /// # Errors
-    ///
     /// Returns the host-specific error when the observation cannot complete.
     fn observe_capture(
         &mut self,
@@ -116,17 +81,11 @@ pub trait AudioHost {
         capture: &CaptureConsumption,
     ) -> Result<CaptureObservation, Self::Error>;
 
-    /// Opens and prepares physical playback after confirmed capture.
-    ///
     /// # Errors
-    ///
     /// Returns the host-specific error when playback cannot be prepared.
     fn prepare_playback(&mut self, candidate: &UsbDeviceCandidate) -> Result<(), Self::Error>;
 
-    /// Publishes only the deliberate user-facing endpoints.
-    ///
     /// # Errors
-    ///
     /// Returns the host-specific error when endpoint publication cannot complete.
     fn publish_endpoints(
         &mut self,
@@ -134,90 +93,55 @@ pub trait AudioHost {
         endpoints: &[EndpointId],
     ) -> Result<(), Self::Error>;
 
-    /// Restores saved software routes and endpoint levels.
-    ///
     /// # Errors
-    ///
     /// Returns the host-specific error when route restoration cannot complete.
     fn restore_software_routing(
         &mut self,
         candidate: &UsbDeviceCandidate,
     ) -> Result<(), Self::Error>;
 
-    /// Removes every object created by the current attempt.
-    ///
-    /// Implementations must make this operation idempotent. The lifecycle
-    /// calls it again when a previous cleanup attempt failed.
-    ///
     /// # Errors
-    ///
     /// Returns the host-specific error when cleanup cannot complete.
     fn teardown(&mut self) -> Result<(), Self::Error>;
 }
 
-/// A named state in which the graph cannot report ready.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DegradedState {
-    /// No admitted device was detected.
     NoAdmittedDevice,
-    /// The control owner could not freshly admit this exact candidate.
     DeviceAdmissionFailed,
-    /// The admitted device has no usable physical ALSA card.
     PhysicalDeviceUnavailable,
-    /// Raw physical nodes are exposed as ordinary desktop endpoints.
     PhysicalNodesExposed,
-    /// Physical capture could not start.
     CaptureStartFailed,
-    /// Capture did not produce a confirmed active observation.
     CaptureNotConfirmed,
-    /// Physical playback could not be opened and prepared.
     PlaybackPrepareFailed,
-    /// Deliberate endpoints could not be published.
     EndpointPublicationFailed,
-    /// Saved software routing could not be restored.
     RoutingRestoreFailed,
-    /// The host audio services restarted and recovery is pending.
     HostRestarted,
-    /// The admitted device disconnected.
     DeviceDisconnected,
-    /// Cleanup itself failed and must be retried before recovery.
     TeardownFailed,
 }
 
-/// The externally observable lifecycle state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LifecycleState {
-    /// No graph resources are owned.
     Idle,
-    /// The graph is fully started and all deliberate endpoints are restored.
     Ready,
-    /// The graph is unavailable for the named reason.
     Degraded(DegradedState),
 }
 
-/// Failure returned by a lifecycle operation.
 #[derive(Debug, Eq, PartialEq)]
 pub enum LifecycleError<E> {
-    /// No admitted device or confirmed physical graph is available.
     Unavailable(DegradedState),
-    /// A graph is already active.
     AlreadyActive,
-    /// A host step failed and cleanup completed.
     Host { state: DegradedState, source: E },
-    /// Cleanup failed after a host step or lifecycle event.
     Cleanup { after: DegradedState, primary: CleanupPrimary<E>, teardown: E },
 }
 
-/// The primary condition that preceded a teardown failure.
 #[derive(Debug, Eq, PartialEq)]
 pub enum CleanupPrimary<E> {
-    /// A host operation failed before teardown was attempted.
     HostStep { state: DegradedState, source: E },
-    /// The lifecycle had a state-only failure and no host error to preserve.
     StateOnly { state: DegradedState },
 }
 
-/// The deterministic capture-first lifecycle coordinator.
 #[derive(Debug)]
 pub struct AudioLifecycle {
     state: LifecycleState,
@@ -231,26 +155,17 @@ impl Default for AudioLifecycle {
 }
 
 impl AudioLifecycle {
-    /// Creates an idle lifecycle coordinator.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the current lifecycle state.
     #[must_use]
     pub const fn state(&self) -> LifecycleState {
         self.state
     }
 
-    /// Runs the one normal capture-first startup path.
-    ///
-    /// The borrowed admission gate must validate the exact current candidate
-    /// through its control owner. It runs on every attempt after physical-node
-    /// verification and before capture opens. No validation result is retained.
-    ///
     /// # Errors
-    ///
     /// Returns [`LifecycleError::Unavailable`] when no usable admitted device
     /// or confirmed capture is available, or a host/cleanup error otherwise.
     pub fn start<H: AudioHost>(
@@ -309,10 +224,7 @@ impl AudioLifecycle {
         Ok(())
     }
 
-    /// Tears down the current graph. Repeated successful calls are no-ops.
-    ///
     /// # Errors
-    ///
     /// Returns [`LifecycleError::Cleanup`] when the host cannot remove the
     /// current graph objects.
     pub fn teardown<H: AudioHost>(&mut self, host: &mut H) -> Result<(), LifecycleError<H::Error>> {
@@ -337,10 +249,7 @@ impl AudioLifecycle {
         }
     }
 
-    /// Handles a `PipeWire` or `WirePlumber` restart by reusing startup exactly.
-    ///
     /// # Errors
-    ///
     /// Returns the same host, cleanup, or unavailable errors as [`Self::start`].
     pub fn recover_after_host_restart<H: AudioHost>(
         &mut self,
@@ -355,11 +264,7 @@ impl AudioLifecycle {
         self.start(host, candidate, admission)
     }
 
-    /// Handles device removal and leaves the lifecycle waiting for a new
-    /// admitted candidate.
-    ///
     /// # Errors
-    ///
     /// Returns [`LifecycleError::Cleanup`] when the host cannot remove the
     /// current graph objects.
     pub fn handle_device_disconnect<H: AudioHost>(

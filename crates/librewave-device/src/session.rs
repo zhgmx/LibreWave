@@ -6,18 +6,10 @@ use librewave_protocol::{
     Wave3ControlState, config_schema, decode_version_response, message_transfer, version_probe,
 };
 
-/// The maximum duration of every reviewed Wave USB control transfer.
 pub const CONTROL_TRANSFER_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A transport that can perform only device-to-host USB control transfers.
-///
-/// This trait deliberately has no write operation. Platform adapters must
-/// return the number of bytes completed by the underlying transfer.
 pub trait ReadOnlyTransport {
-    /// Performs one control read into `response`.
-    ///
     /// # Errors
-    ///
     /// Returns a classified platform transport failure.
     fn read_control(
         &mut self,
@@ -27,7 +19,6 @@ pub trait ReadOnlyTransport {
     ) -> Result<usize, TransportError>;
 }
 
-/// A platform transport failure that is safe to expose to the device layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransportError {
     NotFound,
@@ -53,7 +44,6 @@ impl fmt::Display for TransportError {
 
 impl core::error::Error for TransportError {}
 
-/// A schema or setup invariant that prevented session admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionSchemaError {
     Protocol(SchemaError),
@@ -87,7 +77,6 @@ impl core::error::Error for SessionSchemaError {
     }
 }
 
-/// A classified failure from a read-only Wave:3 admission probe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionError {
     Transport(TransportError),
@@ -128,7 +117,6 @@ impl core::error::Error for SessionError {
     }
 }
 
-/// The admitted API version and current complete configuration for a Wave:3.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Wave3Session {
     pub(crate) identity: DeviceIdentity,
@@ -138,19 +126,15 @@ pub struct Wave3Session {
     pub(crate) write_state: Wave3WriteState,
 }
 
-/// Whether a Wave:3 session can start a reviewed control transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wave3WriteState {
     Ready,
     NeedsReprobe,
 }
 
-/// The result of one complete configuration read on an admitted Wave:3 session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wave3RefreshOutcome {
-    /// The complete configuration still matches the retained baseline.
     Unchanged { config: Wave3Config },
-    /// The complete configuration changed and is now the retained baseline.
     Changed { config: Wave3Config },
 }
 
@@ -175,10 +159,7 @@ impl Wave3Session {
         self.write_state
     }
 
-    /// Returns the typed, read-only hardware controls from the admitted baseline.
-    ///
     /// # Errors
-    ///
     /// Returns a schema error if a value cannot be decoded from the baseline.
     pub fn controls(&self) -> Result<Wave3ControlState, CodecError> {
         self.config.controls()
@@ -213,11 +194,7 @@ impl Wave3Session {
     }
 }
 
-/// Reads the API version first, admits its exact schema, and then reads the
-/// complete 16-byte Wave:3 configuration.
-///
 /// # Errors
-///
 /// Returns a classified transport, transfer-length, API, or schema failure.
 pub fn probe_wave3(
     transport: &mut impl ReadOnlyTransport,

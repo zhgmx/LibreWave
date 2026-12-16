@@ -1,21 +1,14 @@
-//! Presentation of observed hardware lights. This module never reads hardware.
-//!
-//! The build script draws the illustration once. Lights are separate elements
-//! above it, with the opaque knob face in front of the ring. A state change
-//! never redraws the illustration.
 use super::theme::DANGER;
 use gpui::{AnyElement, BoxShadow, Image, ImageFormat, RenderImage, div, img, prelude::*, px, rgb};
 use librewave_core::{ApiVersion, VolumeSelection, Wave3ConfigSnapshot};
 use std::sync::{Arc, LazyLock};
 
-// Keep in step with `build.rs`.
 const ART_WIDTH: u32 = 720;
 const ART_HEIGHT: u32 = 1080;
 const ART: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wave3.bgra"));
 const KNOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wave3-knob.bgra"));
 include!(concat!(env!("OUT_DIR"), "/wave3-knob.rs"));
 
-// The illustration's own coordinate system, from `assets/devices/wave3.svg`.
 const VIEW_LEFT: f32 = 278.;
 const VIEW_TOP: f32 = -7.;
 const VIEW_WIDTH: f32 = 600.;
@@ -30,9 +23,6 @@ const RING_STROKE: f32 = 2.5;
 
 const WHITE: u32 = 0x00F5_F7FF;
 
-/// The lights that the daemon snapshot proves are lit.
-///
-/// Level positions are available only inside physically verified regions.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Lights {
     mode: Option<usize>,
@@ -42,8 +32,6 @@ struct Lights {
 
 impl Lights {
     fn observed(config: Option<&Wave3ConfigSnapshot>, api: Option<ApiVersion>) -> Self {
-        // The all-LEDs-off flag showed no visible change on the device, so
-        // the lights follow the other values. The stage hint names this.
         let Some(config) = config else {
             return Self::default();
         };
@@ -63,8 +51,6 @@ impl Lights {
     }
 }
 
-/// Measured Q8.8 transition brackets for Wave:3 API 5.4. The lower endpoint
-/// retained the previous count; the upper endpoint showed the next count.
 const MICROPHONE_TRANSITIONS: [(i32, i32); 7] = [
     (640, 768),
     (2176, 2304),
@@ -75,7 +61,6 @@ const MICROPHONE_TRANSITIONS: [(i32, i32); 7] = [
     (10112, 10240),
 ];
 
-/// Physical Headphone-mode transition brackets on the 0.5 dB write grid.
 const HEADPHONE_TRANSITIONS: [(i32, i32); 7] = [
     (-13952, -13824),
     (-6656, -6528),
@@ -86,8 +71,6 @@ const HEADPHONE_TRANSITIONS: [(i32, i32); 7] = [
     (-128, 0),
 ];
 
-// One LED per measured 5-percent value, indexed from left to right. Blend
-// increases from the rightmost LED at 0 percent to the leftmost at 100 percent.
 const MIX_POSITIONS: [usize; 21] = [6, 5, 5, 5, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0];
 
 fn level_pattern(config: &Wave3ConfigSnapshot, api: Option<ApiVersion>) -> Option<[bool; 7]> {
@@ -96,7 +79,6 @@ fn level_pattern(config: &Wave3ConfigSnapshot, api: Option<ApiVersion>) -> Optio
         VolumeSelection::Headphone => headphone_level_count(config, api).map(filled),
         VolumeSelection::Mix => mix_level_pattern(config, api),
     }?;
-    // LED flip mirrors the seven level LEDs for an upside-down microphone.
     if config.leds_flip {
         pattern.reverse();
     }
@@ -172,7 +154,6 @@ pub(super) fn level_hint(
     }
 }
 
-/// The illustration without lit indicators.
 pub(super) fn base() -> Arc<RenderImage> {
     static BASE: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
         let frame = image::ImageBuffer::from_raw(ART_WIDTH, ART_HEIGHT, ART.to_vec())
@@ -182,8 +163,6 @@ pub(super) fn base() -> Arc<RenderImage> {
     Arc::clone(&BASE)
 }
 
-/// The same SVG cap, placed above the dynamic ring so its opaque face masks
-/// the inner glow. Its geometry and raster are generated together at build time.
 pub(super) fn knob_face(width: f32) -> impl gpui::IntoElement {
     static FACE: LazyLock<Arc<RenderImage>> = LazyLock::new(|| {
         let frame = image::ImageBuffer::from_raw(KNOB_PIXELS.0, KNOB_PIXELS.1, KNOB.to_vec())
@@ -202,7 +181,6 @@ pub(super) fn knob_face(width: f32) -> impl gpui::IntoElement {
         .child(img(Arc::clone(&FACE)).size_full())
 }
 
-/// Lit indicators for an illustration drawn `width` wide at the origin.
 pub(super) fn lights(
     config: Option<&Wave3ConfigSnapshot>,
     api: Option<ApiVersion>,
@@ -255,10 +233,8 @@ pub(super) fn lights(
     lit
 }
 
-/// The light that the microphone throws on the stage behind it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Glow {
-    /// No observed state. The stage stays dark.
     Dark,
     Live,
     Muted,
@@ -273,7 +249,6 @@ impl Glow {
         }
     }
 
-    /// The light color and its opacity at the center.
     const fn light(self) -> (u32, f32) {
         match self {
             Self::Dark => (0x008F_A3BF, 0.05),
@@ -282,7 +257,6 @@ impl Glow {
         }
     }
 
-    /// The radial opacity stops: the center, the shoulder, and the rim.
     const SHOULDER: f32 = 0.35;
     const SHOULDER_OPACITY: f32 = 0.04;
 
@@ -298,8 +272,6 @@ impl Glow {
         )
     }
 
-    /// The color that the glow, drawn in `area`, leaves over `background` at
-    /// `at`. Edge fades end in this color, so they meet the lit backdrop.
     pub(super) fn backdrop(
         self,
         area: gpui::Bounds<gpui::Pixels>,
@@ -326,7 +298,6 @@ impl Glow {
         gpui::Rgba { r: mix(16), g: mix(8), b: mix(0), a: 1. }
     }
 
-    /// The glow image. Each state is built once and reused by every frame.
     pub(super) fn image(self) -> Arc<Image> {
         static IMAGES: LazyLock<[Arc<Image>; 3]> = LazyLock::new(|| {
             [Glow::Dark, Glow::Live, Glow::Muted]
@@ -361,7 +332,6 @@ mod tests {
     #[test]
     fn illustration_frame_has_the_declared_size() {
         assert_eq!(ART.len(), (ART_WIDTH * ART_HEIGHT * 4) as usize);
-        // The capsule is opaque at its center and the canvas corner is clear.
         let alpha = |x: u32, y: u32| ART[((y * ART_WIDTH + x) * 4 + 3) as usize];
         assert_eq!(alpha(ART_WIDTH / 2, ART_HEIGHT / 4), 255);
         assert_eq!(alpha(0, 0), 0);
@@ -373,8 +343,6 @@ mod tests {
         let alpha = |x: u32, y: u32| KNOB[((y * KNOB_PIXELS.0 + x) * 4 + 3) as usize];
         assert_eq!(alpha(KNOB_PIXELS.0 / 2, KNOB_PIXELS.1 / 2), 255);
         assert_eq!(alpha(0, 0), 0);
-        // The circular face shares the ring center. Integer raster dimensions
-        // add less than one image pixel of transparent padding at the edge.
         let center_x = KNOB_BOUNDS.0 + KNOB_BOUNDS.2 / 2.;
         let center_y = KNOB_BOUNDS.1 + KNOB_BOUNDS.3 / 2.;
         assert!((center_x - (RING_CENTER.0 - VIEW_LEFT)).abs() < 0.5);
@@ -692,12 +660,10 @@ mod tests {
             let expected = f32::from(u8::try_from(color >> 16).expect("red")) / 255. * strength
                 + plain.r * (1. - strength);
             assert!((center.r - expected).abs() < 1e-4);
-            // At and beyond the rim the backdrop is the plain background.
             for at in [gpui::point(px(200.), px(100.)), gpui::point(px(400.), px(400.))] {
                 let rim = glow.backdrop(area, at, background);
                 assert!((rim.r - plain.r).abs() < 1e-4 && (rim.b - plain.b).abs() < 1e-4);
             }
-            // The light only fades outward.
             let near = glow.backdrop(area, gpui::point(px(130.), px(100.)), background);
             let far = glow.backdrop(area, gpui::point(px(170.), px(100.)), background);
             assert!(near.r >= far.r && far.r >= plain.r);
@@ -710,7 +676,6 @@ mod tests {
         assert_eq!(Glow::observed(Some(&config)), Glow::Live);
         config.input_mute = true;
         assert_eq!(Glow::observed(Some(&config)), Glow::Muted);
-        // The LED off flag showed no visible change, so the glow follows the ring.
         config.all_leds_off = true;
         assert_eq!(Glow::observed(Some(&config)), Glow::Muted);
         assert_eq!(Glow::observed(None), Glow::Dark);
@@ -743,8 +708,6 @@ mod tests {
                 Lights::observed(Some(&config), Some(ApiVersion::new(5, 4))).mode,
                 Some(index)
             );
-            // This fixture has zero microphone gain, maximum headphone level,
-            // and zero blend. Each mode includes exactly its own mode light.
             let expected_lights = match config.volume_select {
                 VolumeSelection::Microphone => 2,
                 VolumeSelection::Headphone => 9,

@@ -1,4 +1,3 @@
-//! Integrated daemon control ownership, startup admission, and audio lifecycle.
 use super::*;
 use crate::audio::tests::{Control, FakeHost};
 use librewave_core::MixerInactiveReason;

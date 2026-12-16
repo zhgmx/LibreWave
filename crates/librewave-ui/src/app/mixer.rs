@@ -1,4 +1,3 @@
-//! The software mixer: one strip for each input with a fader for each mix.
 use super::Shell;
 use super::controls::{
     Tone, activate, button_face, caption, card, icon, icon_button, icon_tile, identified, label,
@@ -17,7 +16,6 @@ use librewave_core::{
     SourceId, SourceRole,
 };
 
-/// A transient pointer intent, never an authoritative or persisted mixer state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct FaderEdit {
     pub(super) source: SourceId,
@@ -25,20 +23,11 @@ pub(super) struct FaderEdit {
     pub(super) fader: FaderGain,
 }
 
-/// One latest pointer intent across all faders and hardware level sliders.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MixerEdit {
     Input(FaderEdit),
-    Output {
-        target: MixTarget,
-        fader: FaderGain,
-    },
-    /// A Wave:3 level. The command uses the device generation that is
-    /// current when it is sent, so a queued value follows earlier writes.
-    Hardware {
-        device: librewave_core::DeviceId,
-        control: librewave_core::Wave3Control,
-    },
+    Output { target: MixTarget, fader: FaderGain },
+    Hardware { device: librewave_core::DeviceId, control: librewave_core::Wave3Control },
 }
 impl From<FaderEdit> for MixerEdit {
     fn from(edit: FaderEdit) -> Self {
@@ -89,15 +78,12 @@ impl FaderEdit {
     }
 }
 
-/// A channel that is being dragged to a new position.
 #[derive(Clone)]
 pub(super) struct ChannelDrag {
     source: SourceId,
     name: gpui::SharedString,
 }
 
-/// The request that moves a channel to a strip position. A drop on the
-/// channel's own strip, or a move past either end, changes nothing.
 fn channel_move(snapshot: &Snapshot, source: SourceId, target: usize) -> Option<Command> {
     let sources = &snapshot.mixer.profile.sources;
     let current = sources.iter().position(|s| s.controls.source() == source)?;
@@ -109,7 +95,6 @@ fn channel_move(snapshot: &Snapshot, source: SourceId, target: usize) -> Option<
     })
 }
 
-/// The card that follows the pointer while a channel is dragged.
 struct ChannelGhost {
     name: gpui::SharedString,
 }
@@ -133,29 +118,20 @@ impl gpui::Render for ChannelGhost {
     }
 }
 
-// Strips keep one width, so a longer name or source never moves its neighbors.
 const STRIP_WIDTH: f32 = 212.;
 const LANE_WIDTH: f32 = 52.;
 const SCALE_WIDTH: f32 = 28.;
 const FADER_WIDTH: f32 = 44.;
 const CAP: f32 = 16.;
 const FADER_MIN: f32 = 80.;
-// The level readout and mute button under each fader, with their gaps.
 const LANE_FOOT: f32 = SPACE_MD + 24. + SPACE_MD + 32.;
-/// The top padding of a strip, which holds the drag handle above the heading.
 const STRIP_TOP: f32 = SPACE_SM + 12. + SPACE_MD;
-// The inputs keep this height when the window scrolls instead of filling it.
 const INPUTS_MIN: f32 = 360.;
 const INPUTS_COMPACT: f32 = 440.;
-/// The outputs label and its two rows.
 const OUTPUTS_HEIGHT: f32 = 16. + SPACE_MD + 2. * 60. + SPACE_SM;
-/// The mixer area scrolls below this height instead of shrinking its faders.
 pub(super) const MIXER_MIN_HEIGHT: f32 = INPUTS_MIN + SPACE_XL + OUTPUTS_HEIGHT;
-// Levels named on the scale between the two faders of a strip.
 const SCALE: [i16; 5] = [12, 0, -20, -40, -60];
 
-/// The icon for an input: its role, a kind that its name states, or one of
-/// the remaining glyphs, chosen by identity so neighbors differ.
 pub(super) fn input_glyph(source: &MixerSourceSnapshot) -> &'static str {
     const NAMED: [(&[&str], &str); 8] = [
         (&["music", "song", "spotify"], "music-notes"),
@@ -180,7 +156,6 @@ pub(super) fn input_glyph(source: &MixerSourceSnapshot) -> &'static str {
     )
 }
 
-/// The narrowest mixer beside the stage. Narrower strips scroll sideways.
 pub(super) fn mixer_min_width() -> f32 {
     2. * STRIP_WIDTH + SPACE_MD
 }
@@ -207,8 +182,6 @@ impl Shell {
             .gap(px(SPACE_MD))
             .overflow_x_scroll()
             .track_scroll(&self.input_scroll)
-            // The row scrolls sideways first. While strips are hidden, the
-            // wheel stays with the row and does not also scroll the page.
             .on_scroll(cx.listener(move |this, _, _, cx| {
                 if scroll.max_offset().x > px(0.) {
                     this.note_scroll();
@@ -253,7 +226,6 @@ impl Shell {
                                 .inset_0(),
                             )
                             .child(
-                                // The bar sits in the gap above Outputs.
                                 scrollbar::input_scrollbar(
                                     self.input_scroll.clone(),
                                     self.scrollbar_grab,
@@ -325,7 +297,6 @@ impl Shell {
             .gap(px(SPACE_XL))
             .child(self.source_heading(source, cx))
             .when(self.application_input == Some(id), |view| {
-                // The pop-up opens under the heading and takes no room in the strip.
                 view.child(
                     div().absolute().top(px(STRIP_TOP + 40. + SPACE_SM)).left(px(SPACE_SM)).child(
                         self.snapshot.as_ref().map_or_else(
@@ -423,8 +394,6 @@ impl Shell {
             })
     }
 
-    /// The dots at the top of a strip. Dragging them moves the channel, and
-    /// the arrow keys move it by one place when they have focus.
     fn drag_handle(
         &self,
         source: &MixerSourceSnapshot,
@@ -472,7 +441,6 @@ impl Shell {
             }))
     }
 
-    /// Moves a channel to a strip position in one daemon request.
     pub(super) fn move_channel(&mut self, source: SourceId, target: usize, cx: &mut Context<Self>) {
         if let Some(command) =
             self.snapshot.as_ref().and_then(|snapshot| channel_move(snapshot, source, target))
@@ -481,7 +449,6 @@ impl Shell {
         }
     }
 
-    /// The two mix icons over their faders, with the link control between them.
     fn mix_header(&self, source: &MixerSourceSnapshot, cx: &mut Context<Self>) -> Div {
         let id = source.controls.source();
         let name = |target| {
@@ -529,7 +496,6 @@ impl Shell {
             .child(name(MixTarget::Stream))
     }
 
-    /// One source in one mix: the fader, level, and mute.
     fn lane(
         &self,
         source: &MixerSourceSnapshot,
@@ -575,29 +541,22 @@ impl Shell {
                 self.level_gesture,
                 cx,
             ))
-            .child(
-                // A busy client ignores the request and a level at its target has
-                // no command, so this readout does not flicker while dragging.
-                activate(
-                    button_face(&format!("{key}-reset"), Tone::Quiet)
-                        .h(px(24.))
-                        .w_full()
-                        .px_0()
-                        .text_size(px(CAPTION))
-                        .font_features(tabular())
-                        .text_color(rgb(if muted { FAINT } else { INK }))
-                        .child(format!("{:.1} dB", shown.decibels()).replace('-', "−"))
-                        .tooltip(tip("Reset to 0 dB")),
-                    open,
-                    cx,
-                    move |this, _, cx| {
-                        this.send_fader(
-                            FaderEdit { source: id, target, fader: FaderGain::UNITY },
-                            cx,
-                        );
-                    },
-                ),
-            )
+            .child(activate(
+                button_face(&format!("{key}-reset"), Tone::Quiet)
+                    .h(px(24.))
+                    .w_full()
+                    .px_0()
+                    .text_size(px(CAPTION))
+                    .font_features(tabular())
+                    .text_color(rgb(if muted { FAINT } else { INK }))
+                    .child(format!("{:.1} dB", shown.decibels()).replace('-', "−"))
+                    .tooltip(tip("Reset to 0 dB")),
+                open,
+                cx,
+                move |this, _, cx| {
+                    this.send_fader(FaderEdit { source: id, target, fader: FaderGain::UNITY }, cx);
+                },
+            ))
             .child(
                 icon_button(
                     &format!("{key}-toggle"),
@@ -663,7 +622,6 @@ impl Shell {
     }
 }
 
-/// Software output controls with a read-only destination.
 impl Shell {
     #[allow(
         clippy::too_many_arguments,
@@ -895,7 +853,6 @@ fn output_track(
     }
     track
 }
-/// The slider that assistive technology reports for a software level.
 fn fader_description(
     label: String,
     shown: FaderGain,
@@ -911,7 +868,6 @@ fn fader_description(
     }
 }
 
-/// A fader level moved by wheel notches of 1 dB, inside the fader range.
 fn wheel_fader(base: FaderGain, notches: i32) -> FaderGain {
     let steps =
         i32::from(base.half_decibel_steps()).saturating_add(notches.saturating_mul(2)).clamp(
@@ -931,7 +887,6 @@ fn output_at_pixel(x: f32, left: f32, width: f32) -> Option<FaderGain> {
     fader_from_fraction((x - left - CAP / 2.) / (width - CAP))
 }
 
-/// The level names between the two faders of a strip, aligned with their tracks.
 fn scale() -> Div {
     let mut marks = div().size_full().relative();
     for level in SCALE {
@@ -1037,7 +992,6 @@ fn fader_track(
     track
 }
 
-/// The cap center travels between the two inset ends of this rail.
 fn fader_rail(position: f32, color: u32) -> Div {
     div()
         .relative()
@@ -1088,7 +1042,6 @@ fn fader_rail(position: f32, color: u32) -> Div {
         )
 }
 
-/// Maps a pointer position on a vertical track to the nearest fader step.
 fn fader_at_pixel(y: f32, top: f32, height: f32) -> Option<FaderGain> {
     if !y.is_finite() || !top.is_finite() || !height.is_finite() || height <= CAP {
         return None;
@@ -1103,7 +1056,6 @@ fn fader_from_fraction(fraction: f32) -> Option<FaderGain> {
     }
     let minimum = FaderGain::MIN.half_decibel_steps();
     let span = FaderGain::MAX.half_decibel_steps() - minimum;
-    // The clamped, rounded value is bounded by the exact fader interval.
     let steps = (fraction.clamp(0., 1.) * f32::from(span)).round() as i16 + minimum;
     FaderGain::from_half_decibel_steps(steps).ok()
 }
@@ -1264,14 +1216,12 @@ mod tests {
             })
         );
         assert!(channel_move(&snapshot, first, 0).is_none());
-        // A move past the end stops at the last place.
         assert!(channel_move(&snapshot, last, 99).is_none());
         assert!(channel_move(&snapshot, SourceId::new(999), 0).is_none());
     }
 
     #[test]
     fn inputs_keep_room_for_a_usable_fader_and_the_scale_names_real_levels() {
-        // Section label, strip padding, heading, meter, mix names, and their gaps.
         let chrome =
             16. + SPACE_MD + 2. * SPACE_LG + 40. + SPACE_XL + 9. + SPACE_XL + 28. + SPACE_MD;
         assert!(chrome + FADER_MIN + LANE_FOOT <= INPUTS_MIN);

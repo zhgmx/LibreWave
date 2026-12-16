@@ -111,7 +111,6 @@ fn uninstall_keeps_unowned_state_files_and_their_directory() {
     fixture.install(&mut lifecycle, "revision-1");
     let unowned = paths.state_root.join("mixer-schema-2-backup.json");
     write_file(&unowned, b"backup");
-    // The unowned file stays, and uninstall names it.
     assert_eq!(
         lifecycle.uninstall(false).unwrap(),
         UninstallOutcome::Removed { kept: vec![unowned.clone()] }
@@ -1159,8 +1158,6 @@ fn write_executable(path: &Path, content: &[u8]) {
 fn setup_plan_returns_without_privilege_unit_probes_or_installed_binaries() {
     let mut output = Vec::new();
     let mut errors = Vec::new();
-    // The current test executable has no matching daemon binary. Planning must
-    // not inspect binaries, invoke pkexec, or require a working session bus.
     let exit = super::run(
         &["librewavectl", "setup", "--plan"].map(str::to_owned),
         &mut output,

@@ -1,5 +1,3 @@
-//! USB observation on the serialized daemon control loop. Reads never write,
-//! except the saved-level restore on a new USB connection.
 use super::{
     AdmissionPurpose, Daemon, DeviceAdmissionSnapshot, DeviceId, DeviceWriteLockReason, Duration,
     Instant, ignore_reconciliation_event,
@@ -23,8 +21,6 @@ impl Daemon {
 
     pub(super) fn observe_controls(&mut self, now: Instant) {
         self.control_reads.retain(|id, _| self.candidates.contains_key(id));
-        // At most one device read per loop turn. Earliest deadlines and device
-        // IDs make multiple devices fair without a burst of USB transfers.
         let due: Option<DeviceId> = self
             .candidates
             .keys()

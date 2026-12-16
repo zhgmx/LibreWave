@@ -1,5 +1,3 @@
-//! Safe ALSA card selection, PCM configuration, and direct I/O.
-
 use super::pcm::PhysicalPcmParameters;
 use super::worker::{CapturePcm, PcmIoError, PcmStatusSnapshot, PcmWait, PlaybackPcm};
 use super::{AlsaFacade, LinuxAudioError, PcmDirection, Wave3PhysicalIoConfig};
@@ -344,9 +342,6 @@ fn pcm_status(pcm: &PCM, geometry: PhysicalPcmParameters) -> Result<PcmStatusSna
     let timestamp = status.get_htstamp();
     let available_frames = status.get_avail();
     let delay_frames = status.get_delay();
-    // alsa 0.12.1 unwraps inside Status::get_state. The separate raw state
-    // sample keeps invalid state values on the checked error path. ALSA can
-    // advance between these calls, so the state gate has a small sampling skew.
     let state_raw = pcm.state_raw();
     Ok(PcmStatusSnapshot {
         timestamp_seconds: checked_i64(timestamp.tv_sec)?,

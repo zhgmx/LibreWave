@@ -4,9 +4,7 @@ use std::fmt;
 const MIN_HALF_DECIBEL_STEPS: i16 = -120;
 const MAX_HALF_DECIBEL_STEPS: i16 = 24;
 
-/// The stable logical identifier for the initial microphone source.
 pub const MICROPHONE_SOURCE_ID: SourceId = SourceId::new(1);
-/// The stable logical identifier for the initial system source.
 pub const SYSTEM_SOURCE_ID: SourceId = SourceId::new(2);
 
 #[derive(Clone, Copy)]
@@ -21,11 +19,8 @@ const PRODUCT_SOURCES: [ProductSource; 2] = [
     ProductSource { id: SYSTEM_SOURCE_ID, role: SourceRole::System, name: "System" },
 ];
 
-/// The most remembered application assignments in one profile.
 pub const MAX_ASSIGNMENTS: usize = 128;
 
-/// A software input that the first-run profile creates. Detected
-/// applications of the matching kind are assigned to it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DefaultInput {
     Music,
@@ -35,7 +30,6 @@ pub enum DefaultInput {
 }
 
 impl DefaultInput {
-    /// The default inputs in display order, after Microphone and System.
     pub const ALL: [Self; 4] = [Self::Music, Self::Browser, Self::VoiceChat, Self::Game];
 
     #[must_use]
@@ -49,7 +43,6 @@ impl DefaultInput {
     }
 }
 
-/// A stable portable identifier for one logical mixer source.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct SourceId(u16);
@@ -72,10 +65,6 @@ impl fmt::Display for SourceId {
     }
 }
 
-/// An exact software fader in half-decibel steps.
-///
-/// The inclusive range is -60.0 dB through +12.0 dB. This software mix value
-/// does not represent microphone preamp gain or headphone level.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct FaderGain {
     half_decibel_steps: i16,
@@ -102,10 +91,7 @@ impl FaderGain {
     pub const UNITY: Self = Self { half_decibel_steps: 0 };
     pub const MAX: Self = Self { half_decibel_steps: MAX_HALF_DECIBEL_STEPS };
 
-    /// Constructs a fader from an exact number of half-decibel steps.
-    ///
     /// # Errors
-    ///
     /// Returns [`FaderGainError::OutOfRange`] outside -120 through +24 steps.
     pub fn from_half_decibel_steps(steps: i16) -> Result<Self, FaderGainError> {
         if !(MIN_HALF_DECIBEL_STEPS..=MAX_HALF_DECIBEL_STEPS).contains(&steps) {
@@ -114,10 +100,7 @@ impl FaderGain {
         Ok(Self { half_decibel_steps: steps })
     }
 
-    /// Constructs a fader from a decibel value.
-    ///
     /// # Errors
-    ///
     /// Returns an error for `NaN`, infinity, a value outside -60.0 dB through
     /// +12.0 dB, or a value that is not an exact 0.5 dB step.
     #[allow(clippy::cast_possible_truncation)]
@@ -146,7 +129,6 @@ impl FaderGain {
     }
 }
 
-/// Why a software fader value is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FaderGainError {
     NotFinite,
@@ -166,7 +148,6 @@ impl fmt::Display for FaderGainError {
 
 impl std::error::Error for FaderGainError {}
 
-/// One source's route into one output mix.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MixRoute {
@@ -191,7 +172,6 @@ impl MixRoute {
     }
 }
 
-/// One source's complete monitor and stream routing state.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceControls {
@@ -238,7 +218,6 @@ impl SourceControls {
     }
 }
 
-/// A daemon-issued revision of the complete desired mixer profile.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct MixerGeneration(pub u64);
@@ -249,14 +228,12 @@ impl fmt::Display for MixerGeneration {
     }
 }
 
-/// One independently controlled output mix.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum MixTarget {
     Monitor,
     Stream,
 }
 
-/// Software levels applied after each complete mix sum, before final clipping.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputControls {
@@ -270,7 +247,6 @@ impl Default for OutputControls {
     }
 }
 impl OutputControls {
-    /// Reads one software output level and mute state.
     #[must_use]
     pub const fn route(self, target: MixTarget) -> MixRoute {
         match target {
@@ -278,7 +254,6 @@ impl OutputControls {
             MixTarget::Stream => self.stream,
         }
     }
-    /// Replaces one software output without changing the other.
     #[must_use]
     pub const fn with_route(self, target: MixTarget, route: MixRoute) -> Self {
         match target {
@@ -297,7 +272,6 @@ impl fmt::Display for MixTarget {
     }
 }
 
-/// The product role of one stable logical source.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum SourceRole {
     Microphone,
@@ -315,7 +289,6 @@ impl fmt::Display for SourceRole {
     }
 }
 
-/// One logical source in the current product profile.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MixerSourceSnapshot {
@@ -324,7 +297,6 @@ pub struct MixerSourceSnapshot {
     pub controls: SourceControls,
 }
 
-/// The exact desired state of the current portable mixer profile.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MixerProfile {
@@ -388,7 +360,6 @@ impl Default for MixerProfile {
 }
 
 impl MixerProfile {
-    /// Sets both channel faders in one profile revision, preserving their mute states.
     /// # Errors
     /// Returns an error for a missing source or exhausted generation.
     pub fn with_faders(
@@ -412,7 +383,6 @@ impl MixerProfile {
         next.advance_generation()?;
         Ok(next)
     }
-    /// Sets one output in one profile revision.
     /// # Errors
     /// Returns an error for an exhausted generation.
     pub fn with_output(
@@ -425,10 +395,7 @@ impl MixerProfile {
         next.advance_generation()?;
         Ok(next)
     }
-    /// Validates the one current pre-release product profile.
-    ///
     /// # Errors
-    ///
     /// Returns an error if any source identity, role, name, or microphone
     /// designation differs from the current schema.
     pub fn validate(&self) -> Result<(), MixerProfileError> {
@@ -471,7 +438,6 @@ impl MixerProfile {
         Ok(())
     }
 
-    /// Adds a named software input with a new identity.
     /// # Errors
     /// Returns an error when capacity or the profile generation is exhausted.
     pub fn with_input(&self, name: crate::InputName) -> Result<Self, MixerProfileError> {
@@ -492,7 +458,6 @@ impl MixerProfile {
         Ok(next)
     }
 
-    /// Removes one software input. Built-in inputs cannot be removed.
     /// # Errors
     /// Returns an error for a built-in or absent input or exhausted generation.
     pub fn without_input(&self, id: SourceId) -> Result<Self, MixerProfileError> {
@@ -510,16 +475,11 @@ impl MixerProfile {
         Ok(next)
     }
 
-    /// Creates the first-run profile: the built-in inputs, one input for each
-    /// [`DefaultInput`], and a rule for each detected application. Existing
-    /// saved profiles are never replaced.
     #[must_use]
     pub fn first_run(applications: &[(crate::ApplicationId, DefaultInput)]) -> Self {
         Self::defaults(3, applications)
     }
 
-    /// Replaces this profile with the first-run defaults. The default
-    /// software inputs get new identities, so no endpoint changes its meaning.
     /// # Errors
     /// Returns an error when source identities or the generation are exhausted.
     pub fn reset(
@@ -539,8 +499,6 @@ impl MixerProfile {
     fn defaults(first_id: u16, applications: &[(crate::ApplicationId, DefaultInput)]) -> Self {
         let mut profile = Self::default();
         let unity = MixRoute::new(true, FaderGain::UNITY);
-        // The microphone is not monitored by default, so a person does not
-        // hear their own voice before they choose to.
         profile.sources[0].controls = profile.sources[0]
             .controls
             .with_route(MixTarget::Monitor, MixRoute::new(false, FaderGain::UNITY));
@@ -574,7 +532,6 @@ impl MixerProfile {
         profile
     }
 
-    /// Renames one software input without changing its identity.
     /// # Errors
     /// Returns an error for a missing software input or exhausted generation.
     pub fn renamed(&self, id: SourceId, name: crate::InputName) -> Result<Self, MixerProfileError> {
@@ -589,7 +546,6 @@ impl MixerProfile {
         Ok(next)
     }
 
-    /// Changes display order without changing input identities or routes.
     /// # Errors
     /// Returns an error for an invalid position, absent input, or exhausted generation.
     pub fn moved(&self, id: SourceId, position: usize) -> Result<Self, MixerProfileError> {
@@ -608,7 +564,6 @@ impl MixerProfile {
         Ok(next)
     }
 
-    /// Saves or removes one application assignment.
     /// # Errors
     /// Returns an error for an invalid destination, full rule set, or exhausted generation.
     pub fn assigned(
@@ -642,10 +597,7 @@ impl MixerProfile {
         self.sources.iter().find(|source| source.controls.source() == id)
     }
 
-    /// Returns a complete profile with one route replaced and its generation advanced.
-    ///
     /// # Errors
-    ///
     /// Returns [`MixerProfileError::UnknownSource`] when the source is absent,
     /// or [`MixerProfileError::GenerationExhausted`] at the generation limit.
     pub fn with_route(
@@ -681,7 +633,6 @@ fn validate_source(
     Ok(())
 }
 
-/// Why a persisted or constructed mixer profile is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MixerProfileError {
     MicrophoneSource,
@@ -722,7 +673,6 @@ impl fmt::Display for MixerProfileError {
 
 impl std::error::Error for MixerProfileError {}
 
-/// Why the daemon is not applying desired mixer controls to live audio.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum MixerInactiveReason {
     AudioHostEngineNotConnected,
@@ -763,7 +713,6 @@ impl fmt::Display for MixerInactiveReason {
     }
 }
 
-/// Whether the desired mixer profile is connected to a live audio runtime.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum MixerRuntimeState {
@@ -771,18 +720,13 @@ pub enum MixerRuntimeState {
     Active,
 }
 
-/// Whether live meter observations are present in the snapshot.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum MeterAvailability {
-    Unavailable {
-        reason: MixerInactiveReason,
-    },
-    /// The graph owns a meter stream. `GetMeters` reports block freshness.
+    Unavailable { reason: MixerInactiveReason },
     Available,
 }
 
-/// The portable mixer portion of a daemon snapshot.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MixerSnapshot {

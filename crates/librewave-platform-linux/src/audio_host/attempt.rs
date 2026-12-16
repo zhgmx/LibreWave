@@ -1,8 +1,3 @@
-//! Explicit, daemon-owned composition of the physical workers and graph.
-//!
-//! Constructing this host does not open hardware. The daemon must opt in to
-//! starting it; the ordinary [`super::LinuxAudioHost`] remains fail closed.
-
 use super::alsa::{RealAlsaFacade, SelectedPcmCard};
 use super::clock_bridge::observation::{CopySlotReader, copy_slot};
 use super::clock_bridge::{
@@ -41,14 +36,8 @@ fn attempt_error(phase: &'static str, reason: impl ToString) -> LinuxAudioError 
 fn wave3_capture_rate_estimator(
     bounds: RateMatchRatioBounds,
 ) -> Result<ClockRateEstimatorConfig, LinuxAudioError> {
-    // ALSA status timestamps and ring availability are sampled together, but
-    // USB packet delivery can move the ring cursor within one short period.
-    // Require enough running-clock evidence before testing the rate ratio.
-    // Playback must begin before its 16,384-frame startup FIFO fills.
     let delta = ClockDeltaBounds::try_new(8_192, 1_000_000_000, 160_000_000, 60_000_000_000)
         .map_err(|error| attempt_error("policy", error))?;
-    // Once playback consumes the FIFO, measure over the same 640 ms as
-    // playback. An 11 ms packet delay alone then contributes less than 2%.
     Ok(ClockRateEstimatorConfig::new(delta, delta, 2_000_000_000, bounds)
         .with_running_minimum(640_000_000))
 }
@@ -208,10 +197,6 @@ impl GraphRuntime for RealGraphRuntime {
     }
 }
 
-/// Explicit, provisional Wave:3 timing policy for an opt-in audio attempt.
-///
-/// The large FIFO targets favor startup headroom over latency. They are not
-/// evidence of a validated live latency or a supported hardware setup.
 #[derive(Clone, Debug)]
 pub struct AudioAttemptPolicy {
     physical: Wave3PhysicalIoConfig,
@@ -224,10 +209,7 @@ pub struct AudioAttemptPolicy {
 }
 
 impl AudioAttemptPolicy {
-    /// Builds the named provisional policy. This does not start audio.
-    ///
     /// # Errors
-    ///
     /// Returns a construction error if any checked resource contract changes.
     pub fn conservative(epoch: ClockAttemptEpoch) -> Result<Self, LinuxAudioError> {
         const FIFO: usize = 16_384;
@@ -239,9 +221,6 @@ impl AudioAttemptPolicy {
         let bounds = RateMatchRatioBounds::try_new(2.0, 0.98, 1.02)
             .map_err(|error| attempt_error("policy", error))?;
         let capture_estimator = wave3_capture_rate_estimator(bounds)?;
-        // Playback status includes PCM start and USB scheduling delay. Its
-        // estimator can wait longer because its worker is already consuming
-        // the playback FIFO.
         let playback_delta =
             ClockDeltaBounds::try_new(32_768, 1_000_000_000, 640_000_000, 60_000_000_000)
                 .map_err(|error| attempt_error("policy", error))?;
@@ -285,7 +264,6 @@ struct PreparedProfile {
     input_edit: bool,
 }
 
-/// One normal hardware writer and all resources for its audio attempt.
 pub struct ComposedAudioHost {
     pipewire: Box<dyn PipeWireFacade>,
     alsa: Box<dyn AlsaFacade>,
@@ -314,7 +292,6 @@ pub struct ComposedAudioHost {
 }
 
 impl ComposedAudioHost {
-    /// Keep a healthy desktop connection through physical recovery.
     pub fn retain_endpoints(&mut self) -> bool {
         self.retain_graph = self.graph.as_ref().is_some_and(|graph| graph.usable())
             && self.prepared_profile.is_none()
@@ -322,7 +299,6 @@ impl ComposedAudioHost {
         self.retain_graph
     }
 
-    /// Service the retained connection between attempts.
     pub fn endpoints_live(&mut self) -> bool {
         if let Some(graph) = self.graph.as_mut() {
             graph.iterate(Duration::ZERO);
@@ -331,7 +307,6 @@ impl ComposedAudioHost {
         false
     }
 
-    /// Prepare fresh clocks while preserving the live DSP slot mapping.
     /// # Errors
     /// Returns an error for invalid policy or a changed endpoint layout.
     pub fn prepare_retry(
@@ -347,7 +322,6 @@ impl ComposedAudioHost {
         Ok(())
     }
 
-    /// Release retained endpoints on Stop or loss of the graph.
     /// # Errors
     /// Reports any unconfirmed cleanup.
     pub fn release_endpoints(&mut self) -> Result<(), LinuxAudioError> {
@@ -355,7 +329,6 @@ impl ComposedAudioHost {
         self.teardown()
     }
 
-    /// Reads active playback applications on the owned graph connection.
     #[must_use]
     pub fn applications(&self) -> librewave_core::ApplicationSnapshot {
         self.graph.as_ref().map_or(
@@ -365,7 +338,6 @@ impl ComposedAudioHost {
             |g| g.applications(),
         )
     }
-    /// Requests a session-policy move; later observations verify actual links.
     /// # Errors
     /// Returns a stale-observation, policy, or missing-graph error before writing.
     pub fn route_application(
@@ -379,7 +351,6 @@ impl ComposedAudioHost {
             .ok_or_else(|| "The audio graph is inactive.".to_owned())?
             .route_application(revision, application, source)
     }
-    /// Takes one actual processed-block observation without waiting.
     pub fn take_meters(&mut self) -> Option<librewave_engine::BlockMeters> {
         self.meters.as_mut().and_then(MeterReader::try_take).map(|mut meters| {
             let pairs = self.layout.pairs();
@@ -390,9 +361,6 @@ impl ComposedAudioHost {
         })
     }
 
-    /// Constructs an inert host. Only [`crate::audio_lifecycle::AudioLifecycle::start`]
-    /// can start its physical attempt. Each capture start requires the lifecycle's
-    /// fresh, borrowed control-owner admission; this host never opens USB.
     #[must_use]
     #[allow(
         clippy::large_types_passed_by_value,
@@ -448,7 +416,6 @@ impl ComposedAudioHost {
         }
     }
 
-    /// Reads current owned resources without exposing device identifiers.
     #[must_use]
     pub fn resource_state(&self) -> AudioResourceState {
         AudioResourceState {
@@ -494,9 +461,6 @@ impl ComposedAudioHost {
         if state == BridgeState::Faulted {
             let startup =
                 graph.startup_note().unwrap_or_else(|| "startup mapping unavailable".to_owned());
-            // A worker publishes its terminal cause before it marks the
-            // bridge faulted. A bridge boundary can fault just before the
-            // worker exits, so allow one bounded control-side observation.
             let deadline = Instant::now() + POLL_INTERVAL;
             loop {
                 if let Some(terminal) = self.capture.as_mut().and_then(CaptureWorker::try_terminal)
@@ -549,11 +513,7 @@ impl ComposedAudioHost {
         }
     }
 
-    /// Advances the graph and checks bounded progress. On error the daemon
-    /// must tear down the whole lifecycle before it starts another attempt.
-    ///
     /// # Errors
-    ///
     /// Returns the first stopped worker, callback fault, bridge fault, or
     /// progress timeout.
     pub fn poll(&mut self) -> Result<(), LinuxAudioError> {
@@ -597,7 +557,6 @@ impl ComposedAudioHost {
         Ok(())
     }
 
-    /// Prepares controls and endpoint resources without publishing the profile.
     /// # Errors
     /// Returns an error if another update is pending or graph preparation fails.
     pub fn prepare_profile(&mut self, profile: &MixerProfile) -> Result<(), LinuxAudioError> {
@@ -625,7 +584,6 @@ impl ComposedAudioHost {
         Ok(())
     }
 
-    /// Cancels prepared resources after a rejected persistence operation.
     /// # Errors
     /// Returns an error if the graph cannot confirm resource cleanup.
     pub fn cancel_profile(&mut self) -> Result<(), LinuxAudioError> {
@@ -638,7 +596,6 @@ impl ComposedAudioHost {
         Ok(())
     }
 
-    /// Publishes a persisted profile and commits its prepared graph resources.
     /// # Errors
     /// Returns an error if the graph stops before it acknowledges the edit.
     pub fn commit_profile(&mut self) -> Result<(), LinuxAudioError> {
@@ -902,8 +859,6 @@ impl AudioHost for ComposedAudioHost {
         &mut self,
         _candidate: &UsbDeviceCandidate,
     ) -> Result<(), Self::Error> {
-        // ClockBridgeParts constructed the mixer from the persisted profile.
-        // All internal endpoint links were validated before graph activation.
         if self.control.as_ref().is_some_and(|control| control.state() == BridgeState::Active) {
             Ok(())
         } else {
@@ -985,8 +940,6 @@ impl AudioHost for ComposedAudioHost {
     }
 }
 
-/// A removed device has no stream left to stop, and the handle is closed
-/// after the drop either way. Only other drop errors leave a resource open.
 fn released(result: Result<(), PcmIoError>) -> Result<(), PcmIoError> {
     match result {
         Err(PcmIoError::Disconnected) => Ok(()),
@@ -1166,7 +1119,6 @@ pub(in crate::audio_host) mod tests {
         fn drop_stream(&mut self) -> Result<(), PcmIoError> {
             record(&self.calls, "drop capture");
             if matches!(self.mode, CaptureMode::ImmediateFault) {
-                // ALSA reports ENODEV for a stream on a removed device.
                 return Err(PcmIoError::Disconnected);
             }
             Ok(())
@@ -1193,8 +1145,6 @@ pub(in crate::audio_host) mod tests {
         }
         fn status(&mut self) -> Result<PcmStatusSnapshot, PcmIoError> {
             assert!(matches!(self.mode, CaptureMode::Nominal), "playback must not run");
-            // Pace the fake PCM by its own 48 kHz clock. A fixed 2 ms
-            // sleep consumed 256 frames faster than the real graph produced them.
             if self.status_count == 0 {
                 self.base_time = monotonic_nanoseconds();
             }
@@ -1223,7 +1173,6 @@ pub(in crate::audio_host) mod tests {
         fn drop_stream(&mut self) -> Result<(), PcmIoError> {
             record(&self.calls, "drop playback");
             if matches!(self.mode, CaptureMode::PrimeThenWait) {
-                // ALSA reports ENODEV for a stream on a removed device.
                 return Err(PcmIoError::Disconnected);
             }
             Ok(())

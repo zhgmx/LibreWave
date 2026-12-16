@@ -3,7 +3,6 @@ use crate::{ApiVersion, DeviceModel, MessageIdentity, MessageKind, SchemaIdentit
 
 pub(crate) const Q8_8_FRACTIONAL_BITS: u8 = 8;
 
-/// The three valid Wave:3 knob targets in the API 5 configuration message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum VolumeSelect {
@@ -28,17 +27,13 @@ impl VolumeSelect {
 pub struct Wave3GainDb(i32);
 
 impl Wave3GainDb {
-    /// Creates a microphone gain from a signed Q8.8 wire value.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the value is outside the admitted range or step.
     pub fn from_raw_q8_8(raw: i32) -> Result<Self, ValueError> {
         validate_fixed(Wave3ConfigField::InputGain, raw)?;
         Ok(Self(raw))
     }
 
-    /// Returns the signed Q8.8 wire value.
     #[must_use]
     pub const fn raw_q8_8(self) -> i32 {
         self.0
@@ -48,7 +43,6 @@ impl Wave3GainDb {
         Self(raw)
     }
 
-    /// Returns the Q-format fractional-bit count admitted by the schema.
     #[must_use]
     pub const fn fractional_bits(self) -> u8 {
         Q8_8_FRACTIONAL_BITS
@@ -60,17 +54,13 @@ impl Wave3GainDb {
 pub struct Wave3HeadphoneDb(i32);
 
 impl Wave3HeadphoneDb {
-    /// Creates a headphone level from a signed Q8.8 wire value.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the value is outside the admitted range or step.
     pub fn from_raw_q8_8(raw: i32) -> Result<Self, ValueError> {
         validate_fixed(Wave3ConfigField::HeadphoneVolume, raw)?;
         Ok(Self(raw))
     }
 
-    /// Returns the signed Q8.8 wire value.
     #[must_use]
     pub const fn raw_q8_8(self) -> i32 {
         self.0
@@ -80,7 +70,6 @@ impl Wave3HeadphoneDb {
         Self(raw)
     }
 
-    /// Returns the Q-format fractional-bit count admitted by the schema.
     #[must_use]
     pub const fn fractional_bits(self) -> u8 {
         Q8_8_FRACTIONAL_BITS
@@ -92,17 +81,13 @@ impl Wave3HeadphoneDb {
 pub struct Wave3MonitorPercent(i32);
 
 impl Wave3MonitorPercent {
-    /// Creates a direct-monitor balance from a Q8.8 percent wire value.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the value is outside the admitted range or step.
     pub fn from_raw_q8_8(raw: i32) -> Result<Self, ValueError> {
         validate_fixed(Wave3ConfigField::DirectMonitor, raw)?;
         Ok(Self(raw))
     }
 
-    /// Returns the Q8.8 wire value.
     #[must_use]
     pub const fn raw_q8_8(self) -> i32 {
         self.0
@@ -111,41 +96,26 @@ impl Wave3MonitorPercent {
         Self(raw)
     }
 
-    /// Returns the Q-format fractional-bit count admitted by the schema.
     #[must_use]
     pub const fn fractional_bits(self) -> u8 {
         Q8_8_FRACTIONAL_BITS
     }
 }
 
-/// The typed hardware controls decoded from a Wave:3 API 5 configuration.
-///
-/// This is a derived read view. The complete [`Wave3Config`] remains the
-/// baseline for any future reviewed transaction so reserved bytes are kept.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Wave3ControlState {
-    /// Microphone preamp gain.
     pub microphone_gain: Wave3GainDb,
-    /// Hardware microphone mute state.
     pub microphone_mute: bool,
-    /// Clipguard processing state.
     pub clipguard_enabled: bool,
-    /// Low-cut filter state.
     pub lowcut_enabled: bool,
-    /// Headphone output level.
     pub headphone_volume: Wave3HeadphoneDb,
-    /// Hardware headphone mute state.
     pub headphone_mute: bool,
-    /// Direct monitor balance.
     pub direct_monitor: Wave3MonitorPercent,
-    /// Physical knob target.
     pub volume_select: VolumeSelect,
-    /// Device policy that controls operating-system gain requests.
     pub gain_lock: bool,
 }
 
-/// Every field in the reviewed 16-byte Wave:3 API 5 configuration message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wave3ConfigField {
     InputGain,
@@ -161,7 +131,6 @@ pub enum Wave3ConfigField {
     GainLock,
 }
 
-/// One reviewed Wave:3 hardware control change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wave3ControlChange {
     MicrophoneGain(Wave3GainDb),
@@ -223,7 +192,6 @@ impl Wave3ControlChange {
 
 const RW: Access = Access::READ_WRITE;
 
-// Reviewed normalized protocol evidence for the Wave:3 API 5.3/5.4 schemas.
 static CONFIG_FIELDS: &[FieldSpec] = &[
     FieldSpec::signed_fixed(
         Wave3ConfigField::InputGain,
@@ -307,7 +275,6 @@ pub(crate) fn is_config_schema(schema: &MessageSchema) -> bool {
     core::ptr::eq(schema, CONFIG_SCHEMA_5_3) || core::ptr::eq(schema, CONFIG_SCHEMA_5_4)
 }
 
-/// An exact Wave:3 configuration payload. The raw bytes retain reserved bytes and unknown state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Wave3Config {
     bytes: [u8; 16],
@@ -339,8 +306,6 @@ impl Wave3Config {
         Ok(Self { bytes, schema })
     }
 
-    /// Validates all fields, including LED flags absent from the control view.
-    ///
     /// # Errors
     /// Returns a schema or length error, then the first invalid field in wire order.
     pub fn from_observation(
@@ -359,19 +324,13 @@ impl Wave3Config {
         &self.bytes
     }
 
-    /// Reads one semantic value using the exact field codec.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the stored field contains an invalid wire value.
     pub fn get(&self, field: Wave3ConfigField) -> Result<crate::SemanticValue, crate::CodecError> {
         crate::codec::decode_field(self.schema, *field_spec(field), &self.bytes)
     }
 
-    /// Decodes the user-facing Wave:3 hardware controls with their units and limits.
-    ///
     /// # Errors
-    ///
     /// Returns an error when a field contains an invalid wire value.
     pub fn controls(&self) -> Result<Wave3ControlState, crate::CodecError> {
         let fixed = |field| match self.get(field)? {
@@ -429,10 +388,7 @@ impl Wave3Config {
         })
     }
 
-    /// Changes one field in a complete baseline and preserves every other byte.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the semantic value is not valid for the selected field.
     pub fn set(
         &mut self,
@@ -442,10 +398,7 @@ impl Wave3Config {
         crate::codec::patch_field(self.schema, *field_spec(field), &mut self.bytes, value)
     }
 
-    /// Applies one typed control change to this complete baseline.
-    ///
     /// # Errors
-    ///
     /// Returns an error if the admitted schema rejects the field or value.
     pub fn apply_control(
         &mut self,

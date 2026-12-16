@@ -1,4 +1,3 @@
-//! Process termination notification for the daemon control thread.
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6,18 +5,14 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 static REQUESTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn notify_shutdown(_: libc::c_int) {
-    // The signal handler performs only a lock-free atomic store. It never
-    // allocates, logs, acquires a lock, or releases an audio resource.
     REQUESTED.store(true, Ordering::Relaxed);
 }
 
-/// Owns one process-wide SIGINT/SIGTERM registration and restores prior handlers.
 pub struct ShutdownSignals {
     previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl ShutdownSignals {
-    /// Install notifications before starting daemon worker threads.
     /// # Errors
     /// Rejects a second registration or a failed operating-system operation.
     pub fn install() -> io::Result<Self> {
@@ -46,7 +41,6 @@ impl ShutdownSignals {
         Ok(guard)
     }
 
-    /// Read the signal notification on the control thread.
     #[must_use]
     pub fn requested(&self) -> bool {
         REQUESTED.load(Ordering::Relaxed)

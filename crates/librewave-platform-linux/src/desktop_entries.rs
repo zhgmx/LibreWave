@@ -1,33 +1,19 @@
-//! Installed applications from XDG desktop entries.
-//!
-//! The client lists these so a person can choose an application before it
-//! plays. Reading entries changes nothing and uses no audio service.
 use librewave_core::{ApplicationId, DefaultInput, InputName};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// The most entries one listing returns.
 pub const MAX_ENTRIES: usize = 2048;
 
-/// One application that a desktop entry makes visible in menus.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstalledApplication {
-    /// The desktop ID, without the `.desktop` suffix.
     pub id: String,
-    /// The unlocalized `Name` value.
     pub name: String,
-    /// The program that `Exec` starts, without its directory. A Flatpak
-    /// launcher has none.
     pub executable: Option<String>,
-    /// The icon file that the entry names, from the icon theme.
     pub icon: Option<PathBuf>,
-    /// The `Categories` values, such as `Game` or `WebBrowser`.
     pub categories: Vec<String>,
 }
 
 impl InstalledApplication {
-    /// The identity that this application's playback streams report. A
-    /// native program reports its executable. A Flatpak reports its app ID.
     #[must_use]
     pub fn stream_identity(&self) -> Option<ApplicationId> {
         match &self.executable {
@@ -36,8 +22,6 @@ impl InstalledApplication {
         }
     }
 
-    /// The first-run input for this application, from its desktop entry
-    /// categories. Video players and audio tools get none.
     #[must_use]
     pub fn default_input(&self) -> Option<DefaultInput> {
         let has = |name: &str| self.categories.iter().any(|category| category == name);
@@ -58,8 +42,6 @@ impl InstalledApplication {
     }
 }
 
-/// The detected applications that the first-run profile assigns, with the
-/// input each one joins.
 #[must_use]
 pub fn default_assignments() -> Vec<(ApplicationId, DefaultInput)> {
     installed_applications()
@@ -68,8 +50,6 @@ pub fn default_assignments() -> Vec<(ApplicationId, DefaultInput)> {
         .collect()
 }
 
-/// Lists visible applications from the XDG data directories in precedence
-/// order. An earlier directory hides an entry with the same desktop ID.
 #[must_use]
 pub fn installed_applications() -> Vec<InstalledApplication> {
     let mut seen = HashSet::new();
@@ -106,15 +86,12 @@ pub fn installed_applications() -> Vec<InstalledApplication> {
     applications
 }
 
-/// The desktop ID for an entry file, or `None` when it is not a `.desktop`
-/// file. Use this for a file that a person chose outside the data directories.
 #[must_use]
 pub fn desktop_id(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     name.strip_suffix(".desktop").filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
-/// The XDG data directories in precedence order, with the Flatpak exports.
 fn data_directories() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let data_home = std::env::var_os("XDG_DATA_HOME")
@@ -127,7 +104,6 @@ fn data_directories() -> Vec<PathBuf> {
         .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
     let mut directories: Vec<PathBuf> = data_home.into_iter().collect();
     directories.extend(data_dirs.split(':').map(PathBuf::from).filter(|path| path.is_absolute()));
-    // Flatpak exports, for sessions that did not add them to XDG_DATA_DIRS.
     directories.extend(home.map(|home| home.join(".local/share/flatpak/exports/share")));
     directories.push(PathBuf::from("/var/lib/flatpak/exports/share"));
     let mut unique = HashSet::new();
@@ -139,14 +115,12 @@ fn application_directories() -> Vec<PathBuf> {
     data_directories().into_iter().map(|directory| directory.join("applications")).collect()
 }
 
-/// Finds icon files by name in the current theme, then in `hicolor`.
 struct IconLookup {
     roots: Vec<PathBuf>,
     pixmaps: Vec<PathBuf>,
 }
 
 impl IconLookup {
-    // Sizes near the 20 to 40 px the client draws come first.
     const SIZES: [&str; 8] = ["48", "64", "32", "128", "96", "256", "24", "512"];
 
     fn new() -> Self {
@@ -183,7 +157,6 @@ impl IconLookup {
         if icon.contains('/') || icon.is_empty() {
             return None;
         }
-        // An entry may name the file with its extension.
         let name = icon.strip_suffix(".png").or_else(|| icon.strip_suffix(".svg")).unwrap_or(icon);
         for root in &self.roots {
             for size in Self::SIZES {
@@ -212,7 +185,6 @@ impl IconLookup {
     }
 }
 
-/// One `key=value` from a section of an INI-style settings file.
 fn setting(path: &Path, section: &str, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut inside = false;
@@ -230,7 +202,6 @@ fn setting(path: &Path, section: &str, key: &str) -> Option<String> {
     None
 }
 
-/// The program name that an `Exec` line starts.
 fn executable(exec: &str) -> Option<String> {
     let program = exec.split_whitespace().map(|word| word.trim_matches('"')).find(|word| {
         let assignment = word.contains('=') && !word.starts_with('/');
@@ -240,8 +211,6 @@ fn executable(exec: &str) -> Option<String> {
     (name != "flatpak" && !name.is_empty() && !name.starts_with('%')).then(|| name.to_owned())
 }
 
-/// Collects `(desktop ID, path)` pairs. A subdirectory adds its name and a
-/// hyphen to the ID, as the desktop entry specification requires.
 fn collect(root: &Path, directory: &Path, depth: usize, files: &mut Vec<(String, PathBuf)>) {
     const MAX_DEPTH: usize = 4;
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -275,7 +244,6 @@ struct Entry {
     categories: Vec<String>,
 }
 
-/// The fields of a visible application entry.
 fn visible_entry(text: &str) -> Option<Entry> {
     let mut in_entry = false;
     let (mut name, mut application, mut hidden) = (None, false, false);

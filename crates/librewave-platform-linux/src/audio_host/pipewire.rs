@@ -1,5 +1,3 @@
-//! `PipeWire` core ownership and physical-object inspection.
-
 use super::{LinuxAudioError, PipeWireFacade};
 use crate::{UsbDeviceCandidate, WAVE3_USB};
 use pipewire as pw;
@@ -121,10 +119,6 @@ impl PipeWireFacade for RealPipeWireFacade {
         let [card] = candidate.alsa_cards.as_slice() else {
             return Err(LinuxAudioError::AmbiguousAlsaCard);
         };
-        // Each inspection binds and drops transient Node and Device proxies.
-        // Their destroy replies can arrive after the inspection roundtrip.
-        // Disconnect before the next inspection so an old proxy error cannot
-        // be mistaken for a failure of the current physical ownership check.
         self.client = None;
         self.client = Some(PipeWireClient::connect()?);
         let exposed = self
@@ -172,9 +166,6 @@ impl PipeWireClient {
             .map_err(|error| LinuxAudioError::PipeWire(error.to_string()))?;
         let registry =
             core.get_registry_rc().map_err(|error| LinuxAudioError::PipeWire(error.to_string()))?;
-        // Registry globals are delivered once when the registry is created.
-        // Keep this listener for the entire connection so later checks also
-        // see objects that existed before the check began.
         let objects = Rc::new(RefCell::new(HashMap::new()));
         let observed = Rc::clone(&objects);
         let removed = Rc::clone(&objects);

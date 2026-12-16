@@ -1,4 +1,3 @@
-//! The device stage: the microphone illustration with its hardware controls.
 use super::controls::{Tone, dot, icon_button, tip};
 use super::device_art::{self, Glow};
 use super::theme::{
@@ -14,17 +13,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 pub(super) const STAGE_WIDTH: f32 = 420.;
-/// The stage and the mixer share this inset, so their edges line up.
 pub(super) const INSET: f32 = SPACE_2XL;
-// The illustration is drawn on a 2:3 canvas.
 const ART_MAX: f32 = 460.;
 const ART_MIN: f32 = 170.;
 const ART_COMPACT: f32 = 240.;
-// Title bar, stage padding, heading, hardware controls, and the gaps between them.
 const STAGE_FIXED: f32 = TITLEBAR + 2. * INSET + 64. + 220. + 2. * SPACE_XL;
 
 impl Shell {
-    /// The glow state, from the connected device's observed configuration.
     pub(super) fn stage_glow(&self) -> Glow {
         let config = self
             .snapshot
@@ -120,7 +115,6 @@ impl Shell {
                 ),
             );
         let row = div().w_full().flex().items_start().justify_between().child(title);
-        // A loaded device keeps the read action as one quiet icon.
         match device.filter(|_| loaded) {
             Some(device) => {
                 let id = device.id;
@@ -154,8 +148,6 @@ fn artwork(
 ) -> impl IntoElement {
     let glow_area = Rc::clone(glow_area);
     let width = height * 2. / 3.;
-    // The light is centered on the capsule. Nothing clips it, so it fades out
-    // over the stage and the mixer behind their panels.
     let glow = height * 2.6;
     div()
         .id("device-artwork")
@@ -171,7 +163,6 @@ fn artwork(
                 .size(px(glow)),
         )
         .child(
-            // Records where the glow is drawn for the strip edge fades.
             canvas(move |area, _, _| glow_area.set(Some(area)), |_, (), _, _| {})
                 .absolute()
                 .left(px((width - glow) / 2.))

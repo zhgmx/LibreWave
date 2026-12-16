@@ -1,6 +1,5 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-#![doc = "Portable Wave protocol identities, schemas, codecs, and safe payload mutation."]
 
 mod codec;
 mod identity;

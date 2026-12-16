@@ -2,10 +2,6 @@ use crate::OUTPUT_COUNT;
 use crate::config::{CHANNELS, MAX_SOURCES, MixerConfig};
 use librewave_core::{EndpointId, MIXER_OUTPUT_ENDPOINTS, SourceId};
 
-/// Peak and RMS linear amplitude for one channel in one block.
-///
-/// RMS uses f64 square accumulation. A result above the finite f32 range
-/// saturates at `f32::MAX` when the report is built.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ChannelMeter {
     peak: f32,
@@ -24,7 +20,6 @@ impl ChannelMeter {
     }
 }
 
-/// Separate left and right meters.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StereoMeter {
     left: ChannelMeter,
@@ -32,7 +27,6 @@ pub struct StereoMeter {
 }
 
 impl StereoMeter {
-    /// The zero-frame meter value. Peak and RMS are `0.0` for both channels.
     pub const ZERO: Self = Self {
         left: ChannelMeter { peak: 0.0, rms: 0.0 },
         right: ChannelMeter { peak: 0.0, rms: 0.0 },
@@ -49,7 +43,6 @@ impl StereoMeter {
     }
 }
 
-/// One identified source meter owned by a process report.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceMeter {
     source: SourceId,
@@ -70,11 +63,6 @@ impl SourceMeter {
     }
 }
 
-/// Fixed-capacity stereo meters for one accepted block.
-///
-/// Source meters observe input samples at unity before either mix route.
-/// Endpoint meters observe samples after the final `-1.0..=1.0` clip. RMS is
-/// calculated independently for each channel across the actual frame count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlockMeters {
     sources: [SourceMeter; MAX_SOURCES],
@@ -95,7 +83,6 @@ impl BlockMeters {
         meters
     }
 
-    /// Remaps and filters source observations on the control thread.
     pub fn map_sources(&mut self, mut map: impl FnMut(SourceId) -> Option<SourceId>) {
         let mut count = 0;
         for index in 0..self.source_count {
@@ -156,8 +143,6 @@ impl ChannelAccumulator {
 
     #[allow(clippy::cast_possible_truncation)]
     fn finish(self) -> ChannelMeter {
-        // Every observed f32 sample is finite. Its f64 RMS is finite and no
-        // larger than f32::MAX before conversion back to the API format.
         let rms = (self.sum_squares / self.observations).sqrt().min(f64::from(f32::MAX)) as f32;
         ChannelMeter { peak: self.peak, rms }
     }

@@ -921,8 +921,6 @@ fn capture_priming_leaves_fifo_room_for_graph_construction() {
         Ok(SIMULATION_TARGET_FILL - SIMULATION_STARTUP_GUARD),
     );
 
-    // Eight capture periods can arrive while PipeWire and WirePlumber settle.
-    // The previous target-fill gate left no space for another complete read.
     for _ in 0..8 {
         publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
     }
@@ -1265,8 +1263,6 @@ fn assert_playback_estimator_waits_for_running_clock(
     process_playback(parts, positions, submitter, SIMULATION_DELAY_PLAYBACK_PERIOD);
     assert_eq!(parts.playback.estimator.ratio(), None);
 
-    // The first moving status includes PCM start latency. Using the
-    // prepared status as an anchor would falsely report a slow device.
     positions.playback_time += 2_000_000;
     publish_capture(parts, positions, SIMULATION_DELAY_QUANTUM, 0.25);
     process_graph(

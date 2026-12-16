@@ -1,4 +1,3 @@
-//! Opt-in control-side owner for one physical audio attempt.
 mod meters;
 
 use librewave_core::{
@@ -100,8 +99,6 @@ struct RunningAttempt<H> {
 
 type HostFactory<H> = dyn FnMut(ClockAttemptEpoch, &MixerProfile) -> Result<H, LinuxAudioError>;
 
-/// One serialized reconciliation turn. Admission borrows the control owner;
-/// it is called for each new attempt and is never retained by the audio host.
 pub(super) struct ReconcileContext<'a> {
     pub candidate: Option<&'a UsbDeviceCandidate>,
     pub pipewire: &'a ServiceState,
@@ -112,7 +109,6 @@ pub(super) struct ReconcileContext<'a> {
     pub admission: &'a mut dyn FnMut(&UsbDeviceCandidate) -> Result<(), LinuxAudioError>,
 }
 
-/// Lives on the daemon thread. No graph or ALSA handle crosses into IPC clients.
 pub(super) struct AudioSupervisor<H = ComposedAudioHost> {
     attempt: Option<RunningAttempt<H>>,
     parked: Option<H>,
@@ -205,12 +201,10 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         }
     }
 
-    /// Stopped owners need no inventory or hardware work after cleanup.
     pub(super) fn needs_tick(&self) -> bool {
         self.enabled || self.attempt.is_some() || self.parked.is_some()
     }
 
-    /// Repeated start keeps the current owner, clock epoch, and retry deadline.
     pub(super) fn enable(&mut self) -> Result<(), ()> {
         if !self.enabled {
             if self.attempt.is_some() || self.parked.is_some() {
@@ -236,7 +230,6 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         Ok(())
     }
 
-    /// Cancel recovery before cleanup. A failed cleanup retains the sole owner.
     pub(super) fn stop(&mut self) -> Result<(), ()> {
         self.meter_frame = None;
         self.enabled = false;
@@ -255,8 +248,6 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         Ok(())
     }
 
-    /// Reconciles an exact candidate and service state. A failed cleanup keeps
-    /// the old owner and blocks a replacement attempt.
     pub(super) fn tick(&mut self, context: ReconcileContext<'_>) {
         let ReconcileContext {
             candidate,

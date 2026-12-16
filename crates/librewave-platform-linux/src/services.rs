@@ -1,5 +1,3 @@
-//! Read-only `PipeWire` and `WirePlumber` status probes.
-
 use super::{HostAudioServices, HostServiceInvocations, ServiceAvailability, ServiceFailure};
 use std::fmt;
 use std::io;
@@ -11,7 +9,6 @@ use std::sync::{
 use std::thread::JoinHandle;
 mod command;
 
-/// A fixed user-session operation used only by the installation lifecycle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionOperation {
     ReloadUnits,
@@ -20,7 +17,6 @@ pub enum SessionOperation {
     RestartWirePlumber,
 }
 
-/// Executes one bounded operation without changing service enablement.
 /// # Errors
 /// Returns a command, timeout, or unsuccessful service operation error.
 pub fn session_operation(operation: SessionOperation) -> io::Result<()> {
@@ -44,14 +40,12 @@ pub fn session_operation(operation: SessionOperation) -> io::Result<()> {
     Ok(())
 }
 
-/// One complete read-only service observation, including restart identities.
 #[derive(Debug)]
 pub struct HostServiceObservation {
     pub services: HostAudioServices,
     pub invocations: HostServiceInvocations,
 }
 
-/// Runs at most one bounded service observation off the daemon owner thread.
 #[derive(Default)]
 pub struct ServiceProbe {
     job: Option<JoinHandle<HostServiceObservation>>,
@@ -59,8 +53,6 @@ pub struct ServiceProbe {
 }
 
 impl ServiceProbe {
-    /// Starts an observation if the previous job has been collected.
-    ///
     /// # Errors
     /// Returns an error if the operating system cannot start the worker.
     pub fn request(&mut self) -> io::Result<()> {
@@ -86,7 +78,6 @@ impl ServiceProbe {
         Ok(())
     }
 
-    /// Collects a finished observation without waiting for a running probe.
     pub fn poll(&mut self) -> Option<HostServiceObservation> {
         if !self.job.as_ref()?.is_finished() {
             return None;
@@ -104,7 +95,6 @@ impl Drop for ServiceProbe {
     }
 }
 
-/// Returns an explicit failed observation when a probe worker cannot run.
 #[must_use]
 pub fn failed_observation() -> HostServiceObservation {
     HostServiceObservation {

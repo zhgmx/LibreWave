@@ -1,5 +1,3 @@
-#![doc = "The optional `LibreWave` desktop presentation shell."]
-
 #[cfg(feature = "gpui")]
 mod app;
 

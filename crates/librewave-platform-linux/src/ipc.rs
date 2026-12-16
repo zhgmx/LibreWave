@@ -1,5 +1,3 @@
-//! Linux transport for the portable `LibreWave` IPC contract.
-
 use librewave_core::Command;
 use librewave_ipc::{
     CodecError, IpcError, IpcErrorKind, MAX_FRAME_SIZE, PROTOCOL_VERSION, RequestEnvelope,
@@ -17,7 +15,6 @@ use std::time::{Duration, Instant};
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Errors returned by the Linux local client before or during a request.
 #[derive(Debug)]
 pub enum ClientError {
     Connection { path: PathBuf, message: String },
@@ -45,7 +42,6 @@ impl fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
-/// A synchronous Linux client for the local daemon.
 #[derive(Clone, Debug)]
 pub struct Client {
     socket_path: PathBuf,
@@ -53,22 +49,17 @@ pub struct Client {
 }
 
 impl Client {
-    /// Creates a client for a socket path.
     #[must_use]
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self { socket_path: socket_path.into(), next_request_id: 1 }
     }
 
-    /// Returns the socket path used by this client.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
 
-    /// Sends one command and validates the response envelope.
-    ///
     /// # Errors
-    ///
     /// Returns a connection, permission, version, protocol, or daemon error when the request
     /// cannot be completed.
     pub fn request(&mut self, command: Command) -> Result<Response, ClientError> {
@@ -119,7 +110,6 @@ impl Client {
     }
 }
 
-/// Returns the default per-user daemon socket path.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -128,46 +118,35 @@ pub fn default_socket_path() -> PathBuf {
     PathBuf::from(format!("/run/user/{}/librewave.sock", current_uid()))
 }
 
-/// Returns the per-user socket path or the explicit development override.
 #[must_use]
 pub fn configured_socket_path() -> PathBuf {
     std::env::var_os("LIBREWAVE_SOCKET").map_or_else(default_socket_path, PathBuf::from)
 }
 
-/// The peer credentials observed on a Linux Unix socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerCredentials {
-    /// Process ID of the peer.
     pub pid: i32,
-    /// Effective user ID of the peer.
     pub uid: u32,
-    /// Effective group ID of the peer.
     pub gid: u32,
 }
 
-/// A local-user peer policy for the daemon socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerCredentialPolicy {
     allowed_uid: u32,
 }
 
 impl PeerCredentialPolicy {
-    /// Creates a policy allowing exactly one user ID.
     #[must_use]
     pub const fn for_uid(uid: u32) -> Self {
         Self { allowed_uid: uid }
     }
 
-    /// Creates a policy for the current effective user.
     #[must_use]
     pub fn current_user() -> Self {
         Self::for_uid(current_uid())
     }
 
-    /// Checks credentials against this policy.
-    ///
     /// # Errors
-    ///
     /// Returns a permission error when the peer user ID differs from the configured user ID.
     pub fn check(self, credentials: PeerCredentials) -> Result<(), IpcError> {
         if credentials.uid == self.allowed_uid {
@@ -178,10 +157,7 @@ impl PeerCredentialPolicy {
     }
 }
 
-/// Reads the kernel peer credentials for a Linux Unix stream.
-///
 /// # Errors
-///
 /// Returns the operating-system error when peer credentials cannot be read.
 pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
@@ -206,10 +182,7 @@ pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     Ok(PeerCredentials { pid: credentials.pid, uid: credentials.uid, gid: credentials.gid })
 }
 
-/// Handles one accepted connection with a daemon command callback.
-///
 /// # Errors
-///
 /// Returns an I/O error when the frame cannot be read or the response cannot be written.
 pub fn handle_connection<F>(
     stream: UnixStream,
@@ -269,13 +242,7 @@ where
     write_frame(&mut stream, &frame, timeout, tick)
 }
 
-/// Serves IPC with separate control and in-frame maintenance ticks.
-///
-/// The control tick may start an audio attempt. The maintenance tick must
-/// preserve active watchdogs without starting a blocking admission sequence.
-///
 /// # Errors
-///
 /// Returns a socket bind or accept error.
 pub fn serve_with_tick<F, C, T, R, S>(
     socket_path: &Path,

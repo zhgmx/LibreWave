@@ -1,5 +1,3 @@
-//! User-initiated service and policy ownership. The daemon alone changes audio and defaults.
-
 use super::engine::{Check, InstallPaths, UNIT_FILE_NAME, fail, pass};
 use super::fs_ops::{
     atomic_write, atomic_write_absent, checked_exists, matches_entry, matches_snapshot_destination,
@@ -31,7 +29,6 @@ enum Phase {
     Restored,
 }
 
-/// Durable ownership metadata, not a history of validation runs.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimeManifest {
@@ -323,8 +320,6 @@ fn begin(
     request_kind(host, Command::CheckAudioAccess, |reply| {
         matches!(reply, Response::AudioAccessChecked)
     })?;
-    // Record the capture intent first. If the daemon commits and the client
-    // disappears, stop still asks the daemon to restore its own baseline.
     record.defaults_captured = true;
     save_record(paths, record)?;
     request_kind(host, Command::CaptureDesktopDefaults, |reply| {
@@ -356,8 +351,6 @@ fn begin(
     )?;
     host.service(SessionOperation::RestartWirePlumber)?;
     wait_services(host)?;
-    // The service can be active before the new policy session is ready.
-    // Wait for its default metadata before starting the bounded capture FIFO.
     request_kind(host, Command::GetDesktopDefaults, |reply| {
         matches!(reply, Response::DesktopDefaults { .. })
     })?;
@@ -587,8 +580,6 @@ fn wait_restored(
     wait(
         host,
         |host| {
-            // Policy state can be replayed after the metadata object appears.
-            // Keep the confirmed baseline while observing a full stable interval.
             request_kind(host, Command::RestoreDesktopDefaults, |reply| {
                 matches!(reply, Response::DesktopDefaults { .. })
             })?;
@@ -646,8 +637,6 @@ fn invalid(message: &str) -> io::Error {
 
 pub(super) fn lock(paths: &InstallPaths) -> io::Result<OperationLock> {
     validate_parent_chain(&paths.state_root.join("runtime-manifest.json"), paths)?;
-    // Lock a stable parent inode. Removing an installation cannot replace
-    // the lock authority or recreate the application state directory.
     let parent = paths.state_root.parent().ok_or_else(|| invalid("state root has no parent"))?;
     fs::create_dir_all(parent)?;
     OperationLock::acquire(parent)

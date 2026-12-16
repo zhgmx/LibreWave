@@ -1,7 +1,3 @@
-//! The sideways scrollbar and edge fades of the input strip row.
-//!
-//! Both are painted after the row has its layout, so they always match the
-//! current scroll position. Neither one takes layout space.
 use super::Shell;
 use super::device_art::Glow;
 use super::theme::{BACKGROUND, FAINT, LINE, MUTED, alpha};
@@ -13,16 +9,11 @@ use gpui::{
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// The visible bar height. The hit area is the full canvas height.
 const BAR: f32 = 6.;
 const MIN_THUMB: f32 = 40.;
-/// The width of the fade at an edge where strips are hidden, and the scroll
-/// distance over which it grows in.
 const FADE: f32 = 72.;
-/// The height of one fade band. The glow changes little over it.
 const BAND: f32 = 8.;
 
-/// The track and thumb of a horizontal scroll position.
 #[derive(Clone, Copy)]
 pub(super) struct Geometry {
     track: Bounds<Pixels>,
@@ -49,7 +40,6 @@ impl Geometry {
         Some(Self { track, thumb, max })
     }
 
-    /// The scroll offset that puts the thumb's left edge at `left`.
     fn offset_for(&self, left: Pixels) -> Pixels {
         let travel = self.track.size.width - self.thumb.size.width;
         if travel <= px(0.) {
@@ -65,7 +55,6 @@ fn scroll_to(handle: &ScrollHandle, x: Pixels) {
     handle.set_offset(point(x.clamp(-handle.max_offset().x, px(0.)), offset.y));
 }
 
-/// Ends a scrollbar drag when the left button is released.
 fn release_grab_on_mouse_up(window: &mut gpui::Window, shell: WeakEntity<Shell>) {
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
         if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
@@ -77,8 +66,6 @@ fn release_grab_on_mouse_up(window: &mut gpui::Window, shell: WeakEntity<Shell>)
     });
 }
 
-/// A scrollbar for the strip row. It shows only while strips are hidden.
-/// Drag the thumb, click the track, or use the wheel over it.
 pub(super) fn input_scrollbar(
     handle: ScrollHandle,
     grab: Option<Pixels>,
@@ -95,14 +82,12 @@ pub(super) fn input_scrollbar(
         },
         move |_, state, window, _| {
             let Some((geometry, hitbox)) = state else {
-                // The bar went away during its drag: all strips fit now.
                 if grab.is_some() {
                     release_grab_on_mouse_up(window, shell);
                 }
                 return;
             };
             let lit = grab.is_some() || hitbox.is_hovered(window);
-            // The thumb lights up while the pointer is over the bar.
             let hover_hitbox = hitbox.clone();
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
                 if phase == DispatchPhase::Bubble && hover_hitbox.is_hovered(window) != lit {
@@ -145,8 +130,6 @@ pub(super) fn input_scrollbar(
                 {
                     return;
                 }
-                // A press on the thumb keeps its grip point. A press on the
-                // track centers the thumb under the pointer first.
                 let x = event.position.x;
                 let grab = if geometry.thumb.left() <= x && x <= geometry.thumb.right() {
                     x - geometry.thumb.left()
@@ -178,12 +161,6 @@ pub(super) fn input_scrollbar(
     )
 }
 
-/// Fades over the edges of the strip row where strips are hidden.
-///
-/// Each fade ends in the backdrop color beside the row, including the stage
-/// glow that reaches behind it, so no edge shows. A fade grows in over the
-/// first [`FADE`] pixels that the row scrolls past, instead of appearing at
-/// full strength.
 pub(super) fn input_fades(
     handle: ScrollHandle,
     glow: Glow,
@@ -208,7 +185,6 @@ pub(super) fn input_fades(
                     continue;
                 }
                 let outer = if angle > 180. { area.left() } else { area.right() };
-                // Bands follow the glow as it changes down the edge.
                 let mut top = area.top();
                 while top < area.bottom() {
                     let height = px(BAND).min(area.bottom() - top);
@@ -234,7 +210,6 @@ pub(super) fn input_fades(
     )
 }
 
-/// Smooth start and end for the fade strength.
 fn ease(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
@@ -248,7 +223,6 @@ mod tests {
         assert!(ease(0.).abs() < f32::EPSILON);
         assert!((ease(1.) - 1.).abs() < f32::EPSILON);
         assert!((ease(0.5) - 0.5).abs() < f32::EPSILON);
-        // Slow at both ends: the first pixels of scroll add almost nothing.
         assert!(ease(0.1) < 0.1 && ease(0.9) > 0.9);
     }
 
@@ -262,7 +236,6 @@ mod tests {
         assert_eq!(geometry.offset_for(px(100.)), px(0.));
         assert_eq!(geometry.offset_for(px(400.)), px(-900.));
         assert_eq!(geometry.offset_for(px(250.)), px(-450.));
-        // The thumb stays on the track.
         assert_eq!(geometry.offset_for(px(-50.)), px(0.));
         assert_eq!(geometry.offset_for(px(900.)), px(-900.));
     }

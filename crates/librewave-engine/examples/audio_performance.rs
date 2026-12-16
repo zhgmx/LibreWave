@@ -1,4 +1,3 @@
-//! Unpaced software processing measurements. Opens no device or audio service.
 use librewave_core::{EndpointId, FaderGain, MixRoute, SourceControls, SourceId};
 use librewave_engine::{
     CHANNELS, InputBuffer, MAX_SOURCES, MixerConfig, MixerEngine, OutputBuffer,
@@ -49,7 +48,6 @@ struct Measurement {
     sources: Option<usize>,
     channels: usize,
     relative_ratio: Option<f64>,
-    // A dependency reports this delay; it is not a hardware measurement.
     dependency_output_delay_frames: Option<usize>,
     timing: Timing,
 }
@@ -69,7 +67,6 @@ fn measure_mixer(
         &controls,
         librewave_core::OutputControls::default(),
     )?;
-    // Exact binary fractions keep the expected sum independent of rounding.
     let signal = vec![0.03125; frames * CHANNELS];
     let inputs: Vec<_> = sources.iter().map(|&id| InputBuffer::new(id, &signal)).collect();
     let mut microphone = vec![0.0; signal.len()];

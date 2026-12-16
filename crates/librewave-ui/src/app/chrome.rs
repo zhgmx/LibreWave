@@ -1,4 +1,3 @@
-//! The window frame: title bar, device stage, and the mixer area.
 use super::controls::{
     Tone, action_button, caption, dot, icon, icon_button, identified, labeled_icon_button,
 };
@@ -14,7 +13,6 @@ use librewave_core::MixerRuntimeState;
 
 impl Shell {
     pub(super) fn frame(&self, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> Div {
-        // Below this width the stage moves above the mixer.
         let compact = f32::from(viewport.width) < STAGE_WIDTH + mixer_min_width() + 2. * INSET;
         let height = f32::from(viewport.height);
         let stage = self.stage(compact, height, cx);
@@ -24,7 +22,6 @@ impl Shell {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                // A sideways swipe must not scroll the page.
                 .restrict_scroll_to_axis()
                 .child(div().flex().flex_col().child(stage).child(self.work_area(true, cx)))
                 .into_any_element()
@@ -57,13 +54,11 @@ impl Shell {
             .flex()
             .flex_col()
             .capture_key_down(cx.listener(Self::frame_key))
-            // A fallback for a level drag release that its control did not see.
             .capture_any_mouse_up(cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                 if event.button == gpui::MouseButton::Left {
                     this.end_level_gesture(cx);
                 }
             }))
-            // A wheel event that reaches the root scrolled the page.
             .on_scroll(cx.listener(|this, _, _, _| this.note_scroll()))
             .child(self.titlebar(cx))
             .child(body)
@@ -76,7 +71,6 @@ impl Shell {
             })
     }
 
-    /// Window keys: dialogs first, then Settings, then the main view.
     fn frame_key(
         this: &mut Self,
         event: &gpui::KeyDownEvent,
@@ -98,7 +92,6 @@ impl Shell {
                         confirmation.focus.focus(window, cx);
                     }
                 }
-                // Enter and space reach the focused dialog button.
                 "enter" | "space" => return,
                 _ => {}
             }
@@ -145,7 +138,6 @@ impl Shell {
         }
     }
 
-    /// The mixer, or one notice when the daemon is unavailable.
     fn work_area(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let mut area = div()
             .w_full()
@@ -254,7 +246,6 @@ impl Shell {
             )
     }
 
-    /// The one place on the main view that states and changes the audio state.
     fn audio_control(&self, cx: &mut Context<Self>) -> Div {
         let enabled = !self.busy() && self.settings_modal.is_none();
         let state = |color, text: &'static str| {
@@ -309,7 +300,6 @@ impl Shell {
     }
 }
 
-/// An error with its icon. A dismissible banner clears the action error.
 pub(super) fn error_banner(error: String, dismissible: bool, cx: &mut Context<Shell>) -> Div {
     div()
         .w_full()
@@ -338,7 +328,6 @@ pub(super) fn error_banner(error: String, dismissible: bool, cx: &mut Context<Sh
         })
 }
 
-/// A click outside the channel pop-up closes it and does nothing else.
 fn channel_backdrop(cx: &mut Context<Shell>) -> impl IntoElement {
     div()
         .id("channel-menu-backdrop")

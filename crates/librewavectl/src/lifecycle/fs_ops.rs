@@ -403,9 +403,6 @@ pub(super) fn remove_empty(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Removes a shared directory when it is empty. A directory that still holds
-/// files that `LibreWave` does not own stays in place with those files, and
-/// the result names them.
 pub(super) fn remove_if_unused(path: &Path) -> io::Result<Vec<PathBuf>> {
     match fs::remove_dir(path) {
         Ok(()) => Ok(Vec::new()),
@@ -462,7 +459,6 @@ fn classify_existence(result: io::Result<fs::Metadata>) -> io::Result<bool> {
     }
 }
 
-/// Publish a complete file only if the destination is still absent.
 pub(super) fn atomic_write_absent(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let (mut file, temporary) = create_temporary(path)?;
     let result = (|| {

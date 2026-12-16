@@ -717,8 +717,6 @@ fn changing_knob_target_writes_only_its_byte_and_keeps_fractional_physical_gain(
     assert_eq!(transport.events.len(), 3);
 }
 
-// Expected wire bytes are authored independently of apply_control. Every
-// allowlisted semantic command must preserve the complete unrelated baseline.
 fn control_cases() -> [(Wave3ControlChange, usize, &'static [u8]); 11] {
     [
         (gain_change(), 0, &[0, 4]),
@@ -751,7 +749,6 @@ fn control_cases() -> [(Wave3ControlChange, usize, &'static [u8]); 11] {
 fn every_control_preserves_unrelated_bytes_and_restores_after_each_failure_class() {
     for api in [ApiVersion::new(5, 3), ApiVersion::new(5, 4)] {
         for (change, offset, bytes) in control_cases() {
-            // Fractional physical gain must survive all other control writes.
             let mut original = baseline();
             original[..2].copy_from_slice(&4_726i16.to_le_bytes());
             let mut requested = original;

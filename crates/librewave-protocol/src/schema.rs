@@ -1,6 +1,5 @@
 use crate::{ApiVersion, DeviceModel, MessageIdentity, MessageKind, SchemaIdentity};
 
-/// Access permissions recovered for a message or field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Access {
     readable: bool,
@@ -22,7 +21,6 @@ impl Access {
     }
 }
 
-/// The wire encoding and constraints for one field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FieldSpec {
     field: crate::Wave3ConfigField,
@@ -92,7 +90,6 @@ impl FieldSpec {
     }
 }
 
-/// A message schema admitted by this crate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MessageSchema {
     identity: SchemaIdentity,
@@ -203,10 +200,7 @@ pub(crate) const fn schema_for(
     }
 }
 
-/// Admits a message only when model, API, message identity, and payload size match.
-///
 /// # Errors
-///
 /// Returns an error when any part of the identity is unsupported or does not match the reviewed
 /// schema.
 pub fn admit(identity: SchemaIdentity) -> Result<&'static MessageSchema, SchemaError> {
@@ -233,10 +227,7 @@ pub fn admit(identity: SchemaIdentity) -> Result<&'static MessageSchema, SchemaE
     Ok(expected)
 }
 
-/// Returns the exact writable Wave:3 configuration schema for a supported API version.
-///
 /// # Errors
-///
 /// Returns an error when the API version is not one of the reviewed 16-byte API 5 schemas.
 pub fn config_schema(api: ApiVersion) -> Result<&'static MessageSchema, SchemaError> {
     admit(SchemaIdentity::new(

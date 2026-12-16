@@ -1,18 +1,12 @@
 use librewave_core::SourceId;
 use std::fmt;
 
-/// The maximum configured input count supported by one mixer.
-///
-/// The bound covers four hardware inputs and eight software inputs.
 pub const MAX_SOURCES: usize = librewave_core::MAX_MIXER_SOURCES;
 
-/// Frames per second in the portable mixer format.
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
 
-/// Channels per interleaved frame in the portable mixer format.
 pub const CHANNELS: usize = 2;
 
-/// The one floating-point DSP format accepted by the mixer.
 pub const MIXER_FORMAT: MixerFormat = MixerFormat {
     sample_representation: SampleRepresentation::Float32,
     sample_rate_hz: SAMPLE_RATE_HZ,
@@ -20,21 +14,16 @@ pub const MIXER_FORMAT: MixerFormat = MixerFormat {
     layout: SampleLayout::Interleaved,
 };
 
-/// The portable sample representation used by the mixer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SampleRepresentation {
-    /// 32-bit floating-point DSP audio. Finite samples may exceed unity.
     Float32,
 }
 
-/// The channel layout used by each block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SampleLayout {
-    /// Consecutive samples belong to consecutive channels in the same frame.
     Interleaved,
 }
 
-/// The fixed portable mixer format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MixerFormat {
     pub sample_representation: SampleRepresentation,
@@ -43,7 +32,6 @@ pub struct MixerFormat {
     pub layout: SampleLayout,
 }
 
-/// A complete mixer layout established outside realtime processing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MixerConfig {
     max_frames: usize,
@@ -54,13 +42,7 @@ pub struct MixerConfig {
 }
 
 impl MixerConfig {
-    /// Constructs a checked mixer layout.
-    ///
-    /// The configured source order does not affect processing semantics.
-    /// Source identity determines every input and control mapping.
-    ///
     /// # Errors
-    ///
     /// Returns an error for a zero or overflowing frame capacity, an empty or
     /// oversized source set, duplicate source identifiers, or a microphone
     /// source that is absent from the set.
@@ -129,7 +111,6 @@ impl MixerConfig {
     }
 }
 
-/// Why a mixer layout is invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigError {
     ZeroMaxFrames,

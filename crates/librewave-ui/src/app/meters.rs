@@ -1,4 +1,3 @@
-//! Transient meter reads do not change control generations or pointer previews.
 use super::{
     Shell,
     controls::tip,
@@ -15,7 +14,6 @@ impl Shell {
     }
 
     pub(super) fn poll_meters(&mut self, cx: &mut Context<Self>) {
-        // A hidden window draws nothing, so it reads no meters.
         if self.window_visibility == gpui::WindowVisibility::Hidden {
             return;
         }
@@ -85,7 +83,6 @@ impl Shell {
     }
 }
 
-/// Input and output peaks use the same -60 dBFS through 0 dBFS scale.
 pub(super) fn bar(
     key: &str,
     levels: Option<StereoLevels>,

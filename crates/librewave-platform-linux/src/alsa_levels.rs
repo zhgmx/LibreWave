@@ -1,11 +1,3 @@
-//! Keeps other ALSA writers away from the Wave:3 level controls.
-//!
-//! `alsactl` writes its saved card volumes when the card appears. Those values
-//! are often stale, because ALSA does not see a change made with the dial.
-//! While the daemon holds an [`AlsaLevelLock`], such a write fails, so the
-//! daemon's own level restore is the last write. The lock only blocks writes
-//! through ALSA. It never writes a control itself.
-
 use crate::{DiscoveryPaths, LinuxInventory, UsbDeviceCandidate};
 use alsa::Ctl;
 use alsa::ctl::{ElemId, ElemIface};
@@ -13,14 +5,9 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-/// The ALSA mixer controls of the Wave:3 headphone level and mute and the
-/// microphone gain and mute.
 pub const WAVE3_LEVEL_CONTROLS: [&std::ffi::CStr; 4] =
     [c"PCM Playback Volume", c"PCM Playback Switch", c"Mic Capture Volume", c"Mic Capture Switch"];
 
-/// The level controls of one card, locked against writes from other ALSA
-/// clients. Dropping the value closes the control device, which releases the
-/// locks.
 pub struct AlsaLevelLock {
     _ctl: Ctl,
 }
@@ -31,16 +18,11 @@ impl fmt::Debug for AlsaLevelLock {
     }
 }
 
-/// Why the level controls are not locked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AlsaLevelLockError {
-    /// The device has no ALSA card yet.
     NoCard,
-    /// The device has more than one ALSA card.
     AmbiguousCard,
-    /// The card at the discovered number is not the discovered card.
     CardChanged,
-    /// ALSA refused to open the card or to lock a control.
     Alsa(String),
 }
 
@@ -58,10 +40,7 @@ impl fmt::Display for AlsaLevelLockError {
 impl std::error::Error for AlsaLevelLockError {}
 
 impl AlsaLevelLock {
-    /// Locks the level controls on the current ALSA card of `candidate`.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the device has no single card, the card changes
     /// while it is opened, a control is missing, or another client holds a lock.
     pub fn acquire(
@@ -103,12 +82,7 @@ impl AlsaLevelLock {
     }
 }
 
-/// Names the current USB connection of a device: the boot and the bus and
-/// device numbers. A replug or a reboot gives a new name. A daemon restart
-/// keeps it.
-///
 /// # Errors
-///
 /// Returns an error when the boot ID or the USB numbers cannot be read.
 pub fn usb_connection_id(
     paths: &DiscoveryPaths,

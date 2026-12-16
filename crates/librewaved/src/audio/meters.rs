@@ -1,4 +1,3 @@
-//! Control-side conversion and freshness for the existing bounded meter slot.
 use super::{AudioSupervisor, Duration, Instant, MixerRuntimeState, SupervisedAudioHost};
 use librewave_core::{MeterFrame, MeterSnapshot, SourceLevels, StereoLevels};
 use librewave_engine::{BlockMeters, StereoMeter};
@@ -69,7 +68,5 @@ fn levels(meter: StereoMeter) -> StereoLevels {
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn amplitude(value: f32) -> u32 {
-    // Engine meters are finite and nonnegative. Saturation retains overload
-    // information without putting floating-point values in the IPC schema.
     (f64::from(value) * 1_000_000.).round().min(f64::from(u32::MAX)) as u32
 }

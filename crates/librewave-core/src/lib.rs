@@ -1,5 +1,3 @@
-#![doc = "Portable `LibreWave` state, commands, and events."]
-
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -23,23 +21,16 @@ pub use mixer::{
 pub use librewave_protocol::ApiVersion;
 pub use librewave_protocol::DeviceModel;
 
-/// A deliberate user-facing audio endpoint.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum EndpointId {
-    /// The software endpoint that receives system and application audio.
     System,
-    /// The managed microphone endpoint.
     Microphone,
-    /// The software monitor-mix endpoint.
     MonitorMix,
-    /// The software stream-mix endpoint.
     StreamMix,
-    /// A user-created software input. Its source identity is profile-owned.
     Input { source: SourceId },
 }
 
 impl EndpointId {
-    /// Returns the stable display name for this endpoint.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -51,7 +42,6 @@ impl EndpointId {
         }
     }
 
-    /// Returns the explicit desktop-facing flow for this endpoint.
     #[must_use]
     pub const fn flow(self) -> EndpointFlow {
         match self {
@@ -61,44 +51,26 @@ impl EndpointId {
     }
 }
 
-/// The direction and flow contract for a user-facing endpoint.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum EndpointFlow {
-    /// A public sink that receives frames rendered by desktop applications.
     PublicSink,
-    /// A public source published to desktop applications.
     PublicSource,
 }
 
-/// The current deliberate endpoint set exposed to the desktop.
 pub const DELIBERATE_ENDPOINTS: &[EndpointId] =
     &[EndpointId::System, EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix];
 
-/// The engine outputs that produce audio for public sources and playback.
-///
-/// Public sinks are engine inputs and must not increase the output-buffer
-/// count.
 pub const MIXER_OUTPUT_ENDPOINTS: &[EndpointId] =
     &[EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix];
 
-/// The source of a command or observation.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Origin {
-    /// A request from a `LibreWave` client.
     Client,
-    /// A physical control or event from the device.
     Device,
-    /// A desktop or operating-system audio event.
     OperatingSystem,
-    /// A daemon-owned recovery or reconciliation action.
     Recovery,
 }
 
-/// A logical device handle allocated by the daemon.
-///
-/// The handle is intentionally not a USB serial number or a kernel topology
-/// identifier. It is valid only for the lifetime of the current daemon
-/// process.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DeviceId(pub u32);
 
@@ -108,7 +80,6 @@ impl fmt::Display for DeviceId {
     }
 }
 
-/// The connection state of a managed device.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum DeviceConnection {
     Connected,
@@ -124,31 +95,27 @@ impl fmt::Display for DeviceConnection {
     }
 }
 
-/// The result of the read-only control admission probe.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum DeviceAdmissionSnapshot {
-    /// The device has not been probed in this daemon state.
     NotInspected,
-    /// The exact API schema was admitted; the observed configuration can be unavailable.
     Admitted {
         api: ApiVersion,
         generation: DeviceGeneration,
         write_access: DeviceWriteAccess,
         config: Option<Wave3ConfigSnapshot>,
     },
-    /// Admission failed without removing the device from inventory.
-    Failed { error: AdmissionError },
+    Failed {
+        error: AdmissionError,
+    },
 }
 
 impl DeviceAdmissionSnapshot {
-    /// Returns the state before a device has been inspected.
     #[must_use]
     pub const fn not_inspected() -> Self {
         Self::NotInspected
     }
 
-    /// Derives the read-only control access state without storing duplicate state.
     #[must_use]
     pub const fn control_access(&self) -> ControlAccessState {
         match self {
@@ -178,7 +145,6 @@ impl DeviceAdmissionSnapshot {
         }
     }
 
-    /// Returns the observed device generation, when admission succeeded.
     #[must_use]
     pub const fn generation(&self) -> Option<DeviceGeneration> {
         match self {
@@ -187,7 +153,6 @@ impl DeviceAdmissionSnapshot {
         }
     }
 
-    /// Returns the admitted API version, when admission succeeded.
     #[must_use]
     pub const fn admitted_api(&self) -> Option<ApiVersion> {
         match self {
@@ -196,7 +161,6 @@ impl DeviceAdmissionSnapshot {
         }
     }
 
-    /// Returns the decoded configuration, when admission succeeded.
     #[must_use]
     pub const fn config(&self) -> Option<&Wave3ConfigSnapshot> {
         match self {
@@ -205,7 +169,6 @@ impl DeviceAdmissionSnapshot {
         }
     }
 
-    /// Returns the admission error, when admission failed.
     #[must_use]
     pub const fn error(&self) -> Option<&AdmissionError> {
         match self {
@@ -215,7 +178,6 @@ impl DeviceAdmissionSnapshot {
     }
 }
 
-/// The read-only control access state shown to clients.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ControlAccessState {
     NotInspected,
@@ -239,7 +201,6 @@ impl fmt::Display for ControlAccessState {
     }
 }
 
-/// Whether the daemon can start a hardware control transaction.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum DeviceWriteAccess {
@@ -247,7 +208,6 @@ pub enum DeviceWriteAccess {
     Locked { reason: DeviceWriteLockReason },
 }
 
-/// Why an admitted device rejects hardware writes.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum DeviceWriteLockReason {
     NoOwnedConnection,
@@ -267,7 +227,6 @@ impl fmt::Display for DeviceWriteLockReason {
     }
 }
 
-/// A safe, decoded view of the reviewed Wave:3 configuration message.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_excessive_bools)]
@@ -285,7 +244,6 @@ pub struct Wave3ConfigSnapshot {
     pub gain_lock: bool,
 }
 
-/// One decoded signed fixed-point configuration value.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixedPointValue {
@@ -293,7 +251,6 @@ pub struct FixedPointValue {
     pub fractional_bits: u8,
 }
 
-/// One typed Wave:3 hardware control change.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum Wave3Control {
@@ -310,7 +267,6 @@ pub enum Wave3Control {
     GainLock(bool),
 }
 
-/// A reviewed Wave:3 hardware knob target.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum VolumeSelection {
     Microphone,
@@ -328,7 +284,6 @@ impl fmt::Display for VolumeSelection {
     }
 }
 
-/// A stable, serial-free reason why read-only admission did not complete.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum AdmissionError {
@@ -357,45 +312,31 @@ impl fmt::Display for AdmissionError {
     }
 }
 
-/// One ALSA card associated with a supported device.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioCardSnapshot {
-    /// The kernel-assigned card number.
     pub number: u32,
-    /// The short ALSA identifier, when readable.
     pub id: Option<String>,
-    /// The human-readable ALSA name, when readable.
     pub name: Option<String>,
 }
 
-/// A supported device observed by the daemon.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceSnapshot {
-    /// The daemon-local logical handle.
     pub id: DeviceId,
-    /// The admitted product family.
     pub model: DeviceModel,
-    /// The current connection state.
     pub connection: DeviceConnection,
-    /// Host audio cards correlated with this device.
     pub audio_cards: Vec<AudioCardSnapshot>,
-    /// The latest read-only admission result for this device.
     pub admission: DeviceAdmissionSnapshot,
 }
 
-/// The result of one host-service status probe.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ServiceState {
-    /// The service responded successfully.
     Available,
-    /// The service could not be used for the named reason.
     Unavailable { reason: ServiceFailureReason },
 }
 
 impl ServiceState {
-    /// Returns the stable human-readable status word.
     #[must_use]
     pub const fn status_word(&self) -> &'static str {
         match self {
@@ -405,10 +346,8 @@ impl ServiceState {
     }
 }
 
-/// A host-service failure that is safe to expose to clients.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ServiceFailureReason {
-    /// No completed status observation is available yet.
     NotProbed,
     NotInstalled,
     PermissionDenied,
@@ -429,32 +368,23 @@ impl fmt::Display for ServiceFailureReason {
     }
 }
 
-/// The host audio portion of a daemon snapshot.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSnapshot {
-    /// `PipeWire` registry status.
     pub pipewire: ServiceState,
-    /// `WirePlumber` user-service status.
     pub wireplumber: ServiceState,
 }
 
-/// An immutable view of the daemon's observed state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
-    /// Monotonically increasing state revision.
     pub generation: u64,
-    /// Supported devices in deterministic logical-ID order.
     pub devices: Vec<DeviceSnapshot>,
-    /// Host audio service status.
     pub audio: AudioSnapshot,
-    /// Portable desired mixer state and its explicit runtime availability.
     pub mixer: MixerSnapshot,
 }
 
 impl Snapshot {
-    /// Creates the empty initial state.
     #[must_use]
     pub fn empty() -> Self {
         Self {
@@ -469,103 +399,95 @@ impl Snapshot {
     }
 }
 
-/// Commands understood by the daemon.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum Command {
-    /// Refresh the host inventory and retained hardware configurations.
     Refresh,
-    /// Refresh the host inventory and return the snapshot without polling retained hardware.
     GetStatus,
-    /// Refresh the host inventory and return its devices without polling retained hardware.
     ListDevices,
-    /// Refresh one retained configuration, or open and admit a connection when needed.
-    InspectDevice { id: DeviceId },
-    /// Change one reviewed Wave:3 hardware control through the daemon-owned connection.
-    SetWave3Control { id: DeviceId, expected_generation: DeviceGeneration, control: Wave3Control },
-    /// Return the complete current portable mixer snapshot.
+    InspectDevice {
+        id: DeviceId,
+    },
+    SetWave3Control {
+        id: DeviceId,
+        expected_generation: DeviceGeneration,
+        control: Wave3Control,
+    },
     GetMixer,
-    /// Return the latest bounded software meter observation without changing profiles.
     GetMeters,
-    /// Observe active playback applications and verified route progress.
     GetApplications,
-    /// Move every currently observed stream of one application through session policy.
     RouteApplication {
         expected_generation: ApplicationGeneration,
         application: ApplicationId,
         source: SourceId,
     },
-    /// Add a named software input while audio is stopped.
-    AddMixerInput { expected_generation: MixerGeneration, name: InputName },
-    /// Remove one software input.
-    RemoveMixerInput { expected_generation: MixerGeneration, source: SourceId },
-    /// Rename a software input without changing its endpoint identity.
-    RenameMixerInput { expected_generation: MixerGeneration, source: SourceId, name: InputName },
-    /// Move an input to a zero-based display position.
-    MoveMixerInput { expected_generation: MixerGeneration, source: SourceId, position: u16 },
-    /// Replace the mixer profile with the first-run defaults and the detected
-    /// application assignments. Hardware controls do not change.
-    ResetMixer { expected_generation: MixerGeneration },
-    /// Save or clear a remembered application destination.
+    AddMixerInput {
+        expected_generation: MixerGeneration,
+        name: InputName,
+    },
+    RemoveMixerInput {
+        expected_generation: MixerGeneration,
+        source: SourceId,
+    },
+    RenameMixerInput {
+        expected_generation: MixerGeneration,
+        source: SourceId,
+        name: InputName,
+    },
+    MoveMixerInput {
+        expected_generation: MixerGeneration,
+        source: SourceId,
+        position: u16,
+    },
+    ResetMixer {
+        expected_generation: MixerGeneration,
+    },
     SetApplicationAssignment {
         expected_generation: MixerGeneration,
         application: ApplicationId,
         source: Option<SourceId>,
     },
-    /// Enable the audio owner in this daemon session.
     StartAudio,
-    /// Cancel audio recovery and release the daemon-owned audio resources.
     StopAudio,
-    /// Check exact device access and schema without restoring managed controls.
     CheckAudioAccess,
-    /// Read desktop default selections through the daemon-owned adapter.
     GetDesktopDefaults,
-    /// Read product graph node names for readiness and cleanup verification.
     GetAudioEndpoints,
-    /// Save the current configured defaults once, before desktop takeover.
     CaptureDesktopDefaults,
-    /// Select the ready `LibreWave` System and Microphone endpoints.
     SelectDesktopDefaults,
-    /// Restore prior selections only where `LibreWave` still owns the selection.
     RestoreDesktopDefaults,
-    /// Release the saved baseline after the client verifies policy restoration.
     CompleteDesktopRestore,
-    /// Atomically replace one complete monitor or stream route.
     SetMixerRoute {
         expected_generation: MixerGeneration,
         source: SourceId,
         target: MixTarget,
         route: MixRoute,
     },
-    /// Atomically set both channel faders without changing either mute state.
     SetMixerFaders {
         expected_generation: MixerGeneration,
         source: SourceId,
         monitor: FaderGain,
         stream: FaderGain,
     },
-    /// Set a software mix output level and mute state.
-    SetMixerOutput { expected_generation: MixerGeneration, target: MixTarget, route: MixRoute },
-    /// Apply a level to the running mixer while a control is dragged. The
-    /// profile, its generation, and the saved state do not change. The
-    /// daemon restores the saved levels when no commit follows.
-    PreviewMixer { expected_generation: MixerGeneration, level: MixerLevel },
+    SetMixerOutput {
+        expected_generation: MixerGeneration,
+        target: MixTarget,
+        route: MixRoute,
+    },
+    PreviewMixer {
+        expected_generation: MixerGeneration,
+        level: MixerLevel,
+    },
 }
 
-/// One software level that a dragged control changes. Mute states stay.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum MixerLevel {
-    /// One input fader in one mix.
     Route { source: SourceId, target: MixTarget, fader: FaderGain },
-    /// Both faders of a linked input.
     Faders { source: SourceId, monitor: FaderGain, stream: FaderGain },
-    /// One software output.
     Output { target: MixTarget, fader: FaderGain },
 }
 
 impl MixerLevel {
-    /// The profile with this level applied, keeping every mute state.
     /// # Errors
     /// Returns an error for an absent input or an exhausted generation.
     pub fn apply(self, profile: &MixerProfile) -> Result<MixerProfile, MixerProfileError> {
@@ -589,7 +511,6 @@ impl MixerLevel {
     }
 }
 
-/// Desktop default selections. An absent configured value means automatic selection.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopDefaults {
@@ -599,14 +520,11 @@ pub struct DesktopDefaults {
     pub effective_source: Option<String>,
 }
 
-/// Events emitted when daemon state changes.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Event {
-    /// A complete replacement snapshot was observed.
     SnapshotUpdated { origin: Origin, snapshot: Snapshot },
 }
 
-/// The daemon's single in-memory state owner.
 #[derive(Clone, Debug)]
 pub struct State {
     snapshot: Snapshot,
@@ -619,13 +537,11 @@ impl Default for State {
 }
 
 impl State {
-    /// Returns the current immutable snapshot.
     #[must_use]
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
 
-    /// Reconciles the observed state and records an event only when it changes.
     pub fn replace(&mut self, mut snapshot: Snapshot, origin: Origin) -> Option<Event> {
         if self.snapshot.devices == snapshot.devices
             && self.snapshot.audio == snapshot.audio
@@ -638,10 +554,7 @@ impl State {
         Some(Event::SnapshotUpdated { origin, snapshot })
     }
 
-    /// Replaces one device's connection and admission result atomically.
-    ///
     /// # Errors
-    ///
     /// Returns [`DeviceUpdateError::DeviceNotFound`] when the logical ID is absent.
     pub fn update_device_inspection(
         &mut self,
@@ -662,7 +575,6 @@ impl State {
     }
 }
 
-/// A state update could not find the requested logical device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceUpdateError {
     DeviceNotFound { id: DeviceId },

@@ -1,5 +1,3 @@
-//! Read-only USB, sysfs, and ALSA discovery.
-
 use super::{
     AlsaCardInfo, DeviceRegistry, DiscoveryFailure, DiscoveryFailureKind, DiscoveryPaths,
     DiscoveryReport, DiscoverySource, UsbDeviceCandidate, UsbIdentity, UsbTopology,

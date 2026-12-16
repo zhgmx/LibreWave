@@ -1,5 +1,3 @@
-//! Linux endpoint-zero transport for Wave:3 admission and control.
-
 mod connection;
 
 pub use connection::Wave3UsbConnection;
@@ -24,7 +22,6 @@ const WAVE3_CONTROL_PROTOCOL: u8 = 0x00;
 const DFU_CLASS: u8 = 0xfe;
 const DFU_SUBCLASS: u8 = 0x01;
 
-/// A USB descriptor shape that cannot select one safe control interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DescriptorError {
     Malformed,
@@ -54,7 +51,6 @@ impl fmt::Display for DescriptorError {
 
 impl std::error::Error for DescriptorError {}
 
-/// A sysfs USB topology name that cannot identify a libusb location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TopologyError {
     InvalidFormat,
@@ -74,7 +70,6 @@ impl fmt::Display for TopologyError {
 
 impl std::error::Error for TopologyError {}
 
-/// A classified Linux USB discovery, descriptor, or session failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UsbProbeError {
     NotFound,
@@ -111,7 +106,6 @@ impl std::error::Error for UsbProbeError {
     }
 }
 
-/// Converts a probe result without exposing Linux topology or USB serial data.
 #[must_use]
 #[cfg(test)]
 fn admission_snapshot(result: Result<Wave3Session, UsbProbeError>) -> DeviceAdmissionSnapshot {
@@ -165,7 +159,6 @@ pub fn admission_error(error: UsbProbeError) -> AdmissionError {
     }
 }
 
-/// A reviewed configuration payload could not be decoded into its semantic snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Wave3SnapshotError;
 
@@ -177,10 +170,7 @@ impl fmt::Display for Wave3SnapshotError {
 
 impl std::error::Error for Wave3SnapshotError {}
 
-/// Converts a reviewed protocol configuration into its safe public snapshot.
-///
 /// # Errors
-///
 /// Returns an error when any stored field has an invalid semantic encoding.
 pub fn wave3_config_snapshot(
     config: &librewave_protocol::Wave3Config,
@@ -238,10 +228,7 @@ struct UsbLocation {
     ports: Vec<u8>,
 }
 
-/// Validates one serial-free Linux USB bus and port-chain key.
-///
 /// # Errors
-///
 /// Returns an error when the value is not exactly `BUS-PORT[.PORT]`.
 pub fn validate_usb_topology(topology: &str) -> Result<(), TopologyError> {
     UsbLocation::parse(topology).map(|_| ())

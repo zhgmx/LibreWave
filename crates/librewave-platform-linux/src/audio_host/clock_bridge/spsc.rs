@@ -95,10 +95,6 @@ impl<const CHANNELS: usize> Producer<CHANNELS> {
     }
 }
 
-/// A copied block whose write sequence has not been published.
-///
-/// Dropping this value does not publish the copied samples. `commit` is
-/// infallible because all cursor arithmetic is checked by `prepare_push`.
 pub(super) struct PreparedPush<'a, const CHANNELS: usize> {
     producer: &'a mut Producer<CHANNELS>,
     next_write_sequence: u64,
@@ -167,10 +163,6 @@ impl<const CHANNELS: usize> Consumer<CHANNELS> {
     }
 }
 
-/// A copied block whose read sequence has not been published.
-///
-/// Dropping this value leaves every frame available to the consumer. `commit`
-/// is infallible because all cursor arithmetic is checked by `peek_exact`.
 pub(super) struct PreparedRead<'a, const CHANNELS: usize> {
     consumer: &'a mut Consumer<CHANNELS>,
     next_read_sequence: u64,
@@ -186,15 +178,12 @@ impl<const CHANNELS: usize> PreparedRead<'_, CHANNELS> {
     }
 }
 
-/// Read-only access to the ring's authoritative published sequences.
 #[derive(Clone, Debug)]
 pub(super) struct FillObserver<const CHANNELS: usize> {
     shared: Arc<Ring<CHANNELS>>,
 }
 
 impl<const CHANNELS: usize> FillObserver<CHANNELS> {
-    /// Reads both published sequences. The caller must prevent either owner
-    /// from publishing while it uses this value for a state transition.
     pub(super) fn stable_fill_frames(&self) -> Result<usize, RingSequenceError> {
         let read_sequence = self.shared.published_read_sequence.load(Ordering::Acquire);
         let write_sequence = self.shared.published_write_sequence.load(Ordering::Acquire);

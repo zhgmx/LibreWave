@@ -1,4 +1,3 @@
-//! Explicit offline conversion of the local schema-2 development profile.
 use super::{engine::InstallPaths, fs_ops, hash, validation};
 use librewave_core::{
     MixerGeneration, MixerProfile, MixerSourceSnapshot, OutputControls, SourceId,

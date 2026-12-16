@@ -30,7 +30,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Names an intentionally discarded state event at the current no-subscriber boundary.
 fn ignore_reconciliation_event(_event: Option<Event>) {}
 
 pub struct Daemon {
@@ -45,7 +44,6 @@ pub struct Daemon {
     desired: DesiredState,
     store: Box<dyn DesiredStateStore>,
     mixer_store: Box<dyn MixerStateStore>,
-    /// Detects installed applications for the default assignments.
     detect_applications: fn() -> Vec<(librewave_core::ApplicationId, librewave_core::DefaultInput)>,
     allocator: DeviceIdAllocator,
     audio: Option<AudioSupervisor>,
@@ -58,13 +56,10 @@ pub struct Daemon {
     audio_session: AudioSession,
     audio_session_store: Box<dyn AudioSessionStore>,
     defaults_recovery_pending: bool,
-    /// When the running mixer last received a level preview that no commit
-    /// has replaced yet.
     preview_since: Option<Instant>,
     next_defaults_recovery: Instant,
     next_control_inventory: Instant,
     control_reads: BTreeMap<DeviceId, Instant>,
-    /// The last levels read from each device, for a replug or a reboot.
     levels: SavedLevels,
     level_store: Box<dyn LevelStore>,
     level_host: Box<dyn LevelHost>,
@@ -78,13 +73,9 @@ struct OwnedConnection {
     connection: Box<dyn ManagedWave3Connection>,
     locked: Option<DeviceWriteLockReason>,
     observed_only: bool,
-    /// The USB connection name, from [`LevelHost::connection_id`].
     connection_id: Option<String>,
-    /// Keeps other ALSA writers away from the levels while connected.
     level_lock: Option<LevelLock>,
-    /// Saved levels that wait for `level_lock` before they are written back.
     levels_due: Option<DeviceLevels>,
-    /// The last lock failure, so that it is logged once.
     lock_error: Option<String>,
 }
 
@@ -100,15 +91,10 @@ enum AdmissionPurpose {
     RestoreManaged,
 }
 
-/// How long a level preview lasts without another preview or a commit. A
-/// dragging client repeats its preview more often than this.
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Daemon {
-    /// Creates a daemon using the default Linux inventory and paths.
-    ///
     /// # Errors
-    ///
     /// Returns an error when the desired-state path or its strict persisted state is invalid.
     pub fn new() -> Result<Self, PersistenceError> {
         let store = FileDesiredStateStore::new(profile_state_path("device-state.json")?);
@@ -188,7 +174,6 @@ impl Daemon {
         })
     }
 
-    /// Creates a daemon with deterministic state for protocol and CLI tests.
     #[must_use]
     pub fn from_snapshot(snapshot: Snapshot) -> Self {
         let mixer_profile = snapshot.mixer.profile.clone();
@@ -274,17 +259,12 @@ impl Daemon {
         daemon
     }
 
-    /// Returns the current immutable snapshot.
     #[must_use]
     pub const fn snapshot(&self) -> &Snapshot {
         self.state.snapshot()
     }
 
-    /// Enables the explicit audio candidate in this daemon only. The normal
-    /// daemon constructor and setup path leave it disabled.
-    ///
     /// # Errors
-    ///
     /// Returns an error while a canceled attempt still owns resources.
     pub fn enable_audio(&mut self) -> Result<(), IpcError> {
         if self.snapshot().mixer.runtime
@@ -299,8 +279,6 @@ impl Daemon {
         session.enabled = true;
         self.save_audio_session(session)?;
         if starting && self.service_probe.is_some() {
-            // Takeover restarted WirePlumber after preflight. Discard any
-            // earlier observation so it cannot identify the new graph.
             self.service_probe = Some(librewave_platform_linux::ServiceProbe::default());
             self.audio_invocations = HostServiceInvocations::default();
             self.next_service_probe = Instant::now();
@@ -327,7 +305,6 @@ impl Daemon {
     fn stop_audio(&mut self, origin: librewave_core::Origin) -> Result<(), IpcError> {
         let mut session = self.audio_session.clone();
         session.enabled = false;
-        // Cancel durable recovery before releasing any resource.
         let persistence = self.save_audio_session(session);
         self.defaults_recovery_pending = false;
         let result = self.audio.as_mut().map_or(Ok(()), AudioSupervisor::stop);
@@ -347,8 +324,6 @@ impl Daemon {
 
     fn save_audio_session(&mut self, session: AudioSession) -> Result<(), IpcError> {
         if let Err(error) = self.audio_session_store.save(&session) {
-            // A post-rename error can have committed the intent. Retry the same
-            // complete state before doing more platform work.
             if matches!(error, PersistenceError::SaveAfterRename(_)) {
                 self.audio_session = session;
             }
@@ -371,7 +346,6 @@ impl Daemon {
         ignore_reconciliation_event(self.state.replace(snapshot, origin));
     }
 
-    /// Advances the opt-in audio owner on the daemon control thread.
     pub fn audio_tick(&mut self) {
         self.tick_audio(true);
     }
@@ -456,10 +430,7 @@ impl Daemon {
         }
     }
 
-    /// Executes one client command through the daemon's single state path.
-    ///
     /// # Errors
-    ///
     /// Returns an explicit IPC error when the command cannot be represented or completed.
     #[allow(
         clippy::too_many_lines,
@@ -598,8 +569,6 @@ impl Daemon {
         }
     }
 
-    /// Applies a dragged level to the running mixer only. Nothing is saved,
-    /// and the snapshot and its generation stay the same.
     fn preview_mixer(
         &mut self,
         expected_generation: MixerGeneration,
@@ -615,7 +584,6 @@ impl Daemon {
         Ok(Response::Mixer { mixer: self.snapshot().mixer.clone() })
     }
 
-    /// Sends a profile to the running mixer without saving it.
     fn apply_to_engine(&mut self, profile: &MixerProfile) -> Result<(), IpcError> {
         let Some(audio) = self.audio.as_mut() else {
             return Ok(());
@@ -633,14 +601,12 @@ impl Daemon {
         Ok(())
     }
 
-    /// Restores the saved levels after a preview that no commit followed.
     fn expire_preview(&mut self, now: Instant) {
         if self.preview_since.is_some_and(|since| now.duration_since(since) >= PREVIEW_TIMEOUT) {
             self.end_preview();
         }
     }
 
-    /// Puts the saved levels back in the running mixer after a preview.
     fn end_preview(&mut self) {
         if self.preview_since.take().is_none() {
             return;
@@ -670,7 +636,6 @@ impl Daemon {
             .controls;
         let mixer = if controls.monitor().fader() == monitor && controls.stream().fader() == stream
         {
-            // A drag that ended on the saved level commits nothing new.
             self.end_preview();
             self.snapshot().mixer.clone()
         } else {
@@ -770,8 +735,6 @@ impl Daemon {
         next: MixerProfile,
         origin: librewave_core::Origin,
     ) -> Result<MixerSnapshot, IpcError> {
-        // A commit replaces any preview in the running mixer. A commit that
-        // is not saved puts the saved levels back instead.
         if let Err(error) =
             persist_mixer_profile(self.audio.as_mut(), &mut *self.mixer_store, &next)
         {
@@ -888,7 +851,6 @@ impl Daemon {
         let generation = self.next_device_generation(&owned.topology)?;
         let write_access =
             locked.map_or(DeviceWriteAccess::Ready, |reason| DeviceWriteAccess::Locked { reason });
-        // The connection is in place first, so the admission saves its levels.
         self.connections.insert(id, owned);
         self.update_admission(
             id,
@@ -924,7 +886,6 @@ impl Daemon {
             if owned.levels_due.is_none() {
                 return RestoreResult::Ready(observed);
             }
-            // ALSA may have written the card before the lock.
             match owned.connection.refresh() {
                 ConnectionRefreshOutcome::Changed(config)
                 | ConnectionRefreshOutcome::Unchanged(config) => observed = config,
@@ -963,7 +924,6 @@ impl Daemon {
             }
             _ => None,
         };
-        // A connection without the ALSA lock tries again here.
         if let Some(current) = current
             && let Some(candidate) = self.candidates.get(&id)
             && let Some(owned) = self.connections.get_mut(&id)
@@ -1074,7 +1034,6 @@ impl Daemon {
             .expect("connection checked during control preparation")
             .connection
             .apply(control);
-        // A level written now replaces the saved one that waits for the lock.
         if matches!(outcome, ConnectionOutcome::Applied(_) | ConnectionOutcome::Unchanged(_))
             && let Some(due) = self.connections.get_mut(&id).and_then(|o| o.levels_due.as_mut())
         {
@@ -1376,9 +1335,6 @@ impl Daemon {
         )
     }
 
-    /// Writes back saved levels. A dial change during the restore makes the
-    /// baseline stale: the restore stops there, keeps the dial's value, and
-    /// keeps the device writable instead of locking it.
     fn restore_levels(
         connection: &mut dyn ManagedWave3Connection,
         observed: Wave3ConfigSnapshot,
@@ -1427,7 +1383,6 @@ impl Daemon {
         RestoreResult::Ready(observed)
     }
 
-    /// The locked or disconnected result of a restore write that did not apply.
     fn apply_controls_outcome(
         outcome: ConnectionOutcome,
         observed: Wave3ConfigSnapshot,
@@ -1474,9 +1429,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Saves the levels of a writable connection when they change. Levels
-    /// that are still due stay saved as they are, because the device may show
-    /// ALSA's stale values until the restore.
     fn remember_levels(&mut self, id: DeviceId) {
         let Some(owned) = self.connections.get(&id) else {
             return;
@@ -1502,7 +1454,6 @@ impl Daemon {
         }
         let mut next = self.levels.clone();
         next.set(owned.topology.clone(), levels);
-        // Without a writable file, the levels still apply until a restart.
         if let Err(error) = self.level_store.save(&next) {
             eprintln!("librewaved: the device levels are not saved: {error}");
         }
