@@ -287,8 +287,6 @@ where
     remove_owned_socket(&listener.path, listener.identity)
 }
 
-// Wait at most one supervision interval. On hangup, error or interruption
-// return to the nonblocking operation for EOF, errno or a shutdown check.
 fn wait_ready(socket: &impl AsRawFd, events: i16, timeout: Duration) -> io::Result<()> {
     let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events, revents: 0 };
     let timeout = libc::timespec {
