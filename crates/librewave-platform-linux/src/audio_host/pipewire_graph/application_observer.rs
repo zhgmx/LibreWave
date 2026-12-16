@@ -313,9 +313,7 @@ impl RegistryState {
         endpoints: &[EndpointPlan],
         now: Instant,
     ) -> Vec<Write> {
-        if self.router.wait_for_streams(self.stream_observation(), now) {
-            return Vec::new();
-        }
+        self.router.observe_streams(self.stream_observation(), now);
         let (streams, _, sinks) = self.application_view(endpoints);
         self.router.advance(&streams, &sinks, now)
     }
@@ -571,6 +569,74 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn incomplete_observation_cannot_hide_a_known_movement_failure() {
+        use librewave_core::{ApplicationRoute, SYSTEM_SOURCE_ID};
+        let plans = crate::audio_host::endpoint_plans(&[EndpointId::System]).expect("sink");
+        for (blocked, late_reply) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut state = playing_stream();
+            let now = Instant::now();
+            let (streams, _, sinks) = state.application_view(&plans);
+            let writes = state
+                .router
+                .begin(
+                    state.router.revision,
+                    streams[0].identity,
+                    SYSTEM_SOURCE_ID,
+                    &streams,
+                    &sinks,
+                    now,
+                )
+                .expect("move");
+            if !late_reply {
+                state.router.update_target(1, writes[0].value.clone());
+            }
+            observe(
+                &mut state,
+                4,
+                ObjectType::Link,
+                &properties! {
+                    "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
+                },
+            );
+            let other = properties! {
+                "media.class" => "Stream/Output/Audio", "object.serial" => "43",
+                "application.id" => "org.test.Other",
+            };
+            observe(&mut state, 6, ObjectType::Node, &other);
+            if blocked {
+                state.node_properties.get_mut(&1).expect("player").insert("node.dont-move", "true");
+            } else {
+                let same_app = properties! {
+                    "media.class" => "Stream/Output/Audio", "object.serial" => "42",
+                    "application.id" => "org.test.Player",
+                };
+                observe(&mut state, 2, ObjectType::Node, &same_app);
+                state.node_properties.insert(2, same_app);
+            }
+            let mut restoration = state.advance_application_move(&plans, now);
+            if blocked {
+                state
+                    .node_properties
+                    .get_mut(&1)
+                    .expect("player")
+                    .insert("node.dont-move", "false");
+            } else {
+                state.remove(2);
+            }
+            state.node_properties.insert(6, other);
+            if late_reply {
+                assert_eq!(restoration, [] as [Write; 0]);
+                state.router.update_target(1, writes[0].value.clone());
+                restoration = state.advance_application_move(&plans, now);
+            }
+            assert_eq!(restoration, [Write { subject: 1, value: None }]);
+            state.router.update_target(1, None);
+            state.advance_application_move(&plans, now);
+            assert!(matches!(state.router.result, Some(ApplicationRoute::Failed { .. })));
         }
     }
 

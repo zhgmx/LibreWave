@@ -156,23 +156,13 @@ impl Router {
         self.pending.is_some() || self.rollback.is_some()
     }
 
-    pub fn wait_for_streams(&mut self, observation: StreamObservation, now: Instant) -> bool {
-        let allowed = self.movement() == ApplicationMovement::Allowed;
-        let Some(pending) = &mut self.pending else {
-            return false;
-        };
-        if pending.cancellation.is_some()
-            || pending.observation == StreamObservation::OverLimit
-            || (pending.observation == StreamObservation::AwaitingDetails
-                && now >= pending.deadline)
+    pub fn observe_streams(&mut self, observation: StreamObservation, now: Instant) {
+        if let Some(pending) = &mut self.pending
+            && pending.cancellation.is_none()
+            && (pending.observation == StreamObservation::Complete || now < pending.deadline)
         {
-            return false;
+            pending.observation = observation;
         }
-        pending.observation = observation;
-        observation == StreamObservation::AwaitingDetails
-            && now < pending.deadline
-            && allowed
-            && !pending.members.iter().any(|member| member.overridden)
     }
 
     pub fn reconcile(
@@ -411,7 +401,9 @@ impl Router {
         let overridden = pending.members.iter().any(|member| member.overridden);
         let failure = if let Some(reason) = pending.cancellation {
             Some(reason)
-        } else if let Err(reason) = pending.observation.check() {
+        } else if let Err(reason) = pending.observation.check()
+            && (pending.observation == StreamObservation::OverLimit || now >= pending.deadline)
+        {
             Some(reason)
         } else if movement != ApplicationMovement::Allowed {
             Some("WirePlumber movement policy disappeared or changed.")
@@ -453,7 +445,8 @@ impl Router {
             }
             return self.cancel(streams, reason);
         }
-        if pending.members.iter().all(|m| self.targets.get(&m.node) == Some(&pending.desired))
+        if pending.observation == StreamObservation::Complete
+            && pending.members.iter().all(|m| self.targets.get(&m.node) == Some(&pending.desired))
             && group.iter().all(|s| s.linked_to(pending.target))
         {
             self.result = Some(ApplicationRoute::Verified {
@@ -608,7 +601,7 @@ mod tests {
         }];
         let writes = router.reconcile(&rules, &streams, &sinks(), now);
         router.update_target(1, writes[0].value.clone());
-        router.wait_for_streams(StreamObservation::OverLimit, now);
+        router.observe_streams(StreamObservation::OverLimit, now);
         assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
         assert!(router.move_in_progress());
         router.update_target(2, writes[1].value.clone());
@@ -641,7 +634,7 @@ mod tests {
                 let writes = router.reconcile(&rules, &streams, &sinks(), now);
                 let desktop = Some(MetadataValue { type_: None, value: "desktop".into() });
                 router.update_target(1, writes[0].value.clone());
-                router.wait_for_streams(StreamObservation::OverLimit, now);
+                router.observe_streams(StreamObservation::OverLimit, now);
                 assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
                 if !during_rollback {
                     router.update_target(1, desktop.clone());
@@ -688,7 +681,7 @@ mod tests {
                 .begin(0, streams[0].identity, SourceId::new(3), &streams, &sinks(), now)
                 .expect("move");
             router.update_target(1, writes[0].value.clone());
-            router.wait_for_streams(StreamObservation::OverLimit, now);
+            router.observe_streams(StreamObservation::OverLimit, now);
             assert_eq!(
                 router.advance(&streams, &sinks(), now),
                 [Write { subject: 1, value: None }]
@@ -718,7 +711,7 @@ mod tests {
         let now = Instant::now();
         let writes = router.reconcile(&rules, &streams, &sinks(), now);
         router.update_target(1, writes[0].value.clone());
-        router.wait_for_streams(StreamObservation::OverLimit, now);
+        router.observe_streams(StreamObservation::OverLimit, now);
         let rollback = router.advance(&streams, &sinks(), now + MOVE_TIMEOUT);
         assert_eq!(rollback, [Write { subject: 1, value: None }]);
         let desktop = Some(MetadataValue { type_: None, value: "desktop".into() });
@@ -742,7 +735,7 @@ mod tests {
             }];
             let now = Instant::now();
             let writes = router.reconcile(&rules, &streams, &sinks(), now);
-            router.wait_for_streams(StreamObservation::OverLimit, now);
+            router.observe_streams(StreamObservation::OverLimit, now);
             if acknowledged {
                 router.update_target(1, writes[0].value.clone());
                 assert_eq!(
@@ -769,7 +762,7 @@ mod tests {
         }];
         let now = Instant::now();
         let writes = router.reconcile(&rules, &streams, &sinks(), now);
-        router.wait_for_streams(StreamObservation::OverLimit, now);
+        router.observe_streams(StreamObservation::OverLimit, now);
         for write in writes {
             router.update_target(write.subject, write.value);
         }
@@ -844,7 +837,7 @@ mod tests {
             for write in router.reconcile(&rules, &streams, &sinks(), now) {
                 router.update_target(write.subject, write.value);
             }
-            router.wait_for_streams(StreamObservation::OverLimit, now);
+            router.observe_streams(StreamObservation::OverLimit, now);
             assert_eq!(router.advance(&streams, &sinks(), now).len(), 3);
             router.update_target(1, None);
             router.update_target(1, Some(MetadataValue { type_: None, value: "desktop".into() }));
@@ -943,7 +936,7 @@ mod tests {
         router
             .begin(0, streams[0].identity, SourceId::new(3), &streams, &sinks(), now)
             .expect("move");
-        router.wait_for_streams(StreamObservation::OverLimit, now);
+        router.observe_streams(StreamObservation::OverLimit, now);
         assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
         assert!(router.move_in_progress());
         assert_eq!(router.advance(&streams, &sinks(), now + MOVE_TIMEOUT), [] as [Write; 0]);
