@@ -15,9 +15,7 @@ impl Daemon {
             ignore_reconciliation_event(self.refresh_inventory(Origin::Device));
         }
         self.observe_controls(now);
-        if self.preview_since.is_some()
-            || self.audio.as_ref().is_some_and(AudioSupervisor::needs_tick)
-        {
+        if self.preview.is_some() || self.audio.as_ref().is_some_and(AudioSupervisor::needs_tick) {
             return None;
         }
         let mut next = self.next_inventory;

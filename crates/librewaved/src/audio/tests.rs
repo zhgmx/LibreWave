@@ -11,7 +11,8 @@ use std::rc::Rc;
 pub(crate) struct Control {
     live_graph: Cell<bool>,
     application_revision: Cell<u64>,
-    prepare_error: Cell<bool>,
+    pub(crate) prepare_error: Cell<bool>,
+    pub(crate) last_prepared_profile: RefCell<Option<MixerProfile>>,
     application_moves: Cell<usize>,
     pub(crate) events: RefCell<Vec<&'static str>>,
     meters: RefCell<std::collections::VecDeque<librewave_engine::BlockMeters>>,
@@ -137,9 +138,13 @@ impl SupervisedAudioHost for FakeHost {
     fn poll(&mut self) -> Result<(), LinuxAudioError> {
         if self.0.progress_error.get() { Err(LinuxAudioError::TeardownFailed) } else { Ok(()) }
     }
-    fn prepare_profile(&mut self, _: &MixerProfile) -> Result<(), LinuxAudioError> {
+    fn prepare_profile(&mut self, profile: &MixerProfile) -> Result<(), LinuxAudioError> {
         self.0.events.borrow_mut().push("prepare profile");
-        if self.0.prepare_error.get() { Err(LinuxAudioError::TeardownFailed) } else { Ok(()) }
+        if self.0.prepare_error.get() {
+            return Err(LinuxAudioError::TeardownFailed);
+        }
+        *self.0.last_prepared_profile.borrow_mut() = Some(profile.clone());
+        Ok(())
     }
     fn commit_profile(&mut self) -> Result<(), LinuxAudioError> {
         self.0.events.borrow_mut().push("commit profile");
@@ -189,6 +194,12 @@ fn tick(
         },
     );
 }
+pub(crate) fn running_supervisor() -> (AudioSupervisor<FakeHost>, Rc<Control>) {
+    let (mut audio, control) = supervisor();
+    tick(&mut audio, Some(&candidate()), true);
+    (audio, control)
+}
+
 fn reason(audio: &AudioSupervisor<FakeHost>) -> MixerInactiveReason {
     let MixerRuntimeState::Inactive { reason } = audio.runtime() else {
         panic!("expected inactive")

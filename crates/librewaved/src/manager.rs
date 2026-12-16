@@ -54,7 +54,7 @@ pub struct Daemon {
     audio_session: AudioSession,
     audio_session_store: Box<dyn AudioSessionStore>,
     defaults_recovery_pending: bool,
-    preview_since: Option<Instant>,
+    preview: Option<Preview>,
     next_defaults_recovery: Instant,
     control_reads: BTreeMap<DeviceId, Instant>,
     levels: SavedLevels,
@@ -91,6 +91,22 @@ enum AdmissionPurpose {
 
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
+const PREVIEW_RETRY: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+enum Preview {
+    PlayingSince(Instant),
+    RestoreAt(Instant),
+}
+
+impl Preview {
+    fn due(self, now: Instant) -> bool {
+        match self {
+            Self::PlayingSince(started) => now.duration_since(started) >= PREVIEW_TIMEOUT,
+            Self::RestoreAt(retry) => now >= retry,
+        }
+    }
+}
 
 impl Daemon {
     /// # Errors
@@ -162,7 +178,7 @@ impl Daemon {
             audio_session: AudioSession::default(),
             audio_session_store: Box::new(MemoryAudioSessionStore(AudioSession::default())),
             defaults_recovery_pending: false,
-            preview_since: None,
+            preview: None,
             next_defaults_recovery: Instant::now(),
             control_reads: BTreeMap::new(),
             levels: SavedLevels::default(),
@@ -203,7 +219,7 @@ impl Daemon {
             audio_session: AudioSession::default(),
             audio_session_store: Box::new(MemoryAudioSessionStore(AudioSession::default())),
             defaults_recovery_pending: false,
-            preview_since: None,
+            preview: None,
             next_defaults_recovery: Instant::now(),
             control_reads: BTreeMap::new(),
             levels: SavedLevels::default(),
@@ -578,42 +594,32 @@ impl Daemon {
             kind: IpcErrorKind::InvalidRequest,
             message: error.to_string(),
         })?;
-        self.apply_to_engine(&preview)?;
-        self.preview_since = Some(Instant::now());
+        apply_to_engine(self.audio.as_mut(), &preview)?;
+        self.preview = Some(Preview::PlayingSince(Instant::now()));
         Ok(Response::Mixer { mixer: self.snapshot().mixer.clone() })
     }
 
-    fn apply_to_engine(&mut self, profile: &MixerProfile) -> Result<(), IpcError> {
-        let Some(audio) = self.audio.as_mut() else {
-            return Ok(());
-        };
-        let prepared = audio.prepare_profile(profile).map_err(|error| IpcError {
-            kind: IpcErrorKind::AudioNotReady,
-            message: format!("the mixer could not apply the level: {error}"),
-        })?;
-        if prepared {
-            audio.finish_profile(true).map_err(|error| IpcError {
-                kind: IpcErrorKind::AudioNotReady,
-                message: format!("the mixer could not apply the level: {error}"),
-            })?;
-        }
-        Ok(())
-    }
-
     fn expire_preview(&mut self, now: Instant) {
-        if self.preview_since.is_some_and(|since| now.duration_since(since) >= PREVIEW_TIMEOUT) {
-            self.end_preview();
+        if self.preview.is_some_and(|preview| preview.due(now)) {
+            self.restore_saved_levels();
         }
     }
 
-    fn end_preview(&mut self) {
-        if self.preview_since.take().is_none() {
-            return;
+    fn restore_saved_levels(&mut self) {
+        let first_attempt = matches!(self.preview, Some(Preview::PlayingSince(_)));
+        if let Err(error) = self.end_preview()
+            && first_attempt
+        {
+            eprintln!("librewaved: retrying saved mixer levels: {}", error.message);
         }
-        let saved = self.snapshot().mixer.profile.clone();
-        if let Err(error) = self.apply_to_engine(&saved) {
-            eprintln!("librewaved: saved levels await audio recovery: {}", error.message);
-        }
+    }
+
+    fn end_preview(&mut self) -> Result<(), IpcError> {
+        restore_preview(
+            &mut self.preview,
+            self.audio.as_mut(),
+            &self.state.snapshot().mixer.profile,
+        )
     }
 
     fn set_mixer_faders(
@@ -635,7 +641,7 @@ impl Daemon {
             .controls;
         let mixer = if controls.monitor().fader() == monitor && controls.stream().fader() == stream
         {
-            self.end_preview();
+            self.end_preview()?;
             self.snapshot().mixer.clone()
         } else {
             let next = current.with_faders(source, monitor, stream).map_err(mixer_profile_error)?;
@@ -653,7 +659,7 @@ impl Daemon {
         self.check_mixer_generation(expected_generation)?;
         let current = &self.snapshot().mixer.profile;
         let mixer = if current.outputs.route(target) == route {
-            self.end_preview();
+            self.end_preview()?;
             self.snapshot().mixer.clone()
         } else {
             let next = current.with_output(target, route).map_err(mixer_profile_error)?;
@@ -688,7 +694,7 @@ impl Daemon {
             message: format!("mixer source {source} is not configured"),
         })?;
         if source_snapshot.controls.route(target) == route {
-            self.end_preview();
+            self.end_preview()?;
             return Ok(self.snapshot().mixer.clone());
         }
         let next = current.with_route(source, target, route).map_err(|error| match error {
@@ -737,10 +743,10 @@ impl Daemon {
         if let Err(error) =
             persist_mixer_profile(self.audio.as_mut(), &mut *self.mixer_store, &next)
         {
-            self.end_preview();
+            self.restore_saved_levels();
             return Err(error);
         }
-        self.preview_since = None;
+        self.preview = None;
         let mut snapshot = self.snapshot().clone();
         snapshot.mixer = match self.audio.as_ref().map(AudioSupervisor::runtime) {
             Some(MixerRuntimeState::Active) => MixerSnapshot::active(next),
@@ -1579,6 +1585,39 @@ fn apply_control_snapshot(
         Wave3Control::LedsFlip(value) => config.leds_flip = value,
         Wave3Control::GainLock(value) => config.gain_lock = value,
     }
+    Ok(())
+}
+
+fn apply_to_engine<H: crate::audio::SupervisedAudioHost>(
+    audio: Option<&mut AudioSupervisor<H>>,
+    profile: &MixerProfile,
+) -> Result<(), IpcError> {
+    let Some(audio) = audio else {
+        return Ok(());
+    };
+    let unavailable = |error| IpcError {
+        kind: IpcErrorKind::AudioNotReady,
+        message: format!("the mixer could not apply the level: {error}"),
+    };
+    if audio.prepare_profile(profile).map_err(unavailable)? {
+        audio.finish_profile(true).map_err(unavailable)?;
+    }
+    Ok(())
+}
+
+fn restore_preview<H: crate::audio::SupervisedAudioHost>(
+    preview: &mut Option<Preview>,
+    audio: Option<&mut AudioSupervisor<H>>,
+    saved: &MixerProfile,
+) -> Result<(), IpcError> {
+    if preview.is_none() {
+        return Ok(());
+    }
+    if let Err(error) = apply_to_engine(audio, saved) {
+        *preview = Some(Preview::RestoreAt(Instant::now() + PREVIEW_RETRY));
+        return Err(error);
+    }
+    *preview = None;
     Ok(())
 }
 
