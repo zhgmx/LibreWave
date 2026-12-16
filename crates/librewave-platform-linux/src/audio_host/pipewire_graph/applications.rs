@@ -92,8 +92,8 @@ impl Member {
         }
     }
 
-    fn blocks_retry(&mut self, streams: &[Stream], targets: &HashMap<u32, MetadataValue>) -> bool {
-        if !self.present(streams) {
+    fn blocks_retry(&mut self, group: &[&Stream], targets: &HashMap<u32, MetadataValue>) -> bool {
+        if !group.iter().any(|stream| self.matches(stream)) {
             return false;
         }
         self.overridden |= targets.get(&self.node) != self.previous.as_ref();
@@ -101,7 +101,11 @@ impl Member {
     }
 
     fn present(&self, streams: &[Stream]) -> bool {
-        streams.iter().any(|stream| stream.node == self.node && stream.serial == self.serial)
+        streams.iter().any(|stream| self.matches(stream))
+    }
+
+    fn matches(&self, stream: &Stream) -> bool {
+        stream.node == self.node && stream.serial == self.serial
     }
 }
 
@@ -189,7 +193,7 @@ impl Router {
                 let blocked = match &mut saved.history {
                     AssignmentHistory::Submitted(previous) => *previous == serials,
                     AssignmentHistory::Interrupted(members) => {
-                        members.iter_mut().any(|member| member.blocks_retry(streams, &self.targets))
+                        members.iter_mut().any(|member| member.blocks_retry(&group, &self.targets))
                     }
                 };
                 if blocked {
@@ -410,10 +414,7 @@ impl Router {
         } else if !sinks.contains(&(pending.source, pending.target, pending.target_serial)) {
             Some("The selected input disappeared or was replaced.")
         } else if group.len() != pending.members.len()
-            || pending
-                .members
-                .iter()
-                .any(|m| !group.iter().any(|s| s.node == m.node && s.serial == m.serial))
+            || pending.members.iter().any(|m| !group.iter().any(|s| m.matches(s)))
         {
             Some("The application stream group changed during movement.")
         } else if group.iter().any(|s| s.blocked) {
@@ -795,6 +796,38 @@ mod tests {
         router.advance(&streams, &sinks(), now);
         assert!(!router.move_in_progress());
         assert!(!router.targets.contains_key(&1));
+    }
+
+    #[test]
+    fn a_stream_reclassified_as_another_app_does_not_block_its_former_group() {
+        let mut router = router();
+        let mut streams = [stream(1), stream(2)];
+        let rules = [librewave_core::ApplicationAssignment {
+            application: streams[0].identity,
+            source: SourceId::new(3),
+        }];
+        let now = Instant::now();
+        for write in router.reconcile(&rules, &streams, &sinks(), now) {
+            router.update_target(write.subject, write.value);
+        }
+        let desktop = Some(MetadataValue { type_: None, value: "desktop".into() });
+        router.update_target(1, desktop.clone());
+        let rollback = router.advance(&streams, &sinks(), now);
+        assert_eq!(rollback, [Write { subject: 2, value: None }]);
+        router.update_target(2, None);
+        router.advance(&streams, &sinks(), now);
+        assert_eq!(router.reconcile(&rules, &streams, &sinks(), now), [] as [Write; 0]);
+
+        streams[0].identity =
+            ApplicationId::Desktop(InputName::try_new("org.test.Other").expect("app"));
+        assert_eq!(
+            router.reconcile(&rules, &streams, &sinks(), now),
+            [Write {
+                subject: 2,
+                value: Some(MetadataValue { type_: Some("Spa:Id".into()), value: "100".into() })
+            }]
+        );
+        assert_eq!(router.targets.get(&1), desktop.as_ref());
     }
 
     #[test]
