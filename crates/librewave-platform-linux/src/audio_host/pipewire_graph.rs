@@ -1696,6 +1696,60 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; private policy session"]
+        fn private_player_parameter_change_keeps_a_move_valid() {
+            use librewave_core::SourceId;
+            use pw::spa::{
+                param::ParamType,
+                pod::{Pod, Property, Value, serialize::PodSerializer},
+            };
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 41);
+            let _policy = server.start_wireplumber();
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            let input = SourceId::new(3);
+            endpoints.push(EndpointId::Input { source: input });
+            let mut graph = application_graph(&endpoint_plans(&endpoints).expect("input plans"));
+            let player = application_player(&server, Some("librewave.system"));
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            roundtrip(&graph.inner.main_loop, &graph.inner.core)
+                .expect("observe initial stream properties");
+            let (revision, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            let (_, node) = graph.application_nodes.values().next().expect("bound player");
+            let changed = Rc::new(Cell::new(false));
+            let seen = Rc::clone(&changed);
+            let listener = node
+                .add_listener_local()
+                .info(move |info| {
+                    if info.change_mask().contains(pw::node::NodeChangeMask::PARAMS) {
+                        seen.set(true);
+                    }
+                })
+                .register();
+            let mute = pw::spa::pod::object!(
+                pw::spa::utils::SpaTypes::ObjectParamProps,
+                ParamType::Props,
+                Property::new(pw::spa::sys::SPA_PROP_mute, Value::Bool(true))
+            );
+            let bytes =
+                PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(mute))
+                    .expect("serialize mute")
+                    .0
+                    .into_inner();
+            node.set_param(ParamType::Props, 0, Pod::from_bytes(&bytes).expect("mute"));
+            let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+            while !changed.get() {
+                graph.iterate(LOOP_ITERATION);
+                assert!(Instant::now() < deadline, "player parameter update");
+            }
+            drop(listener);
+            graph.route_application(revision, application, input).expect("move muted player");
+            wait_application(&mut graph, Some(input));
+            drop(player);
+            graph.teardown().expect("release graph");
+        }
+
+        #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; uses a private policy session"]
         fn private_assignment_waits_until_the_whole_group_can_be_observed() {
             use librewave_core::{ApplicationAssignment, ApplicationSnapshot, SourceId};
