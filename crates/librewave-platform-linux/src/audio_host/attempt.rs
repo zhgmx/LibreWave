@@ -1,8 +1,8 @@
 use super::alsa::{RealAlsaFacade, SelectedPcmCard};
 use super::clock_bridge::observation::{CopySlotReader, copy_slot};
 use super::clock_bridge::{
-    BridgeError, BridgeState, ClockBridgeControl, ClockBridgeParts, GraphClockProcessor,
-    PlaybackEgress,
+    BridgeControlError, BridgeError, BridgeState, ClockBridgeControl, ClockBridgeParts,
+    GraphClockProcessor, PlaybackEgress,
 };
 use super::graph_bridge::ClockBridgeGraphProcessor;
 use super::pipewire::RealPipeWireFacade;
@@ -26,6 +26,7 @@ use librewave_engine::{
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+const CONTROL_HANDOFF_TIMEOUT: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[allow(clippy::needless_pass_by_value, reason = "keeps error conversion at the attempt boundary")]
@@ -569,12 +570,23 @@ impl ComposedAudioHost {
         }
         profile.validate().map_err(|e| attempt_error("profile", e))?;
         let layout = self.layout.updated(profile);
-        let controls = self
+        let control = self
             .control
             .as_mut()
-            .ok_or_else(|| attempt_error("profile", "bridge control is absent"))?
-            .try_prepare_profile(&layout.profile(profile))
-            .map_err(|e| attempt_error("profile", e))?;
+            .ok_or_else(|| attempt_error("profile", "bridge control is absent"))?;
+        let dsp = layout.profile(profile);
+        let deadline = Instant::now() + CONTROL_HANDOFF_TIMEOUT;
+        let controls = loop {
+            match control.try_prepare_profile(&dsp) {
+                Ok(prepared) => break prepared,
+                Err(BridgeControlError::Stage(librewave_engine::StageError::Full))
+                    if control.state() == BridgeState::Active && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(attempt_error("profile", error)),
+            }
+        };
         let input_edit = layout != self.layout;
         if input_edit {
             let plans = profile_plans(profile)?;
@@ -1247,6 +1259,19 @@ pub(in crate::audio_host) mod tests {
         assert_eq!(next_meters(&mut host).sources().len(), 2);
         assert_eq!(host.resource_state().published_endpoints, DELIBERATE_ENDPOINTS);
         assert!(calls.lock().expect("calls").contains(&"start playback"));
+        let saved = host.profile.clone();
+        let preview = saved
+            .with_output(
+                librewave_core::MixTarget::Monitor,
+                librewave_core::MixRoute::new(false, librewave_core::FaderGain::UNITY),
+            )
+            .expect("monitor preview");
+        for _ in 0..8 {
+            host.prepare_profile(&preview).expect("preview");
+            host.commit_profile().expect("publish preview");
+            host.prepare_profile(&saved).expect("release before the next block");
+            host.commit_profile().expect("restore monitor");
+        }
         let next = host
             .profile
             .with_input(librewave_core::InputName::try_new("Private test").expect("name"))
