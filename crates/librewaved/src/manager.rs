@@ -47,7 +47,7 @@ pub struct Daemon {
     detect_applications: fn() -> Vec<(librewave_core::ApplicationId, librewave_core::DefaultInput)>,
     allocator: DeviceIdAllocator,
     audio: Option<AudioSupervisor>,
-    next_audio_inventory: Instant,
+    next_inventory: Instant,
     audio_invocations: HostServiceInvocations,
     service_probe: Option<librewave_platform_linux::ServiceProbe>,
     next_service_probe: Instant,
@@ -58,7 +58,6 @@ pub struct Daemon {
     defaults_recovery_pending: bool,
     preview_since: Option<Instant>,
     next_defaults_recovery: Instant,
-    next_control_inventory: Instant,
     control_reads: BTreeMap<DeviceId, Instant>,
     levels: SavedLevels,
     level_store: Box<dyn LevelStore>,
@@ -91,6 +90,7 @@ enum AdmissionPurpose {
     RestoreManaged,
 }
 
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl Daemon {
@@ -153,7 +153,7 @@ impl Daemon {
             detect_applications: librewave_platform_linux::desktop_entries::default_assignments,
             allocator: DeviceIdAllocator::default(),
             audio: None,
-            next_audio_inventory: Instant::now(),
+            next_inventory: Instant::now(),
             audio_invocations: HostServiceInvocations::default(),
             service_probe: Some(librewave_platform_linux::ServiceProbe::default()),
             next_service_probe: Instant::now(),
@@ -165,7 +165,6 @@ impl Daemon {
             defaults_recovery_pending: false,
             preview_since: None,
             next_defaults_recovery: Instant::now(),
-            next_control_inventory: Instant::now(),
             control_reads: BTreeMap::new(),
             levels: SavedLevels::default(),
             level_store: Box::new(MemoryLevelStore::default()),
@@ -195,7 +194,7 @@ impl Daemon {
             detect_applications: Vec::new,
             allocator,
             audio: None,
-            next_audio_inventory: Instant::now(),
+            next_inventory: Instant::now(),
             audio_invocations: HostServiceInvocations::default(),
             service_probe: None,
             next_service_probe: Instant::now(),
@@ -206,7 +205,6 @@ impl Daemon {
             defaults_recovery_pending: false,
             preview_since: None,
             next_defaults_recovery: Instant::now(),
-            next_control_inventory: Instant::now(),
             control_reads: BTreeMap::new(),
             levels: SavedLevels::default(),
             level_store: Box::new(MemoryLevelStore::default()),
@@ -297,7 +295,7 @@ impl Daemon {
         } else {
             self.audio = Some(AudioSupervisor::new(self.epoch));
         }
-        self.next_audio_inventory = Instant::now();
+        self.next_inventory = Instant::now();
         self.update_mixer_runtime(origin);
         Ok(())
     }
@@ -372,11 +370,11 @@ impl Daemon {
         supervisor: &mut AudioSupervisor<H>,
         allow_start: bool,
     ) {
-        self.poll_services();
         let now = Instant::now();
-        if allow_start && now >= self.next_audio_inventory {
+        if allow_start && now >= self.next_inventory {
             ignore_reconciliation_event(self.refresh_inventory(librewave_core::Origin::Recovery));
-            self.next_audio_inventory = now + Duration::from_secs(1);
+        } else {
+            self.poll_services();
         }
         let candidate = if self.candidates.len() == 1 {
             self.candidates.values().next().cloned()
@@ -1489,6 +1487,7 @@ impl Daemon {
                 device.admission = previous.admission.clone();
             }
         }
+        self.next_inventory = Instant::now() + INVENTORY_INTERVAL;
         self.candidates = candidates;
         self.connections.retain(|id, _| self.candidates.contains_key(id));
         self.state.replace(snapshot, origin)
