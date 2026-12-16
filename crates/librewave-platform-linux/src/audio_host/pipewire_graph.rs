@@ -47,6 +47,7 @@ struct RegistryState {
     input_link_words: Arc<[AtomicU64; MAX_SOFTWARE_INPUTS]>,
     node_properties: HashMap<u32, pw::properties::PropertiesBox>,
     client_properties: HashMap<u32, pw::properties::PropertiesBox>,
+    bindings_dirty: bool,
     removed_bindings: Vec<u32>,
     router: Router,
     owned_application_sinks: Option<HashMap<librewave_core::SourceId, (u32, u64)>>,
@@ -66,6 +67,7 @@ impl RegistryState {
             input_link_words,
             node_properties: HashMap::new(),
             client_properties: HashMap::new(),
+            bindings_dirty: true,
             removed_bindings: Vec::new(),
             router: Router::default(),
             owned_application_sinks: None,
@@ -104,6 +106,9 @@ impl RegistryState {
 impl RegistryState {
     fn observe(&mut self, global: &pw::registry::GlobalObject<&pw::spa::utils::dict::DictRef>) {
         self.router.changed();
+        if matches!(global.type_, ObjectType::Node | ObjectType::Client | ObjectType::Metadata) {
+            self.bindings_dirty = true;
+        }
         if global.type_ == ObjectType::Node {
             if let Some(properties) = global.props {
                 if let Some(name) = properties.get("node.name") {
@@ -148,6 +153,7 @@ impl RegistryState {
         if let Some(object) = self.objects.remove(&id)
             && matches!(object.type_, ObjectType::Node | ObjectType::Client | ObjectType::Metadata)
         {
+            self.bindings_dirty = true;
             self.removed_bindings.push(id);
             self.router.targets.remove(&id);
         }
@@ -1275,6 +1281,9 @@ mod tests {
             .activate()
             .expect("activate private graph");
             run_cycles(&mut graph, 8);
+            let observed = graph.applications();
+            graph.observe_applications();
+            assert_eq!(graph.applications(), observed, "no policy or stream changed");
             assert!(!graph.diagnostics().failed, "maximum layout faulted");
             assert!(cycles.load(Ordering::Relaxed) >= 8);
             validate_endpoint_count(&graph.inner.registry_state.borrow(), 14)
@@ -1471,6 +1480,10 @@ mod tests {
                     graph.applications()
                 );
             };
+            let ((), allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+                graph.observe_applications();
+            });
+            assert_eq!(allocations, 0, "idle application observation allocated");
             graph
                 .route_application(generation.revision, application, SourceId::new(3))
                 .expect("move grouped streams");
