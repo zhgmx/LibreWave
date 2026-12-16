@@ -30,7 +30,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             {
                 return;
             }
-            if state.check_stream_limit().is_err() {
+            if state.check_stream_observation().is_err() {
                 self.checked_assignments_at = Some(state.router.revision);
                 return;
             }
@@ -82,23 +82,22 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 self.inner.registry_state.borrow_mut().bindings_dirty = true;
                 continue;
             };
-            {
-                let mut state = self.inner.registry_state.borrow_mut();
-                let properties = state.objects[&id].props.clone().unwrap_or_default();
-                state.node_properties.insert(id, properties);
-                state.router.changed();
-            }
             let observed = Rc::clone(&self.inner.registry_state);
             let listener = node
                 .add_listener_local()
                 .info(move |info| {
-                    let Some(props) = info.props() else {
+                    let mut state = observed.borrow_mut();
+                    let RegistryState { node_properties, objects, .. } = &mut *state;
+                    let Some(node) = objects.get(&id) else {
                         return;
                     };
-                    let mut state = observed.borrow_mut();
-                    let properties = state.node_properties.entry(id).or_default();
-                    for (key, value) in props.iter() {
-                        properties.insert(key, value);
+                    let properties = node_properties
+                        .entry(id)
+                        .or_insert_with(|| node.props.clone().unwrap_or_default());
+                    if let Some(props) = info.props() {
+                        for (key, value) in props.iter() {
+                            properties.insert(key, value);
+                        }
                     }
                     state.router.changed();
                 })
@@ -141,13 +140,12 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             let listener = client
                 .add_listener_local()
                 .info(move |info| {
-                    let Some(props) = info.props() else {
-                        return;
-                    };
                     let mut state = observed.borrow_mut();
                     let properties = state.client_properties.entry(id).or_default();
-                    for (key, value) in props.iter() {
-                        properties.insert(key, value);
+                    if let Some(props) = info.props() {
+                        for (key, value) in props.iter() {
+                            properties.insert(key, value);
+                        }
                     }
                     state.router.changed();
                 })
@@ -295,7 +293,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     ) -> Result<(), String> {
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
-            state.check_stream_limit()?;
+            state.check_stream_observation()?;
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
             state.router.begin(revision, application, source, &streams, &sinks, Instant::now())?
         };
@@ -308,6 +306,24 @@ fn stream_client(state: &RegistryState, node: u32) -> Option<u32> {
 }
 
 impl RegistryState {
+    fn check_stream_observation(&self) -> Result<(), &'static str> {
+        self.check_stream_limit()?;
+        for (&node, class) in &self.node_classes {
+            if class != "Stream/Output/Audio" {
+                continue;
+            }
+            if !self.node_properties.contains_key(&node)
+                || stream_client(self, node).is_some_and(|id| {
+                    self.objects.get(&id).is_some_and(|o| o.type_ == ObjectType::Client)
+                        && !self.client_properties.contains_key(&id)
+                })
+            {
+                return Err("Application streams are still being observed.");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_stream_limit(&self) -> Result<(), &'static str> {
         if self
             .node_classes
@@ -439,6 +455,25 @@ mod tests {
             version: 3,
             props: Some(props.as_ref()),
         });
+    }
+
+    #[test]
+    fn a_stream_can_gain_its_application_identity_from_the_first_client_reply() {
+        let mut state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        let node = properties! {
+            "media.class" => "Stream/Output/Audio",
+            "client.id" => "2",
+            "object.serial" => "42",
+        };
+        observe(&mut state, 1, ObjectType::Node, &node);
+        observe(&mut state, 2, ObjectType::Client, &properties! { "application.name" => "Player" });
+        state.node_properties.insert(1, node);
+        assert!(state.check_stream_observation().is_err());
+        state.client_properties.insert(2, properties! { "application.id" => "org.test.Player" });
+        state.check_stream_observation().expect("complete observation");
+        let (streams, unknown, _) = state.application_view(&[]);
+        assert_eq!(unknown, 0);
+        assert_eq!(streams[0].name.as_str(), "org.test.Player");
     }
 
     #[test]

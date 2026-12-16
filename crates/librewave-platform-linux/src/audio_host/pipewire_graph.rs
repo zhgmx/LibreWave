@@ -1764,6 +1764,30 @@ mod tests {
             graph.reconcile_assignments(&rules);
             assert!(matches!(graph.applications(), ApplicationSnapshot::Ready { route: None, .. }));
             assert_eq!(graph.application_nodes.len(), applications::MAX_STREAMS);
+            let waiting = peers
+                .iter()
+                .find(|peer| !graph.application_nodes.contains_key(&peer.node_id()))
+                .expect("unbound peer")
+                .node_id();
+            let observed = peers
+                .iter()
+                .position(|peer| graph.application_nodes.contains_key(&peer.node_id()))
+                .expect("observed peer");
+            drop(peers.swap_remove(observed));
+            let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+            while !graph.application_nodes.contains_key(&waiting) {
+                graph.iterate(LOOP_ITERATION);
+                assert!(Instant::now() < deadline, "waiting stream was never bound");
+            }
+            graph.reconcile_assignments(&rules);
+            let ApplicationSnapshot::Ready { generation, route, .. } = graph.applications() else {
+                panic!("application snapshot")
+            };
+            assert_eq!(route, None);
+            let error = graph
+                .route_application(generation.revision, application, input)
+                .expect_err("move before initial stream info");
+            assert!(error.contains("observed"));
             drop(peers);
             wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
             graph.reconcile_assignments(&rules);

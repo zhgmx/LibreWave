@@ -38,14 +38,43 @@ pub(super) struct Write {
     pub value: Option<MetadataValue>,
 }
 
+enum TargetUpdate {
+    AwaitingMove,
+    Settled,
+    AwaitingRestore(Option<MetadataValue>),
+    RestoreEcho(Option<MetadataValue>),
+}
+
 struct Member {
     node: u32,
     serial: u64,
     previous: Option<MetadataValue>,
-    acknowledged: bool,
+    update: TargetUpdate,
     overridden: bool,
 }
 impl Member {
+    fn restore(&mut self) -> Write {
+        self.update = TargetUpdate::AwaitingRestore(self.previous.clone());
+        Write { subject: self.node, value: self.previous.clone() }
+    }
+
+    fn observe_restore(&mut self, value: Option<&MetadataValue>) {
+        match &self.update {
+            TargetUpdate::AwaitingRestore(sent) if sent.as_ref() == value => {
+                self.update = TargetUpdate::RestoreEcho(value.cloned());
+            }
+            _ => {
+                if value != self.previous.as_ref() {
+                    self.overridden = true;
+                    self.previous = value.cloned();
+                }
+                if matches!(self.update, TargetUpdate::RestoreEcho(_)) {
+                    self.update = TargetUpdate::Settled;
+                }
+            }
+        }
+    }
+
     fn present(&self, streams: &[Stream]) -> bool {
         streams.iter().any(|stream| stream.node == self.node && stream.serial == self.serial)
     }
@@ -72,7 +101,6 @@ struct Rollback {
     application: ApplicationId,
     retry_assignment: bool,
     reason: String,
-    desired: MetadataValue,
     members: Vec<Member>,
     deadline: Instant,
 }
@@ -163,8 +191,10 @@ impl Router {
                 pending.members.iter_mut().filter(|m| m.node == subject || subject == u32::MAX)
             {
                 if value.as_ref() == Some(&pending.desired) {
-                    member.acknowledged = true;
-                } else if member.acknowledged || value != member.previous {
+                    member.update = TargetUpdate::Settled;
+                } else if !matches!(member.update, TargetUpdate::AwaitingMove)
+                    || value != member.previous
+                {
                     member.overridden = true;
                     member.previous.clone_from(&value);
                 }
@@ -173,9 +203,7 @@ impl Router {
             for member in
                 rollback.members.iter_mut().filter(|m| m.node == subject || subject == u32::MAX)
             {
-                if value != member.previous && value.as_ref() != Some(&rollback.desired) {
-                    member.overridden = true;
-                }
+                member.observe_restore(value.as_ref());
             }
         }
         if subject == u32::MAX {
@@ -264,7 +292,7 @@ impl Router {
                 node: s.node,
                 serial: s.serial,
                 previous: self.targets.get(&s.node).cloned(),
-                acknowledged: false,
+                update: TargetUpdate::AwaitingMove,
                 overridden: false,
             })
             .collect();
@@ -292,12 +320,23 @@ impl Router {
         now: Instant,
     ) -> Vec<Write> {
         if let Some(rollback) = &mut self.rollback {
-            let resolved = self.default_ready
-                && rollback.members.iter().all(|m| {
-                    !m.present(streams)
-                        || self.targets.get(&m.node) == m.previous.as_ref()
-                        || self.targets.get(&m.node) != Some(&rollback.desired)
-                });
+            let mut writes = Vec::new();
+            let mut resolved = self.default_ready;
+            for member in rollback.members.iter_mut().filter(|m| m.present(streams)) {
+                match &member.update {
+                    TargetUpdate::AwaitingRestore(_) => resolved = false,
+                    TargetUpdate::RestoreEcho(sent)
+                        if sent != &member.previous
+                            && self.targets.get(&member.node) == sent.as_ref() =>
+                    {
+                        resolved = false;
+                        if self.default_ready && now < rollback.deadline {
+                            writes.push(member.restore());
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if resolved || !self.default_ready || now >= rollback.deadline {
                 if resolved
                     && rollback.retry_assignment
@@ -316,7 +355,7 @@ impl Router {
                 });
                 self.rollback = None;
             }
-            return Vec::new();
+            return writes;
         }
         let Some(pending) = &self.pending else {
             return Vec::new();
@@ -356,7 +395,7 @@ impl Router {
                 && self.default_ready
                 && now < pending.deadline
                 && pending.members.iter().any(|m| {
-                    !m.acknowledged
+                    matches!(m.update, TargetUpdate::AwaitingMove)
                         && self.targets.get(&m.node) != Some(&pending.desired)
                         && m.present(streams)
                 })
@@ -378,20 +417,21 @@ impl Router {
     }
 
     pub fn cancel(&mut self, streams: &[Stream], reason: &str) -> Vec<Write> {
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return Vec::new();
         };
         let retry_assignment =
             pending.automatic && pending.interruption.is_some() && self.default_ready;
         let writes: Vec<_> = pending
             .members
-            .iter()
+            .iter_mut()
             .filter(|m| {
                 self.default_ready
                     && self.targets.get(&m.node) == Some(&pending.desired)
+                    && m.previous.as_ref() != Some(&pending.desired)
                     && m.present(streams)
             })
-            .map(|m| Write { subject: m.node, value: m.previous.clone() })
+            .map(Member::restore)
             .collect();
         if writes.is_empty() {
             if retry_assignment && let Some(saved) = self.remembered.get_mut(&pending.application) {
@@ -410,7 +450,6 @@ impl Router {
                 application: pending.application,
                 retry_assignment,
                 reason: reason.into(),
-                desired: pending.desired,
                 members: pending.members,
                 deadline: Instant::now() + MOVE_TIMEOUT,
             });
@@ -564,6 +603,11 @@ mod tests {
                 assert!(rollback.contains(&Write { subject: 2, value: None }));
                 if during_rollback {
                     router.update_target(1, desktop.clone());
+                    assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
+                    router.update_target(1, None);
+                    let correction = router.advance(&streams, &sinks(), now);
+                    assert_eq!(correction, [Write { subject: 1, value: desktop.clone() }]);
+                    router.update_target(1, desktop.clone());
                 }
                 router.update_target(2, None);
                 router.advance(&streams, &sinks(), now);
@@ -580,6 +624,37 @@ mod tests {
                 assert_eq!(writes.len(), 1);
                 assert_eq!(writes[0].subject, 4);
             }
+        }
+    }
+
+    #[test]
+    fn restoration_writes_only_to_the_original_stream_while_its_reply_is_current() {
+        for (replaced, superseded, expired) in
+            [(true, false, false), (false, true, false), (false, false, true)]
+        {
+            let mut router = router();
+            let mut streams = [stream(1)];
+            let now = Instant::now();
+            let writes = router
+                .begin(0, streams[0].identity, SourceId::new(3), &streams, &sinks(), now)
+                .expect("move");
+            router.update_target(1, writes[0].value.clone());
+            router.interrupt_move("stream limit");
+            assert_eq!(
+                router.advance(&streams, &sinks(), now),
+                [Write { subject: 1, value: None }]
+            );
+            router.update_target(1, Some(MetadataValue { type_: None, value: "desktop".into() }));
+            router.update_target(1, None);
+            if replaced {
+                streams[0].serial += 100;
+            }
+            if superseded {
+                router.update_target(1, Some(MetadataValue { type_: None, value: "newer".into() }));
+            }
+            let after = if expired { Instant::now() + MOVE_TIMEOUT } else { now };
+            assert_eq!(router.advance(&streams, &sinks(), after), [] as [Write; 0]);
+            assert!(!router.move_in_progress());
         }
     }
 
