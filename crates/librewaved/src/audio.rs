@@ -274,20 +274,16 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             }
             return None;
         }
+        let cleanup_pending = self.reason == MixerInactiveReason::CleanupPending;
+        if cleanup_pending && now < self.retry_at {
+            return None;
+        }
         let services_ready = matches!(pipewire, ServiceState::Available)
             && matches!(wireplumber, ServiceState::Available);
         let restarted = self.observe_service_restart(invocations);
         if let Some(host) = self.parked.as_mut()
-            && (!host.endpoints_live() || restarted)
+            && (cleanup_pending || !host.endpoints_live() || restarted)
             && self.release_parked().is_err()
-        {
-            return None;
-        }
-        if self
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.lifecycle.state() != LifecycleState::Ready)
-            && now < self.retry_at
         {
             return None;
         }

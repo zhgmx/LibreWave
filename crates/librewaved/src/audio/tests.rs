@@ -104,7 +104,7 @@ impl SupervisedAudioHost for FakeHost {
     }
     fn release_endpoints(&mut self) -> Result<(), LinuxAudioError> {
         self.0.live_graph.set(false);
-        Ok(())
+        self.teardown()
     }
     fn applications(&self) -> librewave_core::ApplicationSnapshot {
         librewave_core::ApplicationSnapshot::Ready {
@@ -287,6 +287,34 @@ fn failed_stop_retains_owner_blocks_start_and_retries_cleanup_without_restarting
     assert_eq!(reason(&audio), MixerInactiveReason::AudioHostEngineNotConnected);
     audio.enable().expect("valid fake lifecycle transition");
     tick(&mut audio, Some(&candidate()), true);
+    assert_eq!(control.creates.get(), 2);
+}
+
+#[test]
+fn parked_cleanup_observes_backoff_and_finishes_before_starting_a_new_graph() {
+    let device = candidate();
+    let (mut audio, control) = supervisor();
+    tick(&mut audio, Some(&device), true);
+    control.live_graph.set(true);
+    tick(&mut audio, None, true);
+    control.events.borrow_mut().clear();
+    control.live_graph.set(false);
+    control.cleanup_failures.set(101);
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(reason(&audio), MixerInactiveReason::CleanupPending);
+
+    for i in 0..100 {
+        tick(&mut audio, Some(&device), i % 2 == 0);
+    }
+    assert_eq!(control.events.borrow().len(), 1);
+    assert_eq!(control.creates.get(), 1);
+
+    control.cleanup_failures.set(0);
+    control.live_graph.set(true);
+    audio.retry_at = Instant::now();
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    assert_eq!(&control.events.borrow()[..3], &["cleanup", "cleanup", "physical check"]);
     assert_eq!(control.creates.get(), 2);
 }
 
