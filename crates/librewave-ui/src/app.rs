@@ -1920,10 +1920,14 @@ mod tests {
     #[gpui::test]
     fn mixer_output_controls_stay_inside_the_resized_work_area(cx: &mut gpui::TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
-        for width in [850., 928., 1000., 1280., 1920.] {
-            cx.simulate_resize(gpui::size(px(width), px(840.)));
+        for (width, height) in
+            [(850., 650.), (920., 650.), (928., 700.), (1000., 700.), (1280., 840.), (1920., 1080.)]
+        {
+            cx.simulate_resize(gpui::size(px(width), px(height)));
             let mixer = cx.debug_bounds("mixer").expect("mixer");
             for key in [
+                "output-monitor-destination",
+                "output-stream-destination",
                 "output-monitor-level",
                 "output-monitor-mute",
                 "output-monitor-reset",
@@ -1932,6 +1936,10 @@ mod tests {
                 "output-stream-reset",
             ] {
                 let control = cx.debug_bounds(key).expect(key);
+                assert!(control.bottom() <= mixer.bottom(), "{key} below mixer at {width}");
+                if width >= 920. {
+                    assert!(control.bottom() <= px(height), "{key} below the window at {width}");
+                }
                 assert!(
                     control.left() >= mixer.left() && control.right() <= mixer.right(),
                     "{key} exceeds the mixer at {width}px: {control:?} versus {mixer:?}"

@@ -5,8 +5,8 @@ pub(super) const RAISED: u32 = 0x001B_1E26;
 pub(super) const RAISED_HOVER: u32 = 0x0025_2933;
 pub(super) const LINE: u32 = 0x0023_2730;
 pub(super) const INK: u32 = 0x00F2_F4F7;
-pub(super) const MUTED: u32 = 0x0097_9FAD;
-pub(super) const FAINT: u32 = 0x0060_6875;
+pub(super) const MUTED: u32 = 0x00A5_ADBB;
+pub(super) const FAINT: u32 = 0x0084_8E9E;
 
 pub(super) const MONITOR: u32 = 0x006B_EBB5;
 pub(super) const STREAM: u32 = 0x007A_B6FF;

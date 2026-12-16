@@ -251,24 +251,8 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap(px(SPACE_SM))
-                            .child(self.output_row(
-                                MixTarget::Monitor,
-                                "headphones",
-                                "Wave:3 headphones",
-                                self.meters.as_ref().map(|f| f.outputs[1]),
-                                self.meter_error.as_deref(),
-                                snapshot,
-                                cx,
-                            ))
-                            .child(self.output_row(
-                                MixTarget::Stream,
-                                "system",
-                                "Source for applications",
-                                self.meters.as_ref().map(|f| f.outputs[2]),
-                                self.meter_error.as_deref(),
-                                snapshot,
-                                cx,
-                            )),
+                            .child(self.output_row(MixTarget::Monitor, snapshot, cx))
+                            .child(self.output_row(MixTarget::Stream, snapshot, cx)),
                     ),
             )
     }
@@ -294,7 +278,7 @@ impl Shell {
             .pt(px(STRIP_TOP))
             .flex()
             .flex_col()
-            .gap(px(SPACE_XL))
+            .gap(px(SPACE_LG))
             .child(self.source_heading(source, cx))
             .when(self.application_input == Some(id), |view| {
                 view.child(
@@ -473,7 +457,11 @@ impl Shell {
         let link = icon_button(
             &format!("linked-faders-{id}"),
             if self.linked_faders.contains(&id) { "plugs-connected" } else { "plugs" },
-            "Link or unlink channel fader levels in this window",
+            if self.linked_faders.contains(&id) {
+                "Unlink Monitor and Stream levels"
+            } else {
+                "Link Monitor and Stream levels"
+            },
             Tone::Quiet,
             if self.linked_faders.contains(&id) { INK } else { FAINT },
             !self.busy() && self.settings_modal.is_none(),
@@ -549,7 +537,7 @@ impl Shell {
                     .text_size(px(CAPTION))
                     .font_features(tabular())
                     .text_color(rgb(if muted { FAINT } else { INK }))
-                    .child(format!("{:.1} dB", shown.decibels()).replace('-', "−"))
+                    .child(level_text(shown))
                     .tooltip(tip("Reset to 0 dB")),
                 open,
                 cx,
@@ -596,7 +584,12 @@ impl Shell {
                 .w(px(STRIP_WIDTH))
                 .flex_shrink_0()
                 .rounded(px(RADIUS_CARD))
+                .border_1()
+                .border_color(rgb(LINE))
                 .bg(rgba(alpha(PANEL, 0x8C)))
+                .when(enabled, |view| {
+                    view.hover(|style| style.bg(rgb(PANEL)).border_color(rgb(FAINT)))
+                })
                 .flex()
                 .flex_col()
                 .items_center()
@@ -623,21 +616,12 @@ impl Shell {
 }
 
 impl Shell {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "output view shares the current profile and meter observation"
-    )]
-    fn output_row(
-        &self,
-        target: MixTarget,
-        glyph: &'static str,
-        destination: &'static str,
-        levels: Option<librewave_core::StereoLevels>,
-        error: Option<&str>,
-        snapshot: &Snapshot,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (color, _, name) = mix_identity(target);
+    fn output_row(&self, target: MixTarget, snapshot: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let (color, glyph, name) = mix_identity(target);
+        let (output, destination) = match target {
+            MixTarget::Monitor => (1, "Wave:3 headphones"),
+            MixTarget::Stream => (2, "Source for applications"),
+        };
         let key = name.to_lowercase();
         let route = snapshot.mixer.profile.outputs.route(target);
         let shown = self
@@ -650,13 +634,32 @@ impl Shell {
         let generation = snapshot.mixer.generation();
         let controls_open = self.settings_modal.is_none();
         let mutable = controls_open && !self.busy();
-        let identity = output_identity(target, glyph, destination, levels, error);
+        let identity = div()
+            .w(px(140.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(icon(glyph, color, ICON_SMALL))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(format!("{name} mix"))),
+            )
+            .child(identified(&format!("output-{key}-destination")).child(caption(destination)));
+        let meter = div().flex_1().min_w(px(32.)).max_w(px(120.)).child(super::meters::bar(
+            &format!("output-{key}"),
+            self.meters.as_ref().map(|frame| frame.outputs[output]),
+            color,
+            self.meter_error.as_deref(),
+        ));
         let controls = div()
             .flex_1()
-            .min_w(px(224.))
+            .min_w(px(200.))
             .flex()
             .items_center()
-            .gap(px(SPACE_MD))
+            .gap(px(SPACE_SM))
             .child(output_track(
                 &format!("output-{key}-level"),
                 target,
@@ -669,7 +672,12 @@ impl Shell {
             .child(icon_button(
                 &format!("output-{key}-mute"),
                 if route.enabled() { "speaker-high" } else { "speaker-slash" },
-                "Mute software output",
+                match (target, route.enabled()) {
+                    (MixTarget::Monitor, true) => "Mute Monitor mix",
+                    (MixTarget::Monitor, false) => "Unmute Monitor mix",
+                    (MixTarget::Stream, true) => "Mute Stream mix",
+                    (MixTarget::Stream, false) => "Unmute Stream mix",
+                },
                 Tone::Quiet,
                 if route.enabled() { color } else { DANGER },
                 mutable,
@@ -687,10 +695,11 @@ impl Shell {
             ))
             .child(activate(
                 button_face(&format!("output-{key}-reset"), Tone::Quiet)
-                    .w(px(80.))
+                    .w(px(72.))
+                    .px(px(SPACE_XS))
                     .justify_end()
                     .font_features(tabular())
-                    .child(format!("{:.1} dB", shown.decibels()))
+                    .child(level_text(shown))
                     .tooltip(tip("Reset software output to 0 dB")),
                 mutable,
                 cx,
@@ -702,60 +711,16 @@ impl Shell {
             .w_full()
             .p(px(SPACE_MD))
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(SPACE_MD))
+            .gap(px(SPACE_SM))
             .child(identity)
+            .child(meter)
             .child(controls)
     }
 }
 
-fn output_identity(
-    target: MixTarget,
-    glyph: &'static str,
-    destination: &'static str,
-    levels: Option<librewave_core::StereoLevels>,
-    error: Option<&str>,
-) -> Div {
-    let (color, mix_glyph, name) = mix_identity(target);
-    let key = name.to_lowercase();
-    div()
-        .flex_1()
-        .min_w(px(320.))
-        .flex()
-        .items_center()
-        .gap(px(SPACE_MD))
-        .child(div().w(px(40.)).flex_shrink_0().child(super::meters::bar(
-            &format!("output-{key}"),
-            levels,
-            color,
-            error,
-        )))
-        .child(
-            div()
-                .w(px(152.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .child(icon_tile(mix_glyph, color, 36.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(format!("{name} mix"))),
-        )
-        .child(
-            identified(&format!("output-{key}-destination"))
-                .flex_1()
-                .min_w_0()
-                .h(px(36.))
-                .px(px(SPACE_MD))
-                .rounded(px(RADIUS))
-                .bg(rgb(RAISED))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_SM))
-                .child(icon(glyph, MUTED, ICON_SMALL))
-                .child(div().flex_1().min_w_0().truncate().child(destination))
-                .tooltip(tip("Output selection is not available yet")),
-        )
+fn level_text(shown: FaderGain) -> String {
+    format!("{:.1} dB", shown.decibels()).replace('-', "−")
 }
 
 fn output_track(
@@ -1223,7 +1188,7 @@ mod tests {
     #[test]
     fn inputs_keep_room_for_a_usable_fader_and_the_scale_names_real_levels() {
         let chrome =
-            16. + SPACE_MD + 2. * SPACE_LG + 40. + SPACE_XL + 9. + SPACE_XL + 28. + SPACE_MD;
+            16. + SPACE_MD + STRIP_TOP + SPACE_LG + 40. + 2. * SPACE_LG + 9. + 28. + SPACE_MD;
         assert!(chrome + FADER_MIN + LANE_FOOT <= INPUTS_MIN);
         for level in SCALE {
             assert!(FaderGain::from_decibels(f32::from(level)).is_ok());
