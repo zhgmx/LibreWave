@@ -168,20 +168,26 @@ fn candidate() -> UsbDeviceCandidate {
         vec![AlsaCardInfo { number: 7, id: Some("Wave3".to_owned()), name: None }];
     candidate
 }
+fn reconcile(audio: &mut AudioSupervisor<FakeHost>, context: ReconcileContext<'_>) {
+    if let Some(request) = audio.reconcile(context) {
+        audio.start_attempt(request, &MixerProfile::default(), &mut |_| Ok(()));
+    }
+}
 fn tick(
     audio: &mut AudioSupervisor<FakeHost>,
     candidate: Option<&UsbDeviceCandidate>,
     allow_start: bool,
 ) {
-    audio.tick(ReconcileContext {
-        candidate,
-        pipewire: &ServiceState::Available,
-        wireplumber: &ServiceState::Available,
-        invocations: &HostServiceInvocations::default(),
-        profile: &MixerProfile::default(),
-        allow_start,
-        admission: &mut |_| Ok(()),
-    });
+    reconcile(
+        audio,
+        ReconcileContext {
+            candidate,
+            pipewire: &ServiceState::Available,
+            wireplumber: &ServiceState::Available,
+            invocations: &HostServiceInvocations::default(),
+            allow_start,
+        },
+    );
 }
 fn reason(audio: &AudioSupervisor<FakeHost>) -> MixerInactiveReason {
     let MixerRuntimeState::Inactive { reason } = audio.runtime() else {
@@ -328,17 +334,18 @@ fn missing_device_or_service_does_not_construct_an_audio_host() {
     let (mut audio, control) = supervisor();
     tick(&mut audio, None, true);
     assert_eq!(reason(&audio), MixerInactiveReason::NoSingleDevice);
-    audio.tick(ReconcileContext {
-        candidate: Some(&candidate()),
-        pipewire: &ServiceState::Unavailable {
-            reason: librewave_core::ServiceFailureReason::NotRunning,
+    reconcile(
+        &mut audio,
+        ReconcileContext {
+            candidate: Some(&candidate()),
+            pipewire: &ServiceState::Unavailable {
+                reason: librewave_core::ServiceFailureReason::NotRunning,
+            },
+            wireplumber: &ServiceState::Available,
+            invocations: &HostServiceInvocations::default(),
+            allow_start: true,
         },
-        wireplumber: &ServiceState::Available,
-        invocations: &HostServiceInvocations::default(),
-        profile: &MixerProfile::default(),
-        allow_start: true,
-        admission: &mut |_| Ok(()),
-    });
+    );
     assert_eq!(reason(&audio), MixerInactiveReason::HostServicesUnavailable);
     assert_eq!(control.creates.get(), 0);
 }
@@ -350,15 +357,16 @@ fn inconclusive_service_probes_do_not_interrupt_a_healthy_attempt() {
     let device = candidate();
     let (mut audio, control) = supervisor();
     let observe = |audio: &mut AudioSupervisor<FakeHost>, pipewire, wireplumber| {
-        audio.tick(ReconcileContext {
-            candidate: Some(&device),
-            pipewire: &pipewire,
-            wireplumber: &wireplumber,
-            invocations: &HostServiceInvocations::default(),
-            profile: &MixerProfile::default(),
-            allow_start: true,
-            admission: &mut |_| Ok(()),
-        });
+        reconcile(
+            audio,
+            ReconcileContext {
+                candidate: Some(&device),
+                pipewire: &pipewire,
+                wireplumber: &wireplumber,
+                invocations: &HostServiceInvocations::default(),
+                allow_start: true,
+            },
+        );
     };
     let unknown = ServiceState::Unavailable { reason: ProbeFailed };
     observe(&mut audio, unknown.clone(), ServiceState::Available);
