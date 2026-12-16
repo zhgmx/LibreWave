@@ -1342,9 +1342,7 @@ fn consume_test_vectors(
                 state
                     .system_latency_max
                     .fetch_max(left_latency.max(right_latency), Ordering::Relaxed);
-                if left_latency > 2 * state.expected_quantum
-                    || right_latency > 2 * state.expected_quantum
-                {
+                if left_latency != right_latency || left_latency > 2 * state.expected_quantum {
                     state.vector_errors.fetch_add(1, Ordering::Relaxed);
                 }
             } else {

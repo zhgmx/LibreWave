@@ -1209,8 +1209,7 @@ mod tests {
             left: &[f32],
             right: &[f32],
         ) -> bool {
-            let mut first_left = None;
-            let mut first_right = None;
+            let mut first_latency = None;
             for (index, (left, right)) in left.iter().zip(right).enumerate() {
                 let left_code = ((*left - 0.25) * 16_384.0).round() as i32;
                 let right_code = ((*right - 0.375) * 16_384.0).round() as i32;
@@ -1225,17 +1224,15 @@ mod tests {
                 };
                 let left_latency = ((filter % 4093) as u32 + 4093 - left_code) % 4093;
                 let right_latency = ((filter % 4091) as u32 + 4091 - right_code) % 4091;
-                if left_latency > 2 * quantum
-                    || right_latency > 2 * quantum
-                    || first_left.is_some_and(|prior| prior != left_latency)
-                    || first_right.is_some_and(|prior| prior != right_latency)
+                if left_latency != right_latency
+                    || left_latency > 2 * quantum
+                    || first_latency.is_some_and(|prior| prior != left_latency)
                 {
                     return false;
                 }
-                first_left = Some(left_latency);
-                first_right = Some(right_latency);
+                first_latency = Some(left_latency);
             }
-            first_left.is_some() && first_right.is_some()
+            first_latency.is_some()
         }
 
         struct LayoutProbe {
@@ -2109,7 +2106,6 @@ context.modules = [
                 "node.sync-group" => "librewave.graph",
                 *pw::keys::NODE_DRIVER => "false",
                 "node.want-driver" => "true",
-                *pw::keys::NODE_ALWAYS_PROCESS => "true",
                 *pw::keys::NODE_PAUSE_ON_IDLE => "false",
                 "node.suspend-on-idle" => "false"
             }
