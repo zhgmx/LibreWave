@@ -38,7 +38,13 @@ pub(super) fn discover_devices(
                 continue;
             }
         };
-        let topology_name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name();
+        let Some(topology_name) = name.to_str() else {
+            continue;
+        };
+        if super::validate_usb_topology(topology_name).is_err() {
+            continue;
+        }
         let entry_path = entry.path();
         let Some(vendor) = read_attribute(&entry_path, "idVendor", &paths.usb_devices, &mut report)
         else {
@@ -63,7 +69,7 @@ pub(super) fn discover_devices(
         let Some(definition) = registry.find(usb) else {
             continue;
         };
-        let topology = UsbTopology::new(&topology_name);
+        let topology = UsbTopology::new(topology_name);
         let alsa_cards = cards_for_usb(&alsa_cards, &entry_path).unwrap_or_else(|error| {
             report.failures.push(failure(
                 DiscoverySource::UsbSysfs,
@@ -317,6 +323,10 @@ mod tests {
     #[test]
     fn discovers_wave3_and_correlates_alsa_without_card_assumption() {
         let fixture = FixtureRoot::new();
+        let device = fixture.paths.usb_devices.join("1-8.3");
+        for entry in ["usb1", "1-8.3:1.0"] {
+            symlink(&device, fixture.paths.usb_devices.join(entry)).expect("non-device alias");
+        }
         let report = discover_devices(&DeviceRegistry::default(), &fixture.paths);
         assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
         assert_eq!(report.devices.len(), 1);
