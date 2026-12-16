@@ -1641,6 +1641,21 @@ pub(crate) fn discovery_fixture() -> DiscoveryFixture {
 }
 
 #[test]
+fn audio_and_controls_share_discovery_but_explicit_refresh_is_immediate() {
+    let fixture = discovery_fixture();
+    let mut daemon = Daemon::with_inventory(LinuxInventory::new(), fixture.paths.clone());
+    daemon.enable_audio().expect("request audio");
+    daemon.audio_tick();
+    assert_eq!(daemon.snapshot().devices.len(), 1);
+
+    fs::remove_file(fixture.paths.usb_devices.join("1-8.3")).expect("disconnect fixture");
+    daemon.control_tick();
+    assert_eq!(daemon.snapshot().devices.len(), 1, "same observation interval");
+    daemon.handle(Command::Refresh, Origin::Client).expect("refresh");
+    assert_eq!(daemon.snapshot().devices, []);
+}
+
+#[test]
 fn stable_ids_survive_card_order_swaps_and_topology_reconnects() {
     let (fixture, usb_bus, usb_a, usb_c, card7_link, card8_link) = two_device_fixture();
     let mut daemon = Daemon::with_inventory(LinuxInventory::new(), fixture.paths.clone());

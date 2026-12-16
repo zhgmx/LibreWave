@@ -6,14 +6,12 @@ use librewave_core::{AdmissionError, Origin};
 
 const READ_INTERVAL: Duration = Duration::from_millis(500);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
-const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
 
 impl Daemon {
     pub(crate) fn control_tick(&mut self) {
         self.audio_tick();
         let now = Instant::now();
-        if now >= self.next_control_inventory {
-            self.next_control_inventory = now + INVENTORY_INTERVAL;
+        if now >= self.next_inventory {
             ignore_reconciliation_event(self.refresh_inventory(Origin::Device));
         }
         self.observe_controls(now);
