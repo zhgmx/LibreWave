@@ -74,24 +74,28 @@ fn nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
 
 fn read_pipe(pipe: &mut impl Read, output: &mut Vec<u8>) -> io::Result<bool> {
     let mut buffer = [0; 4096];
-    match pipe.read(&mut buffer) {
-        Ok(0) => Ok(true),
-        Ok(count) => {
-            if output.len() + count > OUTPUT_LIMIT {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "service probe output limit exceeded",
-                ));
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(true),
+            Ok(count) => {
+                if output.len() + count > OUTPUT_LIMIT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "service probe output limit exceeded",
+                    ));
+                }
+                output.extend_from_slice(&buffer[..count]);
             }
-            output.extend_from_slice(&buffer[..count]);
-            Ok(false)
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
-        Err(error)
-            if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -172,6 +176,26 @@ mod tests {
     }
 
     #[test]
+    fn available_output_is_drained_before_waiting_for_the_child() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (mut reader, mut writer) = UnixStream::pair().expect("output channel");
+        nonblocking(&reader).expect("nonblocking output");
+        writer.set_nonblocking(true).expect("nonblocking writer");
+        let payload = vec![42; 12 * 1024];
+        writer.write_all(&payload).expect("first output");
+        let mut output = Vec::new();
+        assert!(!read_pipe(&mut reader, &mut output).expect("writer remains open"));
+        assert_eq!(output.len(), payload.len());
+        writer.write_all(b"done").expect("last output");
+        writer.shutdown(std::net::Shutdown::Write).expect("end of output");
+        assert!(read_pipe(&mut reader, &mut output).expect("closed writer"));
+        assert_eq!(&output[..payload.len()], payload);
+        assert_eq!(&output[payload.len()..], b"done");
+    }
+
+    #[test]
     fn captures_completed_output_and_bounds_a_flooding_probe() {
         let output = run(
             Command::new("/bin/sh").args(["-c", "printf active; printf warning >&2"]),
@@ -190,7 +214,8 @@ mod tests {
         assert!(matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::TimedOut));
         let mut pipe = io::Cursor::new(vec![0; OUTPUT_LIMIT + 1]);
         let mut bytes = Vec::new();
-        while read_pipe(&mut pipe, &mut bytes).is_ok() {}
+        let error = read_pipe(&mut pipe, &mut bytes).expect_err("excess output");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(bytes.len(), OUTPUT_LIMIT);
     }
 }
