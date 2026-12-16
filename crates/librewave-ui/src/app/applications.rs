@@ -160,6 +160,7 @@ struct PickerShortcuts {
     search: Entity<TextField>,
     name: Option<Entity<TextField>>,
     results: FocusHandle,
+    result_focus: FocusHandle,
     can_browse: bool,
 }
 
@@ -181,7 +182,8 @@ impl gpui::RenderOnce for PickerShortcuts {
             } else {
                 "↑  Search     Esc  Close"
             }
-        } else if self.results.contains_focused(window, cx) {
+        } else if self.result_focus.is_focused(window) || self.results.contains_focused(window, cx)
+        {
             "↑ ↓  Navigate     Enter  Activate     Esc  Close"
         } else {
             "Enter  Activate     Esc  Close"
@@ -520,6 +522,7 @@ impl Shell {
                         search: channel.search.clone(),
                         name: channel.name.clone(),
                         results: channel.results.clone(),
+                        result_focus: channel.result_focus.clone(),
                         can_browse,
                     })
                 }),
@@ -1124,7 +1127,9 @@ mod tests {
         assert!(hint.contains("Save typed rule"));
         assert!(!hint.contains("Browse"));
         cx.simulate_keystrokes("backspace down");
-        assert!(shortcuts(cx).contains("Enter  Activate"));
+        let hint = shortcuts(cx);
+        assert!(hint.contains("Navigate"));
+        assert!(hint.contains("Enter  Activate"));
         view.update(cx, |view, cx| {
             let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
             let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
@@ -1139,7 +1144,9 @@ mod tests {
         assert!(!hint.contains("Enter"));
         assert!(hint.contains("Search"));
         cx.simulate_keystrokes("down");
-        assert!(shortcuts(cx).contains("Enter  Activate"));
+        let hint = shortcuts(cx);
+        assert!(hint.contains("Navigate"));
+        assert!(hint.contains("Enter  Activate"));
     }
 
     #[cfg(feature = "gpui-tests")]
