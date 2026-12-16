@@ -3009,18 +3009,20 @@ context.modules = [
         #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and PipeWire runtime tools"]
         fn private_existing_physical_node_blocks_ownership() {
+            use crate::audio_host::PipeWireFacade;
+
             assert_eq!(
                 std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(),
                 Ok("1"),
                 "set LIBREWAVE_PIPEWIRE_INTEGRATION=1 for the private ownership proof",
             );
-            let _server = PrivatePipeWire::start(256, 6);
+            let mut server = PrivatePipeWire::start(256, 6);
             pw::init();
             let main_loop = pw::main_loop::MainLoopRc::new(None).expect("test loop");
             let context = pw::context::ContextRc::new(&main_loop, None).expect("test context");
             let core = context.connect_rc(None).expect("test connection");
-            let physical = core
-                .create_object::<pw::node::Node>(
+            let create_physical = || {
+                core.create_object::<pw::node::Node>(
                     "adapter",
                     &pw::properties::properties! {
                         *pw::keys::FACTORY_NAME => "support.null-audio-sink",
@@ -3031,7 +3033,9 @@ context.modules = [
                         "audio.position" => "FL,FR",
                     },
                 )
-                .expect("test physical node");
+                .expect("test physical node")
+            };
+            let physical = create_physical();
             roundtrip(&main_loop, &core).expect("publish test node");
             let candidate = crate::UsbDeviceCandidate {
                 identity: crate::DeviceIdentity::wave3(),
@@ -3042,27 +3046,47 @@ context.modules = [
                     name: Some("Wave:3".to_owned()),
                 }],
             };
+            let registry = core.get_registry_rc().expect("observe clients");
+            let clients = Rc::new(Cell::new(0));
+            let observed = Rc::clone(&clients);
+            let _listener = registry
+                .add_listener_local()
+                .global(move |object| {
+                    if object.type_ == ObjectType::Client {
+                        observed.set(observed.get() + 1);
+                    }
+                })
+                .register();
+            roundtrip(&main_loop, &core).expect("observe initial clients");
+            clients.set(0);
             let mut facade = crate::audio_host::pipewire::RealPipeWireFacade::default();
             for _ in 0..32 {
                 assert_eq!(
-                    crate::audio_host::PipeWireFacade::verify_physical_nodes_hidden(
-                        &mut facade,
-                        &candidate,
-                    ),
+                    facade.verify_physical_nodes_hidden(&candidate),
                     Err(crate::audio_host::LinuxAudioError::PhysicalNodeExposed),
                 );
             }
             drop(physical);
             roundtrip(&main_loop, &core).expect("remove test node");
             for _ in 0..32 {
-                assert_eq!(
-                    crate::audio_host::PipeWireFacade::verify_physical_nodes_hidden(
-                        &mut facade,
-                        &candidate,
-                    ),
-                    Ok(()),
-                );
+                assert_eq!(facade.verify_physical_nodes_hidden(&candidate), Ok(()));
             }
+            let physical = create_physical();
+            roundtrip(&main_loop, &core).expect("republish physical node");
+            assert_eq!(
+                facade.verify_physical_nodes_hidden(&candidate),
+                Err(crate::audio_host::LinuxAudioError::PhysicalNodeExposed),
+            );
+            drop(physical);
+            roundtrip(&main_loop, &core).expect("observe ownership checks");
+            assert_eq!(clients.get(), 1);
+            server.child.kill().expect("stop private server");
+            server.child.wait().expect("private server exited");
+            assert!(matches!(
+                facade.verify_physical_nodes_hidden(&candidate),
+                Err(crate::audio_host::LinuxAudioError::PipeWire(_))
+            ));
+            assert!(!facade.owns_connection());
         }
     }
 }
