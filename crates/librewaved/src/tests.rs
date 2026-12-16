@@ -332,6 +332,33 @@ fn inspect(daemon: &mut Daemon) -> DeviceSnapshot {
 }
 
 #[test]
+fn service_restarts_update_invocations_without_changing_availability() {
+    use librewave_platform_linux::{
+        HostAudioServices, HostServiceObservation, ServiceAvailability,
+    };
+
+    let mut daemon = harness(DesiredState::default(), wave3_config(), vec![], vec![]).daemon;
+    let initial = daemon.snapshot().clone();
+    for id in ["first", "second"] {
+        daemon.record_services(HostServiceObservation {
+            services: HostAudioServices {
+                pipewire: ServiceAvailability::Available,
+                wireplumber: ServiceAvailability::Available,
+            },
+            invocations: HostServiceInvocations { pipewire: None, wireplumber: Some(id.into()) },
+        });
+        assert_eq!(daemon.audio_invocations.wireplumber.as_deref(), Some(id));
+        assert_eq!(daemon.snapshot(), &initial);
+    }
+    daemon.record_services(librewave_platform_linux::failed_observation());
+    assert_eq!(daemon.snapshot().generation, initial.generation + 1);
+    assert_eq!(
+        daemon.snapshot().audio.wireplumber,
+        ServiceState::Unavailable { reason: librewave_core::ServiceFailureReason::ProbeFailed }
+    );
+}
+
+#[test]
 fn cli_discovers_devices_and_rejects_stale_edits_over_private_ipc() {
     let fixture = discovery_fixture();
     let socket = fixture.root.join("daemon.sock");
