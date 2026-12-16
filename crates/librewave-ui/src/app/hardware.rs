@@ -1,7 +1,9 @@
 use super::controls::{
     Tone, action_button, activate, caption, icon, icon_button, identified, tabular, tip,
 };
-use super::gesture::{LevelControl, LevelDescription, LevelStep, accessible_level, level_gesture};
+use super::gesture::{
+    LevelControl, LevelDescription, LevelDrag, LevelStep, Thumb, accessible_level, level_gesture,
+};
 use super::theme::{
     BODY, BODY_LINE, DANGER, FAINT, FOCUS, HEADING, HEADING_LINE, ICON, ICON_SMALL, INK, LINE,
     MONITOR, MUTED, RADIUS, RAISED, RAISED_HOVER, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, WARNING,
@@ -163,7 +165,7 @@ fn levels(
     (gain, headphone): (FixedPointValue, FixedPointValue),
     target: Target,
     slidable: bool,
-    gesture: Option<LevelControl>,
+    gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Div {
     div()
@@ -220,7 +222,7 @@ fn level_row(
     level: &Level,
     target: Target,
     slidable: bool,
-    gesture: Option<LevelControl>,
+    gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Div {
     let down = stepped(level.value, -128, level.minimum, level.maximum).map(level.control);
@@ -285,7 +287,7 @@ fn level_slider(
     ink: u32,
     target: Target,
     enabled: bool,
-    gesture: Option<LevelControl>,
+    gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
     let (minimum, maximum, control, key) = (level.minimum, level.maximum, level.control, level.key);
@@ -341,9 +343,10 @@ fn level_slider(
             level_gesture(
                 gesture_control,
                 enabled,
-                gesture == Some(gesture_control),
+                gesture,
+                Thumb { position: fraction, extent: px(THUMB) },
                 cx.weak_entity(),
-                std::rc::Rc::new(at),
+                at,
                 std::rc::Rc::clone(&step),
             )
             .absolute()
