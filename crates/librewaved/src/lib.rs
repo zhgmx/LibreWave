@@ -67,7 +67,7 @@ pub fn run(socket_path: impl Into<PathBuf>) -> std::io::Result<()> {
     let signals = librewave_platform_linux::shutdown::ShutdownSignals::install()?;
     let daemon = Daemon::new().map_err(std::io::Error::other)?;
     let daemon = std::cell::RefCell::new(daemon);
-    let serving = librewave_platform_linux::ipc::serve_with_tick(
+    let serving = librewave_platform_linux::ipc::serve_with_idle_deadline(
         &socket_path,
         |command| daemon.borrow_mut().handle(command, librewave_core::Origin::Client),
         || daemon.borrow_mut().control_tick(),
