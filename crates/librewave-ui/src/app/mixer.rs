@@ -6,6 +6,7 @@ use super::controls::{
 use super::gesture::{
     LevelControl, LevelDescription, LevelDrag, LevelStep, Thumb, accessible_level, level_gesture,
 };
+use super::panels::Panel;
 use super::scrollbar;
 use super::theme::{
     CAPTION, DANGER, FAINT, FOCUS, HEADING, HEADING_LINE, ICON_SMALL, INK, LINE, MONITOR, MUTED,
@@ -191,7 +192,7 @@ impl Shell {
                 }
             }));
         for (position, source) in snapshot.mixer.profile.sources.iter().enumerate() {
-            strips = strips.child(self.channel_strip(source, position, snapshot, cx));
+            strips = strips.child(self.channel_strip(source, position, cx));
         }
         let strips = strips.child(self.add_input(snapshot, cx));
         div()
@@ -262,10 +263,8 @@ impl Shell {
         &self,
         source: &MixerSourceSnapshot,
         position: usize,
-        snapshot: &Snapshot,
         cx: &mut Context<Self>,
     ) -> Div {
-        let generation = snapshot.mixer.generation();
         let id = source.controls.source();
         card()
             .drag_over::<ChannelDrag>(|style, _, _, _| style.bg(rgb(RAISED)))
@@ -288,7 +287,7 @@ impl Shell {
                         .absolute()
                         .top(px(STRIP_TOP + 40. + SPACE_SM))
                         .left(px(SPACE_SM))
-                        .child(self.channel_menu(snapshot, menu, cx)),
+                        .child(Panel::PickerAnchor(menu.source).view(cx)),
                 )
             })
             .child(super::meters::bar(
@@ -299,25 +298,32 @@ impl Shell {
                 INK,
                 self.meter_error.as_deref(),
             ))
+            .child(Panel::Faders(id).view(cx))
+    }
+
+    pub(super) fn channel_faders(
+        &self,
+        source: &MixerSourceSnapshot,
+        generation: MixerGeneration,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_MD))
+            .child(self.mix_header(source, cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(SPACE_MD))
-                    .child(self.mix_header(source, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .justify_center()
-                            .gap(px(SPACE_XS))
-                            .child(self.lane(source, MixTarget::Monitor, generation, cx))
-                            .child(scale())
-                            .child(self.lane(source, MixTarget::Stream, generation, cx)),
-                    ),
+                    .justify_center()
+                    .gap(px(SPACE_XS))
+                    .child(self.lane(source, MixTarget::Monitor, generation, cx))
+                    .child(scale())
+                    .child(self.lane(source, MixTarget::Stream, generation, cx)),
             )
     }
 

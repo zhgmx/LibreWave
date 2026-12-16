@@ -7,6 +7,7 @@ mod gesture;
 mod hardware;
 mod meters;
 mod mixer;
+mod panels;
 mod scrollbar;
 mod settings;
 mod stage;
@@ -723,7 +724,7 @@ impl Render for Shell {
             }
             self.settings_trigger_focus = Some(focus);
         }
-        self.frame(window.viewport_size(), cx)
+        panels::Panel::Frame.view(cx)
     }
 }
 
