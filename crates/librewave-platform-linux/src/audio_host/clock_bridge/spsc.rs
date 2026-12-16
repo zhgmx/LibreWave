@@ -80,15 +80,17 @@ impl<const CHANNELS: usize> Producer<CHANNELS> {
             .write_sequence
             .checked_add(frame_count)
             .ok_or(RingPushError::Sequence(RingSequenceError::Overflow))?;
-        let mut slot = self.shared.slot(self.write_sequence).map_err(RingPushError::Sequence)?;
-        for frame in samples.as_chunks::<CHANNELS>().0 {
-            // SAFETY: free-space admission prevents this sole producer from
-            // touching unread storage. The write sequence is not published
-            // until every sample in the block has been copied.
-            unsafe {
-                (*self.shared.frames[slot].get()).copy_from_slice(frame);
+        let segments =
+            self.shared.segments(self.write_sequence, frames).map_err(RingPushError::Sequence)?;
+        let mut remaining_frames = samples.as_chunks::<CHANNELS>().0;
+        for slots in segments {
+            let (source, rest) = remaining_frames.split_at(slots.len());
+            for (slot, frame) in slots.iter().zip(source) {
+                // SAFETY: capacity admission gives this producer exclusive access to both
+                // segments until commit publishes the completed block.
+                unsafe { *slot.get() = *frame };
             }
-            slot = self.shared.advance_slot(slot);
+            remaining_frames = rest;
         }
         let fill_after_commit = self
             .shared
@@ -149,14 +151,17 @@ impl<const CHANNELS: usize> Consumer<CHANNELS> {
         if frames > available {
             return Err(RingPeekError::Shortage { required: frames, available });
         }
-        let mut slot = self.shared.slot(self.read_sequence).map_err(RingPeekError::Sequence)?;
-        for frame in output.as_chunks_mut::<CHANNELS>().0 {
-            // SAFETY: the acquired write sequence proves that each copied
-            // slot is fully published. The consumer does not release any slot
-            // until commit publishes the advanced read sequence.
-            let source = unsafe { &*self.shared.frames[slot].get() };
-            frame.copy_from_slice(source);
-            slot = self.shared.advance_slot(slot);
+        let segments =
+            self.shared.segments(self.read_sequence, frames).map_err(RingPeekError::Sequence)?;
+        let mut remaining_frames = output.as_chunks_mut::<CHANNELS>().0;
+        for slots in segments {
+            let (destination, rest) = remaining_frames.split_at_mut(slots.len());
+            for (frame, slot) in destination.iter_mut().zip(slots) {
+                // SAFETY: both segments were published before the acquired write sequence.
+                // The producer cannot reuse either until the reader commits.
+                *frame = unsafe { *slot.get() };
+            }
+            remaining_frames = rest;
         }
         let frame_count = u64::try_from(frames)
             .map_err(|_| RingPeekError::Sequence(RingSequenceError::Conversion))?;
@@ -222,9 +227,11 @@ pub(super) fn channel<const CHANNELS: usize>(
     ))
 }
 
+type Slot<const CHANNELS: usize> = UnsafeCell<[f32; CHANNELS]>;
+
 #[derive(Debug)]
 struct Ring<const CHANNELS: usize> {
-    frames: Vec<UnsafeCell<[f32; CHANNELS]>>,
+    frames: Vec<Slot<CHANNELS>>,
     capacity_sequence: u64,
     published_write_sequence: AtomicU64,
     published_read_sequence: AtomicU64,
@@ -235,13 +242,16 @@ impl<const CHANNELS: usize> Ring<CHANNELS> {
         self.frames.len()
     }
 
-    fn advance_slot(&self, index: usize) -> usize {
-        if index + 1 == self.frames.len() { 0 } else { index + 1 }
-    }
-
-    fn slot(&self, sequence: u64) -> Result<usize, RingSequenceError> {
-        usize::try_from(sequence % self.capacity_sequence)
-            .map_err(|_| RingSequenceError::Conversion)
+    fn segments(
+        &self,
+        sequence: u64,
+        frames: usize,
+    ) -> Result<[&[Slot<CHANNELS>]; 2], RingSequenceError> {
+        let start = usize::try_from(sequence % self.capacity_sequence)
+            .map_err(|_| RingSequenceError::Conversion)?;
+        let (prefix, suffix) = self.frames.split_at(start);
+        let contiguous = frames.min(suffix.len());
+        Ok([&suffix[..contiguous], &prefix[..frames - contiguous]])
     }
 
     fn fill_frames(
@@ -312,6 +322,27 @@ mod tests {
         let mut wrapped = [0.0; 4];
         consumer.peek_exact(&mut wrapped).expect("wrapped peek");
         assert_eq!(wrapped, [3.0, 4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn stereo_blocks_wrap_at_different_read_and_write_offsets_without_allocating() {
+        let (mut producer, mut consumer, observer) = channel::<2>(5).expect("stereo ring");
+        producer
+            .prepare_push(&[1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0])
+            .expect("initial audio")
+            .commit();
+        consumer.peek_exact(&mut [0.0; 6]).expect("consume three frames").commit();
+        let mut output = [0.0; 10];
+        let ((), allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+            producer
+                .prepare_push(&[5.0, -5.0, 6.0, -6.0, 7.0, -7.0, 8.0, -8.0])
+                .expect("wrapped write")
+                .commit();
+            consumer.peek_exact(&mut output).expect("wrapped read").commit();
+        });
+        assert_eq!(allocations, 0);
+        assert_eq!(output, [4.0, -4.0, 5.0, -5.0, 6.0, -6.0, 7.0, -7.0, 8.0, -8.0]);
+        assert_eq!(observer.stable_fill_frames(), Ok(0));
     }
 
     #[test]
