@@ -1,7 +1,7 @@
 use librewave_core::{
     Application, ApplicationId, ApplicationMovement, ApplicationRoute, InputName, SourceId,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_STREAMS: usize = 128;
@@ -501,6 +501,32 @@ impl Router {
     }
 }
 
+const APP_ID: &str = "application.id";
+const APP_NAME: &str = "application.name";
+const BINARY: &str = "application.process.binary";
+const PORTAL_ID: &str = "pipewire.access.portal.app_id";
+pub(super) const DONT_MOVE: &str = "node.dont-move";
+
+pub(super) fn update_routing_properties(
+    entry: Entry<'_, u32, pw::properties::PropertiesBox>,
+    initial: Option<&pw::properties::PropertiesBox>,
+    details: Option<&pw::spa::utils::dict::DictRef>,
+) -> bool {
+    let mut changed = matches!(entry, Entry::Vacant(_));
+    let properties = entry.or_insert_with(|| initial.cloned().unwrap_or_default());
+    if let Some(details) = details {
+        for (key, value) in details.iter() {
+            if matches!(key, APP_ID | APP_NAME | BINARY | PORTAL_ID | DONT_MOVE)
+                && properties.dict().get(key) != Some(value)
+            {
+                properties.insert(key, value);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 pub(super) fn identity(
     node: &pw::spa::utils::dict::DictRef,
     client: Option<&pw::spa::utils::dict::DictRef>,
@@ -508,25 +534,23 @@ pub(super) fn identity(
     let named = |dict: &pw::spa::utils::dict::DictRef, key: &str| {
         dict.get(key).and_then(|s| InputName::try_new(s).ok())
     };
-    let id = named(node, "application.id")
+    let id = named(node, APP_ID)
         .map(ApplicationId::Desktop)
-        .or_else(|| named(node, "application.process.binary").map(ApplicationId::Executable))
+        .or_else(|| named(node, BINARY).map(ApplicationId::Executable))
         .or_else(|| {
             let client = client?;
-            named(client, "pipewire.access.portal.app_id")
-                .or_else(|| named(client, "application.id"))
+            named(client, PORTAL_ID)
+                .or_else(|| named(client, APP_ID))
                 .map(ApplicationId::Desktop)
-                .or_else(|| {
-                    named(client, "application.process.binary").map(ApplicationId::Executable)
-                })
+                .or_else(|| named(client, BINARY).map(ApplicationId::Executable))
         })?;
     let fallback = match id {
         ApplicationId::Desktop(v) | ApplicationId::Executable(v) => v,
     };
     Some((
         id,
-        named(node, "application.name")
-            .or_else(|| client.and_then(|client| named(client, "application.name")))
+        named(node, APP_NAME)
+            .or_else(|| client.and_then(|client| named(client, APP_NAME)))
             .unwrap_or(fallback),
     ))
 }

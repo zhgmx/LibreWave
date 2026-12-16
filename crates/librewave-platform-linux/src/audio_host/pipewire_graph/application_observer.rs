@@ -91,20 +91,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                     if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
                         return;
                     }
-                    let mut state = observed.borrow_mut();
-                    let RegistryState { node_properties, objects, .. } = &mut *state;
-                    let Some(node) = objects.get(&id) else {
-                        return;
-                    };
-                    let properties = node_properties
-                        .entry(id)
-                        .or_insert_with(|| node.props.clone().unwrap_or_default());
-                    if let Some(props) = info.props() {
-                        for (key, value) in props.iter() {
-                            properties.insert(key, value);
-                        }
-                    }
-                    state.router.changed();
+                    observed.borrow_mut().observe_node_properties(id, info.props());
                 })
                 .register();
             self.application_nodes.insert(id, (listener, node));
@@ -153,13 +140,13 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 .add_listener_local()
                 .info(move |info| {
                     let mut state = observed.borrow_mut();
-                    let properties = state.client_properties.entry(id).or_default();
-                    if let Some(props) = info.props() {
-                        for (key, value) in props.iter() {
-                            properties.insert(key, value);
-                        }
+                    if applications::update_routing_properties(
+                        state.client_properties.entry(id),
+                        None,
+                        info.props(),
+                    ) {
+                        state.router.changed();
                     }
-                    state.router.changed();
                 })
                 .register();
             self.application_clients.insert(id, (listener, client));
@@ -328,6 +315,21 @@ impl RegistryState {
         self.router.advance(&streams, &sinks, now)
     }
 
+    fn observe_node_properties(
+        &mut self,
+        id: u32,
+        details: Option<&pw::spa::utils::dict::DictRef>,
+    ) {
+        let Some(node) = self.objects.get(&id) else { return };
+        if applications::update_routing_properties(
+            self.node_properties.entry(id),
+            node.props.as_ref(),
+            details,
+        ) {
+            self.router.changed();
+        }
+    }
+
     pub(super) fn application_object_changed(&mut self, id: u32, kind: &ObjectType) {
         if *kind != ObjectType::Client
             || self.stream_nodes().any(|node| stream_client(self, node) == Some(id))
@@ -403,7 +405,7 @@ impl RegistryState {
                 serial,
                 identity,
                 name,
-                blocked: !matches!(properties.get("node.dont-move"), None | Some("false")),
+                blocked: !matches!(properties.get(applications::DONT_MOVE), None | Some("false")),
                 ports: Vec::new(),
                 links: Vec::new(),
             });
@@ -512,6 +514,36 @@ mod tests {
             },
         );
         state
+    }
+
+    #[test]
+    fn partial_player_updates_preserve_identity_and_apply_movement_protection() {
+        use librewave_core::SYSTEM_SOURCE_ID;
+        let plans = crate::audio_host::endpoint_plans(&[EndpointId::System]).expect("sink");
+        let mut state = playing_stream();
+        let revision = state.router.revision;
+        let update = properties! { "application.name" => "Radio", "node.dont-move" => "true" };
+        state.observe_node_properties(1, Some(update.as_ref()));
+        let (streams, _, sinks) = state.application_view(&plans);
+        let player = &Router::project(&streams, &sinks)[0];
+        assert_eq!(player.name.as_str(), "Radio");
+        assert!(player.move_blocked);
+
+        let allow = properties! { "node.dont-move" => "false" };
+        state.observe_node_properties(1, Some(allow.as_ref()));
+        let (streams, _, sinks) = state.application_view(&plans);
+        let now = Instant::now();
+        assert!(
+            state
+                .router
+                .begin(revision, player.id, SYSTEM_SOURCE_ID, &streams, &sinks, now)
+                .is_err()
+        );
+        let current = state.router.revision;
+        state
+            .router
+            .begin(current, player.id, SYSTEM_SOURCE_ID, &streams, &sinks, now)
+            .expect("the refreshed player can move after protection is lifted");
     }
 
     #[test]
