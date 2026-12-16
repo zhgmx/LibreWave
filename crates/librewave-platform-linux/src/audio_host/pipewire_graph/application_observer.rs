@@ -32,15 +32,12 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             if rules.is_empty() || self.checked_assignments_at == Some(state.router.revision) {
                 return;
             }
+            self.checked_assignments_at = Some(state.router.revision);
             if state.stream_observation().check().is_err() {
-                self.checked_assignments_at = Some(state.router.revision);
                 return;
             }
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
-            let writes = state.router.reconcile(rules, &streams, &sinks, Instant::now());
-            self.checked_assignments_at =
-                (!state.router.move_in_progress()).then_some(state.router.revision);
-            writes
+            state.router.reconcile(rules, &streams, &sinks, Instant::now())
         };
         self.write_targets(writes);
     }
@@ -300,6 +297,9 @@ impl RegistryState {
         endpoints: &[EndpointPlan],
         now: Instant,
     ) -> Vec<Write> {
+        if !self.router.move_due(now) {
+            return Vec::new();
+        }
         self.router.observe_streams(self.stream_observation(), now);
         let (streams, _, sinks) = self.application_view(endpoints);
         self.router.advance(&streams, &sinks, now)
@@ -493,6 +493,58 @@ mod tests {
             },
         );
         state
+    }
+
+    #[test]
+    fn pending_routes_wait_without_allocating_and_still_honor_links_and_timeouts() {
+        use librewave_core::{ApplicationRoute, SYSTEM_SOURCE_ID};
+        use std::time::Duration;
+        let plans = crate::audio_host::endpoint_plans(&[EndpointId::System]).expect("sink");
+        for linked in [false, true] {
+            let mut state = playing_stream();
+            let now = Instant::now();
+            let (streams, _, sinks) = state.application_view(&plans);
+            let writes = state
+                .router
+                .begin(
+                    state.router.revision,
+                    streams[0].identity,
+                    SYSTEM_SOURCE_ID,
+                    &streams,
+                    &sinks,
+                    now,
+                )
+                .expect("move");
+            state.router.update_target(1, writes[0].value.clone());
+            assert_eq!(state.advance_application_move(&plans, now), [] as [Write; 0]);
+            let (waiting, allocations) =
+                crate::audio_host::worker::tests::count_allocations(|| {
+                    state.advance_application_move(&plans, now + Duration::from_secs(1))
+                });
+            assert_eq!(waiting, [] as [Write; 0]);
+            assert_eq!(allocations, 0);
+            assert!(matches!(state.router.result, Some(ApplicationRoute::Pending { .. })));
+            if linked {
+                observe(
+                    &mut state,
+                    4,
+                    ObjectType::Link,
+                    &properties! {
+                        "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
+                    },
+                );
+                let writes =
+                    state.advance_application_move(&plans, now + Duration::from_millis(1500));
+                assert_eq!(writes, [] as [Write; 0]);
+                assert!(matches!(state.router.result, Some(ApplicationRoute::Verified { .. })));
+            } else {
+                let restore = state.advance_application_move(&plans, now + Duration::from_secs(2));
+                assert_eq!(restore, [Write { subject: 1, value: None }]);
+                assert!(matches!(state.router.result, Some(ApplicationRoute::Restoring { .. })));
+                state.advance_application_move(&plans, now + Duration::from_secs(5));
+                assert!(matches!(state.router.result, Some(ApplicationRoute::Failed { .. })));
+            }
+        }
     }
 
     #[test]

@@ -685,7 +685,11 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             if !state.router.move_in_progress() {
                 return;
             }
-            state.advance_application_move(&self.inner.endpoints, Instant::now())
+            let writes = state.advance_application_move(&self.inner.endpoints, Instant::now());
+            if !state.router.move_in_progress() {
+                self.checked_assignments_at = None;
+            }
+            writes
         };
         self.write_targets(writes);
     }
@@ -1714,6 +1718,11 @@ mod tests {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     graph.reconcile_assignments(&rules);
+                    let ((), allocations) =
+                        crate::audio_host::worker::tests::count_allocations(|| {
+                            graph.reconcile_assignments(&rules);
+                        });
+                    assert_eq!(allocations, 0, "pending assignment allocated");
                     graph.iterate(LOOP_ITERATION);
                     if matches!(graph.applications(), ApplicationSnapshot::Ready {
                         route: Some(ApplicationRoute::Verified { source, .. }), ..
