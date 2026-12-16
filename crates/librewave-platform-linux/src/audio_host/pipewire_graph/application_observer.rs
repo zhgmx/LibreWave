@@ -1,7 +1,7 @@
 use super::applications::{MetadataValue, Stream, StreamObservation, Write};
 use super::{
-    ActiveGraph, EndpointPlan, GraphProcessor, Instant, ObjectType, Rc, RegistryState, Router,
-    applications, pw,
+    ActiveGraph, EndpointPlan, GraphProcessor, Instant, ObjectType, ObservedNode, Rc,
+    RegistryState, Router, applications, pw,
 };
 use librewave_core::{
     ApplicationGeneration, ApplicationId, ApplicationSnapshot, EndpointId, SourceId,
@@ -63,17 +63,10 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             .inner
             .registry_state
             .borrow()
-            .objects
-            .values()
-            .filter(|o| {
-                o.type_ == ObjectType::Node
-                    && o.props
-                        .as_ref()
-                        .is_some_and(|p| p.get("media.class") == Some("Stream/Output/Audio"))
-            })
-            .filter(|o| !self.application_nodes.contains_key(&o.id))
+            .stream_nodes()
+            .map(|(id, _)| id)
+            .filter(|id| !self.application_nodes.contains_key(id))
             .take(applications::MAX_STREAMS.saturating_sub(self.application_nodes.len()))
-            .map(|o| o.id)
             .collect();
         for id in objects {
             let node = {
@@ -107,7 +100,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             let mut clients: Vec<u32> = self
                 .application_nodes
                 .keys()
-                .filter_map(|node| stream_client(&state, *node))
+                .filter_map(|id| state.nodes.get(id)?.client)
                 .filter(|client| {
                     state.objects.get(client).is_some_and(|o| o.type_ == ObjectType::Client)
                 })
@@ -300,9 +293,6 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         Ok(())
     }
 }
-fn stream_client(state: &RegistryState, node: u32) -> Option<u32> {
-    state.objects.get(&node)?.props.as_ref()?.get("client.id")?.parse().ok()
-}
 
 impl RegistryState {
     pub(super) fn advance_application_move(
@@ -332,7 +322,7 @@ impl RegistryState {
 
     pub(super) fn application_object_changed(&mut self, id: u32, kind: &ObjectType) {
         if *kind != ObjectType::Client
-            || self.stream_nodes().any(|node| stream_client(self, node) == Some(id))
+            || self.stream_nodes().any(|(_, node)| node.client == Some(id))
         {
             self.router.changed();
         }
@@ -341,11 +331,11 @@ impl RegistryState {
         }
     }
 
-    fn stream_nodes(&self) -> impl Iterator<Item = u32> + Clone {
-        self.node_classes
+    fn stream_nodes(&self) -> impl Iterator<Item = (u32, &ObservedNode)> + Clone {
+        self.nodes
             .iter()
-            .filter(|(_, class)| *class == "Stream/Output/Audio")
-            .map(|(&node, _)| node)
+            .filter(|(_, node)| node.media_class.as_deref() == Some("Stream/Output/Audio"))
+            .map(|(&id, node)| (id, node))
     }
 
     fn stream_observation(&self) -> StreamObservation {
@@ -353,9 +343,9 @@ impl RegistryState {
         if streams.clone().nth(applications::MAX_STREAMS).is_some() {
             return StreamObservation::OverLimit;
         }
-        if streams.any(|node| {
-            !self.node_properties.contains_key(&node)
-                || stream_client(self, node).is_some_and(|id| {
+        if streams.any(|(id, node)| {
+            !self.node_properties.contains_key(&id)
+                || node.client.is_some_and(|id| {
                     self.objects.get(&id).is_some_and(|o| o.type_ == ObjectType::Client)
                         && !self.client_properties.contains_key(&id)
                 })
@@ -371,28 +361,20 @@ impl RegistryState {
     ) -> (Vec<Stream>, usize, Vec<(SourceId, u32, u64)>) {
         let mut streams = Vec::new();
         let mut unidentified = 0;
-        for object in self
-            .objects
-            .values()
-            .filter(|o| self.node_classes.get(&o.id).is_some_and(|v| v == "Stream/Output/Audio"))
-        {
-            let Some(properties) = self.node_properties.get(&object.id) else {
+        for (id, node) in self.stream_nodes() {
+            let Some(properties) = self.node_properties.get(&id) else {
                 unidentified += 1;
                 continue;
             };
-            let client = stream_client(self, object.id)
+            let client = node
+                .client
                 .and_then(|client| self.client_properties.get(&client))
                 .map(AsRef::as_ref);
             let Some((identity, name)) = applications::identity(properties.as_ref(), client) else {
                 unidentified += 1;
                 continue;
             };
-            let Some(serial) = object
-                .props
-                .as_ref()
-                .and_then(|p| p.get("object.serial"))
-                .and_then(|v| v.parse().ok())
-            else {
+            let Some(serial) = node.serial else {
                 unidentified += 1;
                 continue;
             };
@@ -401,7 +383,7 @@ impl RegistryState {
                 continue;
             }
             streams.push(Stream {
-                node: object.id,
+                node: id,
                 serial,
                 identity,
                 name,
@@ -420,8 +402,7 @@ impl RegistryState {
                     _ => return None,
                 };
                 let id = *self.node_names.get(&p.node_name)?;
-                let serial =
-                    self.objects.get(&id)?.props.as_ref()?.get("object.serial")?.parse().ok()?;
+                let serial = self.nodes.get(&id)?.serial?;
                 if self
                     .owned_application_sinks
                     .as_ref()
