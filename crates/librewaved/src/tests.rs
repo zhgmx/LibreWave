@@ -197,6 +197,8 @@ struct FakeLevels {
     lockable: Rc<Cell<bool>>,
     held: Rc<Cell<usize>>,
     saved: Rc<RefCell<SavedLevels>>,
+    saves: Rc<Cell<usize>>,
+    fail_next_save: Rc<Cell<bool>>,
 }
 
 struct HeldLock(Rc<Cell<usize>>);
@@ -227,6 +229,10 @@ impl LevelStore for FakeLevels {
     }
 
     fn save(&mut self, levels: &SavedLevels) -> Result<(), PersistenceError> {
+        self.saves.set(self.saves.get() + 1);
+        if self.fail_next_save.replace(false) {
+            return Err(PersistenceError::SaveBeforeRename(std::io::Error::other("disk full")));
+        }
         *self.saved.borrow_mut() = levels.clone();
         Ok(())
     }
@@ -308,6 +314,8 @@ fn harness(
         lockable: Rc::new(Cell::new(true)),
         held: Rc::new(Cell::new(0)),
         saved: Rc::new(RefCell::new(SavedLevels::default())),
+        saves: Rc::new(Cell::new(0)),
+        fail_next_save: Rc::new(Cell::new(false)),
     };
     daemon.level_host = Box::new(levels.clone());
     daemon.level_store = Box::new(levels.clone());
@@ -1075,6 +1083,51 @@ const SECOND_CONNECTION: &str = "0f3a6c1e-2b4d-4e5f-8a9b-0c1d2e3f4a5b/001/019";
 
 fn saved_levels(h: &Harness) -> Option<DeviceLevels> {
     h.levels.saved.borrow().get("1-8.3").cloned()
+}
+
+#[test]
+fn failed_level_save_retries_the_latest_value_after_unplug() {
+    for mute in [false, true] {
+        let mut h = harness(DesiredState::default(), wave3_config(), vec![], vec![]);
+        h.levels.fail_next_save.set(true);
+        h.daemon.observe_controls(Instant::now());
+        assert_eq!(saved_levels(&h), None);
+
+        let mut latest = wave3_config();
+        if mute {
+            latest.input_mute = true;
+            h.refreshes.borrow_mut().push_back(ConnectionRefreshOutcome::Changed(latest.clone()));
+        }
+        observe_again(&mut h);
+        assert_eq!(h.levels.saves.get(), 1);
+        fs::remove_file(h.daemon.paths.usb_devices.join("1-8.3")).expect("unplug");
+        h.daemon.handle(Command::Refresh, Origin::Client).expect("refresh");
+        h.daemon.observe_controls(Instant::now() + Duration::from_secs(6));
+        h.daemon.observe_controls(Instant::now() + Duration::from_secs(12));
+
+        assert_eq!(
+            saved_levels(&h),
+            Some(DeviceLevels::read(Some(FIRST_CONNECTION.into()), &latest))
+        );
+        assert_eq!(h.levels.saves.get(), 2);
+        assert_eq!(*h.calls.borrow(), []);
+    }
+}
+
+#[test]
+fn shutdown_retries_only_unsaved_levels() {
+    for failed in [false, true] {
+        let mut h = harness(DesiredState::default(), wave3_config(), vec![], vec![]);
+        h.levels.fail_next_save.set(failed);
+        h.daemon.observe_controls(Instant::now());
+        h.daemon.quiesce_for_shutdown().expect("shutdown");
+        assert_eq!(h.levels.saves.get(), if failed { 2 } else { 1 });
+        assert_eq!(
+            saved_levels(&h),
+            Some(DeviceLevels::read(Some(FIRST_CONNECTION.into()), &wave3_config()))
+        );
+        assert_eq!(*h.calls.borrow(), []);
+    }
 }
 
 #[test]

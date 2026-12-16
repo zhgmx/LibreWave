@@ -60,6 +60,7 @@ pub struct Daemon {
     next_defaults_recovery: Instant,
     control_reads: BTreeMap<DeviceId, Instant>,
     levels: SavedLevels,
+    level_save_retry: Option<Instant>,
     level_store: Box<dyn LevelStore>,
     level_host: Box<dyn LevelHost>,
 }
@@ -167,6 +168,7 @@ impl Daemon {
             next_defaults_recovery: Instant::now(),
             control_reads: BTreeMap::new(),
             levels: SavedLevels::default(),
+            level_save_retry: None,
             level_store: Box::new(MemoryLevelStore::default()),
             level_host: Box::new(NoLevelHost),
             audio_endpoints: Box::new(librewave_platform_linux::desktop_defaults::audio_endpoints),
@@ -207,6 +209,7 @@ impl Daemon {
             next_defaults_recovery: Instant::now(),
             control_reads: BTreeMap::new(),
             levels: SavedLevels::default(),
+            level_save_retry: None,
             level_store: Box::new(MemoryLevelStore::default()),
             level_host: Box::new(NoLevelHost),
         }
@@ -314,10 +317,11 @@ impl Daemon {
     pub(crate) fn quiesce_for_shutdown(&mut self) -> std::io::Result<()> {
         // A service restart must keep accepted intent on disk. Release only
         // the current process's resources, using the normal teardown order.
-        self.audio
-            .as_mut()
-            .map_or(Ok(()), AudioSupervisor::stop)
-            .map_err(|()| std::io::Error::other("audio cleanup failed during daemon shutdown"))
+        let stopped = self.audio.as_mut().map_or(Ok(()), AudioSupervisor::stop);
+        if self.level_save_retry.is_some() {
+            self.save_levels();
+        }
+        stopped.map_err(|()| std::io::Error::other("audio cleanup failed during daemon shutdown"))
     }
 
     fn save_audio_session(&mut self, session: AudioSession) -> Result<(), IpcError> {
@@ -1454,12 +1458,20 @@ impl Daemon {
         if self.levels.get(&owned.topology) == Some(&levels) {
             return;
         }
-        let mut next = self.levels.clone();
-        next.set(owned.topology.clone(), levels);
-        if let Err(error) = self.level_store.save(&next) {
-            eprintln!("librewaved: the device levels are not saved: {error}");
+        self.levels.set(owned.topology.clone(), levels);
+        if self.level_save_retry.is_none() {
+            self.save_levels();
         }
-        self.levels = next;
+    }
+
+    fn save_levels(&mut self) {
+        self.level_save_retry = match self.level_store.save(&self.levels) {
+            Ok(()) => None,
+            Err(error) => {
+                eprintln!("librewaved: the device levels are not saved: {error}");
+                Some(Instant::now() + Duration::from_secs(5))
+            }
+        };
     }
 
     fn device(&self, id: DeviceId) -> Result<DeviceSnapshot, IpcError> {

@@ -18,6 +18,9 @@ impl Daemon {
     }
 
     pub(super) fn observe_controls(&mut self, now: Instant) {
+        if self.level_save_retry.is_some_and(|retry| now >= retry) {
+            self.save_levels();
+        }
         self.control_reads.retain(|id, _| self.candidates.contains_key(id));
         let due: Option<DeviceId> = self
             .candidates
