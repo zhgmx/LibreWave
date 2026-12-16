@@ -441,9 +441,13 @@ impl ComposedAudioHost {
         }
     }
 
-    fn graph_step(&mut self, phase: &'static str) -> Result<BridgeState, LinuxAudioError> {
+    fn graph_step(
+        &mut self,
+        phase: &'static str,
+        timeout: Duration,
+    ) -> Result<BridgeState, LinuxAudioError> {
         let graph = self.graph.as_mut().ok_or_else(|| attempt_error(phase, "graph is absent"))?;
-        graph.iterate(POLL_INTERVAL);
+        graph.iterate(timeout);
         if let Some(reason) = graph.fault_reason() {
             let reason = self
                 .graph_fault_reader
@@ -503,7 +507,7 @@ impl ComposedAudioHost {
     ) -> Result<(), LinuxAudioError> {
         let deadline = Instant::now() + self.policy.startup_timeout;
         loop {
-            let state = self.graph_step(phase)?;
+            let state = self.graph_step(phase, POLL_INTERVAL)?;
             if ready(state) {
                 return Ok(());
             }
@@ -520,7 +524,7 @@ impl ComposedAudioHost {
         if let Some(graph) = self.graph.as_mut() {
             graph.reconcile_assignments(&self.profile.assignments);
         }
-        let state = self.graph_step("progress")?;
+        let state = self.graph_step("progress", Duration::ZERO)?;
         if state != BridgeState::Active {
             return Err(attempt_error("progress", format!("attempt is in {state:?}")));
         }
@@ -808,7 +812,7 @@ impl AudioHost for ComposedAudioHost {
                 .as_ref()
                 .is_none_or(|worker| worker.phase() != WorkerPhase::PrimedParked)
         {
-            self.graph_step("worker parking")?;
+            self.graph_step("worker parking", POLL_INTERVAL)?;
             if Instant::now() >= deadline {
                 return Err(attempt_error("worker parking", "workers did not park"));
             }
@@ -823,7 +827,7 @@ impl AudioHost for ComposedAudioHost {
             match result {
                 Ok(()) => break,
                 Err(BridgeError::ActivationNotQuiescent { .. }) if Instant::now() < deadline => {
-                    self.graph_step("bridge activation")?;
+                    self.graph_step("bridge activation", POLL_INTERVAL)?;
                 }
                 Err(error) => return Err(attempt_error("bridge activation", error)),
             }
@@ -1209,6 +1213,18 @@ pub(in crate::audio_host) mod tests {
         )
     }
 
+    fn next_meters(host: &mut ComposedAudioHost) -> librewave_engine::BlockMeters {
+        let deadline = Instant::now() + host.policy.progress_timeout;
+        loop {
+            host.poll().expect("live graph progress");
+            if let Some(meters) = host.take_meters() {
+                return meters;
+            }
+            assert!(Instant::now() < deadline, "no new processed block");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
     pub(in crate::audio_host) fn private_composed_attempt(remote: &str) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut policy =
@@ -1227,9 +1243,8 @@ pub(in crate::audio_host) mod tests {
         let result = lifecycle.start(&mut host, Some(&candidate()), &mut admit(&calls));
         assert!(result.is_ok(), "private composition startup failed: {result:?}");
         assert_eq!(lifecycle.state(), crate::audio_lifecycle::LifecycleState::Ready);
-        for _ in 0..8 {
-            host.poll().expect("composed attempt progress");
-        }
+        let _ = host.take_meters();
+        assert_eq!(next_meters(&mut host).sources().len(), 2);
         assert_eq!(host.resource_state().published_endpoints, DELIBERATE_ENDPOINTS);
         assert!(calls.lock().expect("calls").contains(&"start playback"));
         let next = host
@@ -1240,20 +1255,14 @@ pub(in crate::audio_host) mod tests {
         host.cancel_profile().expect("cancel with running workers");
         host.prepare_profile(&next).expect("prepare again");
         host.commit_profile().expect("commit with running workers");
-        for _ in 0..8 {
-            host.poll().expect("live input progress");
-        }
         assert_eq!(host.resource_state().published_endpoints.len(), 5);
-        let meters = host.take_meters().expect("processed meters after add");
+        let meters = next_meters(&mut host);
         assert_eq!(meters.sources().len(), 3);
         assert!(meters.source(librewave_core::SourceId::new(3)).is_some());
         let removed = next.without_input(librewave_core::SourceId::new(3)).expect("remove");
         host.prepare_profile(&removed).expect("prepare remove");
         host.commit_profile().expect("commit remove");
-        for _ in 0..8 {
-            host.poll().expect("removed input progress");
-        }
-        let meters = host.take_meters().expect("processed meters after remove");
+        let meters = next_meters(&mut host);
         assert_eq!(meters.sources().len(), 2);
         assert!(meters.source(librewave_core::SourceId::new(3)).is_none());
         assert_eq!(
@@ -1268,9 +1277,8 @@ pub(in crate::audio_host) mod tests {
         lifecycle
             .recover_after_host_restart(&mut host, Some(&candidate()), &mut admit(&calls))
             .expect("rebuild composed attempt after host restart");
-        for _ in 0..8 {
-            host.poll().expect("recovered composition progress");
-        }
+        let _ = host.take_meters();
+        assert_eq!(next_meters(&mut host).sources().len(), 2);
         let recorded = calls.lock().expect("calls");
         assert_eq!(recorded.iter().filter(|call| **call == "start capture").count(), 2);
         assert_eq!(recorded.iter().filter(|call| **call == "start playback").count(), 2);
