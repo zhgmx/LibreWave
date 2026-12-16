@@ -1278,8 +1278,7 @@ fn saved_levels_wait_for_the_alsa_lock() {
     assert_eq!(h.levels.held.get(), 1);
 }
 
-#[test]
-fn a_level_written_while_the_restore_waits_replaces_the_saved_one() {
+fn change_level_before_alsa_lock() -> (Harness, Wave3ConfigSnapshot) {
     let alsa = wave3_config();
     let mut before = alsa.clone();
     before.headphone_volume.raw = -1536;
@@ -1299,6 +1298,29 @@ fn a_level_written_while_the_restore_waits_replaces_the_saved_one() {
             librewave_core::Origin::Client,
         )
         .expect("write the headphone level");
+    assert_eq!(saved_levels(&h), Some(DeviceLevels::read(Some(FIRST_CONNECTION.into()), &chosen)));
+    (h, chosen)
+}
+
+#[test]
+fn read_failure_after_a_level_edit_cannot_reapply_the_previous_volume() {
+    let (mut h, chosen) = change_level_before_alsa_lock();
+    h.levels.lockable.set(true);
+    h.refreshes.borrow_mut().extend([
+        ConnectionRefreshOutcome::Unchanged(chosen.clone()),
+        ConnectionRefreshOutcome::Failed(AdmissionError::TimedOut),
+        ConnectionRefreshOutcome::Changed(chosen.clone()),
+    ]);
+    let failure = h.daemon.handle(Command::CheckAudioAccess, Origin::Client).expect_err("timeout");
+    assert_eq!(failure.kind, IpcErrorKind::AudioAccess { error: AdmissionError::TimedOut });
+    h.daemon.handle(Command::CheckAudioAccess, Origin::Client).expect("fresh admission");
+    assert_eq!(*h.calls.borrow(), [Wave3Control::HeadphoneLevel(chosen.headphone_volume)]);
+    assert_eq!(saved_levels(&h), Some(DeviceLevels::read(Some(SECOND_CONNECTION.into()), &chosen)));
+}
+
+#[test]
+fn a_level_written_while_the_restore_waits_replaces_the_saved_one() {
+    let (mut h, chosen) = change_level_before_alsa_lock();
     h.levels.lockable.set(true);
     observe_again(&mut h);
     assert_eq!(
@@ -2571,6 +2593,38 @@ fn audio_access_acquires_the_first_observation_without_restoring_hardware() {
     assert!(h.calls.borrow().is_empty());
     assert_eq!(*h.saves.borrow(), 0);
     assert_eq!(*h.store_state.borrow(), desired);
+}
+
+#[test]
+fn audio_access_rejects_a_failed_read_after_taking_the_level_lock() {
+    for already_observed in [false, true] {
+        let config = wave3_config();
+        let mut h = harness(DesiredState::default(), config.clone(), vec![], vec![]);
+        h.daemon
+            .levels
+            .set("1-8.3".into(), DeviceLevels::read(Some(SECOND_CONNECTION.into()), &config));
+        if already_observed {
+            h.levels.lockable.set(false);
+            h.daemon.observe_controls(Instant::now());
+            h.levels.lockable.set(true);
+            h.refreshes.borrow_mut().push_back(ConnectionRefreshOutcome::Unchanged(config));
+        }
+        h.refreshes
+            .borrow_mut()
+            .push_back(ConnectionRefreshOutcome::Failed(AdmissionError::TimedOut));
+
+        let failure = h
+            .daemon
+            .handle(Command::CheckAudioAccess, Origin::Client)
+            .expect_err("post-lock read failed");
+        assert_eq!(failure.kind, IpcErrorKind::AudioAccess { error: AdmissionError::TimedOut });
+        assert_eq!(h.levels.held.get(), 0);
+        assert_eq!(h.daemon.snapshot().devices[0].admission.config(), None);
+        h.daemon.handle(Command::CheckAudioAccess, Origin::Client).expect("fresh admission");
+        assert_eq!(*h.connections.borrow(), 2);
+        assert_eq!(h.levels.held.get(), 1);
+        assert_eq!(*h.calls.borrow(), []);
+    }
 }
 
 #[test]

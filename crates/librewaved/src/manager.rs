@@ -82,7 +82,7 @@ struct OwnedConnection {
 enum RestoreResult {
     Ready(Wave3ConfigSnapshot),
     Locked { config: Option<Wave3ConfigSnapshot>, reason: DeviceWriteLockReason },
-    Disconnected,
+    Failed(AdmissionError),
 }
 
 #[derive(Clone, Copy)]
@@ -790,20 +790,7 @@ impl Daemon {
         let topology = candidate.topology.as_str().to_owned();
         let mut connection = match (self.connector)(&candidate) {
             Ok(connection) => connection,
-            Err(error) => {
-                let connection_state = if error == AdmissionError::Disconnected {
-                    DeviceConnection::Disconnected
-                } else {
-                    DeviceConnection::Connected
-                };
-                self.update_admission(
-                    id,
-                    connection_state,
-                    DeviceAdmissionSnapshot::Failed { error },
-                    origin,
-                )?;
-                return Ok(());
-            }
+            Err(error) => return self.fail_admission(id, error, origin),
         };
         let api = connection.api();
         let observed = connection.observed().map_err(internal_error)?;
@@ -839,19 +826,10 @@ impl Daemon {
             }
             restore => restore,
         };
-        if matches!(restore, RestoreResult::Disconnected) {
-            self.update_admission(
-                id,
-                DeviceConnection::Disconnected,
-                DeviceAdmissionSnapshot::Failed { error: AdmissionError::Disconnected },
-                origin,
-            )?;
-            return Ok(());
-        }
         let (config, locked) = match restore {
             RestoreResult::Ready(config) => (Some(config), None),
             RestoreResult::Locked { config, reason } => (config, Some(reason)),
-            RestoreResult::Disconnected => unreachable!("handled above"),
+            RestoreResult::Failed(error) => return self.fail_admission(id, error, origin),
         };
         owned.locked = locked;
         let generation = self.next_device_generation(&owned.topology)?;
@@ -895,10 +873,7 @@ impl Daemon {
             match owned.connection.refresh() {
                 ConnectionRefreshOutcome::Changed(config)
                 | ConnectionRefreshOutcome::Unchanged(config) => observed = config,
-                ConnectionRefreshOutcome::Failed(AdmissionError::Disconnected) => {
-                    return RestoreResult::Disconnected;
-                }
-                ConnectionRefreshOutcome::Failed(_) => return RestoreResult::Ready(observed),
+                ConnectionRefreshOutcome::Failed(error) => return RestoreResult::Failed(error),
             }
         }
         let Some(due) = owned.levels_due.take() else {
@@ -940,8 +915,8 @@ impl Daemon {
                     outcome = ConnectionRefreshOutcome::Changed(settled);
                 }
                 RestoreResult::Ready(_) => {}
-                RestoreResult::Disconnected => {
-                    outcome = ConnectionRefreshOutcome::Failed(AdmissionError::Disconnected);
+                RestoreResult::Failed(error) => {
+                    outcome = ConnectionRefreshOutcome::Failed(error);
                 }
                 RestoreResult::Locked { config, reason } => {
                     return self.lock_connection(
@@ -994,20 +969,24 @@ impl Daemon {
                 )
             }
             ConnectionRefreshOutcome::Failed(error) => {
-                self.connections.remove(&id);
-                let connection = if error == AdmissionError::Disconnected {
-                    DeviceConnection::Disconnected
-                } else {
-                    DeviceConnection::Connected
-                };
-                self.update_admission(
-                    id,
-                    connection,
-                    DeviceAdmissionSnapshot::Failed { error },
-                    librewave_core::Origin::Device,
-                )
+                self.fail_admission(id, error, librewave_core::Origin::Device)
             }
         }
+    }
+
+    fn fail_admission(
+        &mut self,
+        id: DeviceId,
+        error: AdmissionError,
+        origin: librewave_core::Origin,
+    ) -> Result<(), IpcError> {
+        self.connections.remove(&id);
+        let connection = if error == AdmissionError::Disconnected {
+            DeviceConnection::Disconnected
+        } else {
+            DeviceConnection::Connected
+        };
+        self.update_admission(id, connection, DeviceAdmissionSnapshot::Failed { error }, origin)
     }
 
     fn refresh_retained_connections(&mut self) -> Result<(), IpcError> {
@@ -1411,7 +1390,7 @@ impl Daemon {
                 config: Some(current),
                 reason: DeviceWriteLockReason::RestoreFailed,
             },
-            ConnectionOutcome::Disconnected => RestoreResult::Disconnected,
+            ConnectionOutcome::Disconnected => RestoreResult::Failed(AdmissionError::Disconnected),
             ConnectionOutcome::Invalid(_) => RestoreResult::Locked {
                 config: Some(observed),
                 reason: DeviceWriteLockReason::RestoreFailed,
@@ -1439,7 +1418,7 @@ impl Daemon {
         let Some(owned) = self.connections.get(&id) else {
             return;
         };
-        if owned.locked.is_some() || owned.levels_due.is_some() {
+        if owned.locked.is_some() {
             return;
         }
         let Ok(DeviceSnapshot {
@@ -1454,7 +1433,10 @@ impl Daemon {
         else {
             return;
         };
-        let levels = DeviceLevels::read(owned.connection_id.clone(), &config);
+        let levels = owned
+            .levels_due
+            .clone()
+            .unwrap_or_else(|| DeviceLevels::read(owned.connection_id.clone(), &config));
         if self.levels.get(&owned.topology) == Some(&levels) {
             return;
         }
