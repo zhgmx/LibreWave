@@ -360,10 +360,7 @@ impl ComposedAudioHost {
     }
     pub fn take_meters(&mut self) -> Option<librewave_engine::BlockMeters> {
         self.meters.as_mut().and_then(MeterReader::try_take).map(|mut meters| {
-            let pairs = self.layout.pairs();
-            meters.map_sources(|slot| {
-                pairs.iter().find(|(_, internal)| *internal == slot).map(|(external, _)| *external)
-            });
+            meters.map_sources(|slot| self.layout.source(slot));
             meters
         })
     }
@@ -580,10 +577,10 @@ impl ComposedAudioHost {
             .control
             .as_mut()
             .ok_or_else(|| attempt_error("profile", "bridge control is absent"))?;
-        let dsp = layout.profile(profile);
+        let dsp = layout.controls(profile);
         let deadline = Instant::now() + CONTROL_HANDOFF_TIMEOUT;
         let controls = loop {
-            match control.try_prepare_profile(&dsp) {
+            match control.try_prepare_controls(&dsp, profile.outputs) {
                 Ok(prepared) => break prepared,
                 Err(BridgeControlError::Stage(librewave_engine::StageError::Full))
                     if control.state() == BridgeState::Active && Instant::now() < deadline =>
@@ -686,10 +683,12 @@ impl AudioHost for ComposedAudioHost {
         admission: crate::audio_lifecycle::AudioAdmission<'_>,
     ) -> Result<CaptureConsumption, Self::Error> {
         let candidate = admission.candidate();
-        let parts = ClockBridgeParts::new(
+        self.profile.validate().map_err(|error| attempt_error("profile", error))?;
+        let parts = ClockBridgeParts::with_controls(
             self.policy.physical,
-            &self.layout.profile(&self.profile),
-            self.policy.bridge,
+            &self.layout.controls(&self.profile),
+            self.profile.outputs,
+            &self.policy.bridge,
         )
         .map_err(|error| attempt_error("bridge construction", error))?;
         let selected = self.alsa.select(candidate)?;

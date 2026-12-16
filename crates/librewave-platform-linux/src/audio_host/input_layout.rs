@@ -1,15 +1,16 @@
 use librewave_core::{
-    FaderGain, InputName, MixRoute, MixerProfile, SourceControls, SourceId, SourceRole,
+    FaderGain, MAX_MIXER_SOURCES, MICROPHONE_SOURCE_ID, MixRoute, MixerProfile, SYSTEM_SOURCE_ID,
+    SourceControls, SourceId, SourceRole,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct InputLayout {
-    slots: [Option<SourceId>; 10],
+    slots: [Option<SourceId>; MAX_MIXER_SOURCES - 2],
 }
 
 impl InputLayout {
     pub(super) fn new(profile: &MixerProfile) -> Self {
-        Self { slots: [None; 10] }.updated(profile)
+        Self { slots: [None; MAX_MIXER_SOURCES - 2] }.updated(profile)
     }
 
     pub(super) fn updated(&self, profile: &MixerProfile) -> Self {
@@ -31,7 +32,7 @@ impl InputLayout {
     }
 
     pub(super) fn slot(&self, source: SourceId) -> Option<SourceId> {
-        if source.get() <= 2 {
+        if matches!(source, MICROPHONE_SOURCE_ID | SYSTEM_SOURCE_ID) {
             return Some(source);
         }
         self.slots
@@ -47,44 +48,32 @@ impl InputLayout {
             .fold(1, |mask, (i, source)| mask | if source.is_some() { 1 << (i + 1) } else { 0 })
     }
 
-    pub(super) fn pairs(&self) -> Vec<(SourceId, SourceId)> {
-        [(SourceId::new(1), SourceId::new(1)), (SourceId::new(2), SourceId::new(2))]
-            .into_iter()
-            .chain(self.slots.iter().enumerate().filter_map(|(i, source)| {
-                source.map(|source| {
-                    (source, SourceId::new(u16::try_from(i).expect("bounded slot") + 3))
-                })
-            }))
-            .collect()
+    pub(super) fn source(&self, slot: SourceId) -> Option<SourceId> {
+        match slot {
+            MICROPHONE_SOURCE_ID | SYSTEM_SOURCE_ID => Some(slot),
+            _ => *self.slots.get(usize::from(slot.get()).checked_sub(3)?)?,
+        }
     }
 
-    pub(super) fn profile(&self, profile: &MixerProfile) -> MixerProfile {
-        let mut dsp = MixerProfile::default();
-        for _ in 0..10 {
-            dsp = dsp
-                .with_input(InputName::try_new("Reserved").expect("constant name"))
-                .expect("fixed slot capacity");
-        }
+    pub(super) fn controls(&self, profile: &MixerProfile) -> [SourceControls; MAX_MIXER_SOURCES] {
         let muted = MixRoute::new(false, FaderGain::UNITY);
-        let pairs = self.pairs();
-        for input in &mut dsp.sources {
-            let slot = input.controls.source();
-            input.controls = pairs
-                .iter()
-                .find(|(_, candidate)| *candidate == slot)
-                .and_then(|(source, _)| profile.source(*source))
-                .map_or(SourceControls::new(slot, muted, muted), |source| {
+        std::array::from_fn(|index| {
+            let slot = SourceId::new(u16::try_from(index + 1).expect("bounded slot"));
+            self.source(slot).and_then(|source| profile.source(source)).map_or(
+                SourceControls::new(slot, muted, muted),
+                |source| {
                     SourceControls::new(slot, source.controls.monitor(), source.controls.stream())
-                });
-        }
-        dsp.outputs = profile.outputs;
-        dsp
+                },
+            )
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use librewave_core::{InputName, MixTarget};
+
     #[test]
     fn edits_preserve_unaffected_slots_and_mute_vacant_slots() {
         let original = MixerProfile::first_run(&[]);
@@ -94,9 +83,26 @@ mod tests {
         let updated = layout.updated(&next);
         assert_eq!(updated.slot(SourceId::new(4)), layout.slot(SourceId::new(4)));
         assert_eq!(updated.slot(SourceId::new(7)), Some(SourceId::new(3)));
-        let dsp = layout.updated(&removed).profile(&removed);
-        assert_eq!(dsp.sources.len(), 12);
-        assert!(!dsp.source(SourceId::new(3)).expect("reserved").controls.monitor().enabled());
-        dsp.validate().expect("valid DSP profile");
+        let vacant = layout.updated(&removed);
+        let dsp = vacant.controls(&removed);
+        assert_eq!(dsp.len(), 12);
+        assert_eq!(vacant.source(SourceId::new(3)), None);
+        assert!(!dsp[2].monitor().enabled());
+        assert!(!dsp[2].stream().enabled());
+
+        let monitor = MixRoute::new(false, FaderGain::from_decibels(-6.0).expect("gain"));
+        let next = next.with_route(SourceId::new(7), MixTarget::Monitor, monitor).expect("route");
+        let (dsp, allocations) =
+            crate::audio_host::worker::tests::count_allocations(|| updated.controls(&next));
+        assert_eq!(allocations, 0);
+        assert_eq!(updated.source(SourceId::new(3)), Some(SourceId::new(7)));
+        assert_eq!(
+            dsp[2],
+            SourceControls::new(SourceId::new(3), monitor, MixRoute::new(true, FaderGain::UNITY))
+        );
+        for id in [MICROPHONE_SOURCE_ID, SYSTEM_SOURCE_ID, SourceId::new(4)] {
+            assert_eq!(updated.source(id), Some(id));
+            assert_eq!(dsp[usize::from(id.get() - 1)], next.source(id).expect("existing").controls);
+        }
     }
 }
