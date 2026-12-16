@@ -1,4 +1,4 @@
-use super::applications::{MetadataValue, Stream, Write};
+use super::applications::{MetadataValue, Stream, StreamObservation, Write};
 use super::{
     ActiveGraph, EndpointPlan, GraphProcessor, Instant, ObjectType, Rc, RegistryState, Router,
     applications, pw,
@@ -15,7 +15,11 @@ pub(super) struct MetadataBinding {
 }
 
 impl<P: GraphProcessor> ActiveGraph<P> {
-    pub(in crate::audio_host) fn assignments_changed(&mut self) {
+    pub(in crate::audio_host) fn assignments_changed(
+        &mut self,
+        rules: &[librewave_core::ApplicationAssignment],
+    ) {
+        self.inner.registry_state.borrow_mut().router.retain_assignments(rules);
         self.checked_assignments_at = None;
     }
 
@@ -25,9 +29,11 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     ) {
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
-            if self.checked_assignments_at == Some(state.router.revision)
-                || (rules.is_empty() && !state.router.has_remembered_assignments())
-            {
+            if rules.is_empty() || self.checked_assignments_at == Some(state.router.revision) {
+                return;
+            }
+            if state.stream_observation().check().is_err() {
+                self.checked_assignments_at = Some(state.router.revision);
                 return;
             }
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
@@ -65,13 +71,11 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                         .as_ref()
                         .is_some_and(|p| p.get("media.class") == Some("Stream/Output/Audio"))
             })
-            .take(applications::MAX_STREAMS)
+            .filter(|o| !self.application_nodes.contains_key(&o.id))
+            .take(applications::MAX_STREAMS.saturating_sub(self.application_nodes.len()))
             .map(|o| o.id)
             .collect();
         for id in objects {
-            if self.application_nodes.contains_key(&id) {
-                continue;
-            }
             let node = {
                 let state = self.inner.registry_state.borrow();
                 self.inner.registry.bind::<pw::node::Node, _>(&state.objects[&id])
@@ -80,23 +84,22 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 self.inner.registry_state.borrow_mut().bindings_dirty = true;
                 continue;
             };
-            {
-                let mut state = self.inner.registry_state.borrow_mut();
-                let properties = state.objects[&id].props.clone().unwrap_or_default();
-                state.node_properties.insert(id, properties);
-                state.router.changed();
-            }
             let observed = Rc::clone(&self.inner.registry_state);
             let listener = node
                 .add_listener_local()
                 .info(move |info| {
-                    let Some(props) = info.props() else {
+                    let mut state = observed.borrow_mut();
+                    let RegistryState { node_properties, objects, .. } = &mut *state;
+                    let Some(node) = objects.get(&id) else {
                         return;
                     };
-                    let mut state = observed.borrow_mut();
-                    let properties = state.node_properties.entry(id).or_default();
-                    for (key, value) in props.iter() {
-                        properties.insert(key, value);
+                    let properties = node_properties
+                        .entry(id)
+                        .or_insert_with(|| node.props.clone().unwrap_or_default());
+                    if let Some(props) = info.props() {
+                        for (key, value) in props.iter() {
+                            properties.insert(key, value);
+                        }
                     }
                     state.router.changed();
                 })
@@ -139,13 +142,12 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             let listener = client
                 .add_listener_local()
                 .info(move |info| {
-                    let Some(props) = info.props() else {
-                        return;
-                    };
                     let mut state = observed.borrow_mut();
                     let properties = state.client_properties.entry(id).or_default();
-                    for (key, value) in props.iter() {
-                        properties.insert(key, value);
+                    if let Some(props) = info.props() {
+                        for (key, value) in props.iter() {
+                            properties.insert(key, value);
+                        }
                     }
                     state.router.changed();
                 })
@@ -293,12 +295,8 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     ) -> Result<(), String> {
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
+            state.stream_observation().check()?;
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
-            if state.node_classes.values().filter(|class| *class == "Stream/Output/Audio").count()
-                > applications::MAX_STREAMS
-            {
-                return Err("The application stream observation limit was reached.".into());
-            }
             state.router.begin(revision, application, source, &streams, &sinks, Instant::now())?
         };
         self.write_targets(writes);
@@ -310,6 +308,37 @@ fn stream_client(state: &RegistryState, node: u32) -> Option<u32> {
 }
 
 impl RegistryState {
+    pub(super) fn advance_application_move(
+        &mut self,
+        endpoints: &[EndpointPlan],
+        now: Instant,
+    ) -> Vec<Write> {
+        self.router.observe_streams(self.stream_observation(), now);
+        let (streams, _, sinks) = self.application_view(endpoints);
+        self.router.advance(&streams, &sinks, now)
+    }
+
+    fn stream_observation(&self) -> StreamObservation {
+        let mut streams = self
+            .node_classes
+            .iter()
+            .filter(|(_, class)| *class == "Stream/Output/Audio")
+            .map(|(&node, _)| node);
+        if streams.clone().nth(applications::MAX_STREAMS).is_some() {
+            return StreamObservation::OverLimit;
+        }
+        if streams.any(|node| {
+            !self.node_properties.contains_key(&node)
+                || stream_client(self, node).is_some_and(|id| {
+                    self.objects.get(&id).is_some_and(|o| o.type_ == ObjectType::Client)
+                        && !self.client_properties.contains_key(&id)
+                })
+        }) {
+            return StreamObservation::AwaitingDetails;
+        }
+        StreamObservation::Complete
+    }
+
     pub(super) fn application_view(
         &self,
         endpoints: &[EndpointPlan],
@@ -428,6 +457,187 @@ mod tests {
             version: 3,
             props: Some(props.as_ref()),
         });
+    }
+
+    fn playing_stream() -> RegistryState {
+        let mut state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        state.router.default_ready = true;
+        state.router.settings_ready = true;
+        state.router.moving = Some(true);
+        observe(
+            &mut state,
+            10,
+            ObjectType::Node,
+            &properties! {
+                "node.name" => "librewave.system", "object.serial" => "100",
+            },
+        );
+        let player = properties! {
+            "media.class" => "Stream/Output/Audio", "object.serial" => "41",
+            "application.id" => "org.test.Player",
+        };
+        observe(&mut state, 1, ObjectType::Node, &player);
+        state.node_properties.insert(1, player);
+        observe(
+            &mut state,
+            3,
+            ObjectType::Port,
+            &properties! {
+                "node.id" => "1", "port.direction" => "out", "port.name" => "out",
+                "format.dsp" => "32 bit float mono audio",
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn a_final_link_cannot_verify_a_move_before_the_new_stream_is_identified() {
+        use librewave_core::{ApplicationRoute, SYSTEM_SOURCE_ID};
+        let plans = crate::audio_host::endpoint_plans(&[EndpointId::System]).expect("sink");
+        for (new_app, desktop_override) in [
+            (Some("org.test.Player"), false),
+            (Some("org.test.Other"), false),
+            (None, false),
+            (None, true),
+        ] {
+            let mut state = playing_stream();
+            let now = Instant::now();
+            let (streams, _, sinks) = state.application_view(&plans);
+            let rules = [librewave_core::ApplicationAssignment {
+                application: streams[0].identity,
+                source: SYSTEM_SOURCE_ID,
+            }];
+            let writes = state.router.reconcile(&rules, &streams, &sinks, now);
+            state.router.update_target(1, writes[0].value.clone());
+            observe(
+                &mut state,
+                4,
+                ObjectType::Link,
+                &properties! {
+                    "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
+                },
+            );
+            let second = properties! {
+                "media.class" => "Stream/Output/Audio", "client.id" => "5", "object.serial" => "42",
+            };
+            observe(&mut state, 2, ObjectType::Node, &second);
+            observe(
+                &mut state,
+                5,
+                ObjectType::Client,
+                &properties! { "application.name" => "Player" },
+            );
+            assert_eq!(state.advance_application_move(&plans, now), [] as [Write; 0]);
+            assert!(matches!(state.router.result, Some(ApplicationRoute::Pending { .. })));
+            state.node_properties.insert(2, second);
+            assert!(state.stream_observation().check().is_err());
+            assert_eq!(state.advance_application_move(&plans, now), [] as [Write; 0]);
+            assert!(matches!(state.router.result, Some(ApplicationRoute::Pending { .. })));
+            let mut after = now;
+            if let Some(app) = new_app {
+                state.client_properties.insert(5, properties! { "application.id" => app });
+                state.stream_observation().check().expect("complete observation");
+            } else {
+                after += std::time::Duration::from_secs(3);
+            }
+            let writes = state.advance_application_move(&plans, after);
+            if new_app == Some("org.test.Other") {
+                assert_eq!(writes, [] as [Write; 0]);
+                assert!(matches!(state.router.result, Some(ApplicationRoute::Verified { .. })));
+            } else {
+                assert_eq!(writes, [Write { subject: 1, value: None }]);
+                state.router.update_target(1, None);
+                state.advance_application_move(&plans, after);
+                assert!(matches!(state.router.result, Some(ApplicationRoute::Failed { .. })));
+                if new_app.is_none() {
+                    state
+                        .client_properties
+                        .insert(5, properties! { "application.id" => "org.test.Other" });
+                    if desktop_override {
+                        state.router.update_target(
+                            1,
+                            Some(MetadataValue { type_: None, value: "desktop".into() }),
+                        );
+                    }
+                    let (streams, _, sinks) = state.application_view(&plans);
+                    let retry = state.router.reconcile(&rules, &streams, &sinks, after);
+                    if desktop_override {
+                        assert_eq!(retry, [] as [Write; 0]);
+                    } else {
+                        assert_eq!(retry.len(), 1);
+                        assert_eq!(retry[0].subject, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_observation_cannot_hide_a_known_movement_failure() {
+        use librewave_core::{ApplicationRoute, SYSTEM_SOURCE_ID};
+        let plans = crate::audio_host::endpoint_plans(&[EndpointId::System]).expect("sink");
+        for (blocked, late_reply) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut state = playing_stream();
+            let now = Instant::now();
+            let (streams, _, sinks) = state.application_view(&plans);
+            let writes = state
+                .router
+                .begin(
+                    state.router.revision,
+                    streams[0].identity,
+                    SYSTEM_SOURCE_ID,
+                    &streams,
+                    &sinks,
+                    now,
+                )
+                .expect("move");
+            if !late_reply {
+                state.router.update_target(1, writes[0].value.clone());
+            }
+            observe(
+                &mut state,
+                4,
+                ObjectType::Link,
+                &properties! {
+                    "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
+                },
+            );
+            let other = properties! {
+                "media.class" => "Stream/Output/Audio", "object.serial" => "43",
+                "application.id" => "org.test.Other",
+            };
+            observe(&mut state, 6, ObjectType::Node, &other);
+            if blocked {
+                state.node_properties.get_mut(&1).expect("player").insert("node.dont-move", "true");
+            } else {
+                let same_app = properties! {
+                    "media.class" => "Stream/Output/Audio", "object.serial" => "42",
+                    "application.id" => "org.test.Player",
+                };
+                observe(&mut state, 2, ObjectType::Node, &same_app);
+                state.node_properties.insert(2, same_app);
+            }
+            let mut restoration = state.advance_application_move(&plans, now);
+            if blocked {
+                state
+                    .node_properties
+                    .get_mut(&1)
+                    .expect("player")
+                    .insert("node.dont-move", "false");
+            } else {
+                state.remove(2);
+            }
+            state.node_properties.insert(6, other);
+            if late_reply {
+                assert_eq!(restoration, [] as [Write; 0]);
+                state.router.update_target(1, writes[0].value.clone());
+                restoration = state.advance_application_move(&plans, now);
+            }
+            assert_eq!(restoration, [Write { subject: 1, value: None }]);
+            state.router.update_target(1, None);
+            state.advance_application_move(&plans, now);
+            assert!(matches!(state.router.result, Some(ApplicationRoute::Failed { .. })));
+        }
     }
 
     #[test]

@@ -647,8 +647,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             if !state.router.move_in_progress() {
                 return;
             }
-            let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
-            state.router.advance(&streams, &sinks, Instant::now())
+            state.advance_application_move(&self.inner.endpoints, Instant::now())
         };
         self.write_targets(writes);
     }
@@ -1673,7 +1672,7 @@ mod tests {
             let (_, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
             for target in [input, SYSTEM_SOURCE_ID] {
                 let rules = [ApplicationAssignment { application, source: target }];
-                graph.assignments_changed();
+                graph.assignments_changed(&rules);
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     graph.reconcile_assignments(&rules);
@@ -1698,6 +1697,137 @@ mod tests {
             }
             drop(player);
             graph.teardown().expect("release graph");
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; uses a private policy session"]
+        fn private_assignment_waits_until_the_whole_group_can_be_observed() {
+            use librewave_core::{ApplicationAssignment, ApplicationSnapshot, SourceId};
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 34);
+            let _policy = server.start_wireplumber();
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            let input = SourceId::new(3);
+            endpoints.push(EndpointId::Input { source: input });
+            let plans = endpoint_plans(&endpoints).expect("input plans");
+            let mut graph = application_graph(&plans);
+            let player = application_player(&server, Some("librewave.system"));
+            let (_, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            let rules = [ApplicationAssignment { application, source: input }];
+            let mut peers = extra_streams(&graph, "org.librewave.PersistencePlayer");
+            let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+            let revision = loop {
+                graph.iterate(LOOP_ITERATION);
+                if let ApplicationSnapshot::Ready {
+                    generation,
+                    applications,
+                    unidentified_streams: 1,
+                    ..
+                } = graph.applications()
+                    && let [group] = applications.as_slice()
+                    && group.id == application
+                    && group.streams == applications::MAX_STREAMS
+                {
+                    break generation.revision;
+                }
+                assert!(Instant::now() < deadline, "stream group did not reach the limit");
+            };
+            let error = graph
+                .route_application(revision, application, input)
+                .expect_err("partial manual move");
+            assert!(error.contains("limit"));
+            graph.reconcile_assignments(&rules);
+            assert!(matches!(graph.applications(), ApplicationSnapshot::Ready { route: None, .. }));
+            assert_eq!(graph.application_nodes.len(), applications::MAX_STREAMS);
+            let waiting = peers
+                .iter()
+                .find(|peer| !graph.application_nodes.contains_key(&peer.node_id()))
+                .expect("unbound peer")
+                .node_id();
+            let observed = peers
+                .iter()
+                .position(|peer| graph.application_nodes.contains_key(&peer.node_id()))
+                .expect("observed peer");
+            drop(peers.swap_remove(observed));
+            let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+            while !graph.application_nodes.contains_key(&waiting) {
+                graph.iterate(LOOP_ITERATION);
+                assert!(Instant::now() < deadline, "waiting stream was never bound");
+            }
+            graph.reconcile_assignments(&rules);
+            let ApplicationSnapshot::Ready { generation, route, .. } = graph.applications() else {
+                panic!("application snapshot")
+            };
+            assert_eq!(route, None);
+            let error = graph
+                .route_application(generation.revision, application, input)
+                .expect_err("move before initial stream info");
+            assert!(error.contains("observed"));
+            drop(peers);
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            graph.reconcile_assignments(&rules);
+            let (revision, _) = wait_application(&mut graph, Some(input));
+            graph.route_application(revision, application, SYSTEM_SOURCE_ID).expect("manual move");
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+
+            let others = extra_streams(&graph, "org.librewave.Other");
+            let wait_for_stream_count = |graph: &mut ActiveGraph<LayoutProbe>, count| {
+                let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+                loop {
+                    graph.iterate(LOOP_ITERATION);
+                    if graph
+                        .inner
+                        .registry_state
+                        .borrow()
+                        .node_classes
+                        .values()
+                        .filter(|class| *class == "Stream/Output/Audio")
+                        .count()
+                        == count
+                    {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "expected {count} playback streams");
+                }
+            };
+            wait_for_stream_count(&mut graph, applications::MAX_STREAMS + 1);
+            graph.assignments_changed(&[]);
+            graph.reconcile_assignments(&[]);
+            graph.assignments_changed(&rules);
+            graph.reconcile_assignments(&rules);
+            drop(others);
+            wait_for_stream_count(&mut graph, 1);
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            graph.reconcile_assignments(&rules);
+            wait_application(&mut graph, Some(input));
+            drop(player);
+            graph.teardown().expect("release graph");
+        }
+
+        fn extra_streams(graph: &ActiveGraph<LayoutProbe>, application: &str) -> Vec<TestPeer> {
+            let driver = graph.node_ids().expect("graph nodes")[0];
+            let mut peers = Vec::new();
+            for i in 0..applications::MAX_STREAMS {
+                let mut properties = peer_properties("private.peer");
+                properties.insert("node.name", format!("private.peer.{i}"));
+                properties.insert("media.class", "Stream/Output/Audio");
+                properties.insert("application.id", application);
+                properties.insert("node.autoconnect", "false");
+                let mut peer = TestPeer::new(
+                    &graph.inner.core,
+                    "private peer",
+                    properties,
+                    TestPeerMode::Producer,
+                    driver,
+                    graph.inner.quantum,
+                )
+                .expect("create stream");
+                peer.add_port(0, true, "test_system_FL", "FL").expect("left");
+                peer.add_port(1, true, "test_system_FR", "FR").expect("right");
+                peer.connect_inactive().expect("connect stream");
+                peers.push(peer);
+            }
+            peers
         }
 
         fn application_graph(plans: &[EndpointPlan]) -> ActiveGraph<LayoutProbe> {
