@@ -21,7 +21,8 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         self.next_meter_read = now + READ_INTERVAL;
         if let Some(block) = self.attempt.as_mut().and_then(|attempt| attempt.host.take_meters()) {
             self.meter_sequence = self.meter_sequence.saturating_add(1);
-            self.meter_frame = Some((frame(&block, self.meter_sequence), now));
+            let sources = self.meter_frame.take().map_or_else(Vec::new, |(frame, _)| frame.sources);
+            self.meter_frame = Some((frame(&block, self.meter_sequence, sources), now));
         }
     }
 
@@ -42,14 +43,17 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
     }
 }
 
-fn frame(block: &BlockMeters, sequence: u64) -> MeterFrame {
-    MeterFrame {
-        sequence,
-        sources: block
+fn frame(block: &BlockMeters, sequence: u64, mut sources: Vec<SourceLevels>) -> MeterFrame {
+    sources.clear();
+    sources.extend(
+        block
             .sources()
             .iter()
-            .map(|source| SourceLevels { source: source.source(), levels: levels(source.meter()) })
-            .collect(),
+            .map(|source| SourceLevels { source: source.source(), levels: levels(source.meter()) }),
+    );
+    MeterFrame {
+        sequence,
+        sources,
         outputs: std::array::from_fn(|index| {
             let endpoint = librewave_core::MIXER_OUTPUT_ENDPOINTS[index];
             levels(block.endpoint(endpoint).expect("engine meters cover every output"))

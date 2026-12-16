@@ -491,13 +491,21 @@ fn inconclusive_service_probes_do_not_interrupt_a_healthy_attempt() {
 
 #[test]
 fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
-    use librewave_core::{MICROPHONE_SOURCE_ID, MeterSnapshot, SYSTEM_SOURCE_ID};
+    use librewave_core::{
+        InputName, MICROPHONE_SOURCE_ID, MeterSnapshot, SYSTEM_SOURCE_ID, SourceId,
+    };
     use librewave_engine::{InputBuffer, MixerConfig, MixerEngine, OutputBuffer};
-    let profile = MixerProfile::default();
+    let extra = SourceId::new(3);
+    let profile = MixerProfile::default()
+        .with_input(InputName::try_new("Music").expect("name"))
+        .expect("input");
     let controls: Vec<_> = profile.sources.iter().map(|s| s.controls).collect();
-    let config =
-        MixerConfig::try_new(1, MICROPHONE_SOURCE_ID, &[MICROPHONE_SOURCE_ID, SYSTEM_SOURCE_ID])
-            .expect("meter engine config");
+    let config = MixerConfig::try_new(
+        1,
+        MICROPHONE_SOURCE_ID,
+        &[MICROPHONE_SOURCE_ID, SYSTEM_SOURCE_ID, extra],
+    )
+    .expect("meter engine config");
     let (mut engine, _stager) =
         MixerEngine::new(config, &controls, librewave_core::OutputControls::default())
             .expect("meter engine");
@@ -510,6 +518,7 @@ fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
             &[
                 InputBuffer::new(MICROPHONE_SOURCE_ID, &[0.5, 0.25]),
                 InputBuffer::new(SYSTEM_SOURCE_ID, &[0.25, 0.5]),
+                InputBuffer::new(extra, &[0.0, 0.0]),
             ],
             &mut [
                 OutputBuffer::new(EndpointId::Microphone, &mut microphone),
@@ -533,11 +542,21 @@ fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
     assert_eq!(frame.outputs[1].peak_left, 750_000);
     assert_eq!(frame.outputs[2].rms_right, 750_000);
     assert!(control.meters.borrow().is_empty());
-    control.meters.borrow_mut().push_back(report.meters());
+    let mut smaller = report.meters();
+    smaller.map_sources(|id| (id != extra).then_some(id));
+    control.meters.borrow_mut().push_back(smaller);
     audio.poll_meters_at(now + Duration::from_millis(99));
     assert_eq!(control.meters.borrow().len(), 1, "drain cadence is bounded");
     audio.poll_meters_at(now + Duration::from_millis(100));
     assert!(control.meters.borrow().is_empty());
+    let MeterSnapshot::Live { frame: next } =
+        audio.meter_snapshot_at(now + Duration::from_millis(100))
+    else {
+        panic!("second live block");
+    };
+    assert_eq!(frame.sources[2].source, extra);
+    assert_eq!(next.sequence, frame.sequence + 1);
+    assert_eq!(next.sources, frame.sources[..2]);
     assert_eq!(audio.meter_snapshot_at(now + Duration::from_millis(451)), MeterSnapshot::Waiting);
     audio.stop().expect("stop");
     assert!(matches!(audio.meter_snapshot(), MeterSnapshot::Unavailable { .. }));
