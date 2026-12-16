@@ -456,7 +456,7 @@ impl Daemon {
             }
             Command::InspectDevice { id } => {
                 self.inspect(id, origin)?;
-                let device = self.device(id)?;
+                let device = self.device(id)?.clone();
                 Ok(Response::DeviceInspection { device })
             }
             Command::SetWave3Control { id, expected_generation, control } => {
@@ -1019,7 +1019,7 @@ impl Daemon {
         }
         self.settle_pending(id, &topology, &outcome, current, origin)?;
         self.finish_control(id, &topology, outcome, origin)?;
-        self.device(id)
+        self.device(id).cloned()
     }
 
     fn prepare_control(
@@ -1429,7 +1429,7 @@ impl Daemon {
         let levels = owned
             .levels_due
             .clone()
-            .unwrap_or_else(|| DeviceLevels::read(owned.connection_id.clone(), &config));
+            .unwrap_or_else(|| DeviceLevels::read(owned.connection_id.clone(), config));
         if self.levels.get(&owned.topology) == Some(&levels) {
             return;
         }
@@ -1449,12 +1449,11 @@ impl Daemon {
         };
     }
 
-    fn device(&self, id: DeviceId) -> Result<DeviceSnapshot, IpcError> {
+    fn device(&self, id: DeviceId) -> Result<&DeviceSnapshot, IpcError> {
         self.snapshot()
             .devices
             .iter()
             .find(|device| device.id == id)
-            .cloned()
             .ok_or_else(|| IpcError::device_not_found(id))
     }
 
