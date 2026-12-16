@@ -47,6 +47,7 @@ struct RegistryState {
     input_link_words: Arc<[AtomicU64; MAX_SOFTWARE_INPUTS]>,
     node_properties: HashMap<u32, pw::properties::PropertiesBox>,
     client_properties: HashMap<u32, pw::properties::PropertiesBox>,
+    removed_bindings: Vec<u32>,
     router: Router,
     owned_application_sinks: Option<HashMap<librewave_core::SourceId, (u32, u64)>>,
 }
@@ -65,6 +66,7 @@ impl RegistryState {
             input_link_words,
             node_properties: HashMap::new(),
             client_properties: HashMap::new(),
+            removed_bindings: Vec::new(),
             router: Router::default(),
             owned_application_sinks: None,
         }
@@ -143,7 +145,12 @@ impl RegistryState {
         self.router.changed();
         self.node_properties.remove(&id);
         self.client_properties.remove(&id);
-        self.objects.remove(&id);
+        if let Some(object) = self.objects.remove(&id)
+            && matches!(object.type_, ObjectType::Node | ObjectType::Client | ObjectType::Metadata)
+        {
+            self.removed_bindings.push(id);
+            self.router.targets.remove(&id);
+        }
         self.link_inputs.remove(&id);
         self.publish_input_links();
         self.node_names.retain(|_, node_id| *node_id != id);
@@ -1592,6 +1599,45 @@ mod tests {
             wait_no_applications(&mut graph);
             graph.teardown().expect("release rebuilt graph");
             drop(policy);
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; relaunches a silent player in a private policy session"]
+        fn private_application_relaunch_between_graph_polls_is_observed() {
+            use librewave_core::SourceId;
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 32);
+            let _policy = server.start_wireplumber();
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            endpoints.push(EndpointId::Input { source: SourceId::new(3) });
+            let plans = endpoint_plans(&endpoints).expect("input plans");
+            let mut graph = application_graph(&plans);
+            let player = application_player(&server, Some("librewave.system"));
+            let (revision, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            let wait_stream = |present| {
+                let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+                loop {
+                    graph.inner.main_loop.loop_().iterate(Timeout::Finite(LOOP_ITERATION));
+                    let state = graph.inner.registry_state.borrow();
+                    if state.node_classes.values().any(|class| class == "Stream/Output/Audio")
+                        == present
+                    {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "player registry change timed out");
+                }
+            };
+            drop(player);
+            wait_stream(false);
+            let player = application_player(&server, Some("librewave.system"));
+            wait_stream(true);
+            let (next, relaunched) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            assert_eq!(relaunched, application);
+            assert!(graph.route_application(revision, application, SourceId::new(3)).is_err());
+            graph.route_application(next, relaunched, SourceId::new(3)).expect("route new stream");
+            wait_application(&mut graph, Some(SourceId::new(3)));
+            drop(player);
+            graph.teardown().expect("release graph");
         }
 
         fn application_graph(plans: &[EndpointPlan]) -> ActiveGraph<LayoutProbe> {
