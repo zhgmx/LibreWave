@@ -1692,6 +1692,26 @@ mod tests {
 
         #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; private policy session"]
+        fn private_first_selection_survives_player_startup() {
+            use librewave_core::SourceId;
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 43);
+            let _policy = server.start_wireplumber();
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            let input = SourceId::new(3);
+            endpoints.push(EndpointId::Input { source: input });
+            let mut graph = application_graph(&endpoint_plans(&endpoints).expect("input plans"));
+            let player = application_player(&server, Some("librewave.system"));
+            let (revision, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            run_cycles(&mut graph, 8);
+            graph.route_application(revision, application, input).expect("move active player");
+            wait_application(&mut graph, Some(input));
+            drop(player);
+            graph.teardown().expect("release graph");
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; private policy session"]
         fn private_observer_does_not_interrupt_a_player_move() {
             use librewave_core::SourceId;
             assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
