@@ -318,6 +318,28 @@ impl CycleValidator {
     }
 }
 
+const LEFT_LINK: u64 = 0b01;
+const RIGHT_LINK: u64 = 0b10;
+const STEREO_LINKS: u64 = LEFT_LINK | RIGHT_LINK;
+
+pub(super) fn publish_input_channels(word: &AtomicU64, [left, right]: [bool; 2]) {
+    let previous = word.load(Ordering::Relaxed);
+    let channels = u64::from(left) | (u64::from(right) << 1);
+    if previous & STEREO_LINKS != channels {
+        let generation = (previous >> 2) + 1;
+        word.store((generation << 2) | channels, Ordering::Release);
+    }
+}
+
+impl<'a> StereoInput<'a> {
+    fn linked(self, word: u64, silence: &'a [f32]) -> Self {
+        Self {
+            left: if word & LEFT_LINK != 0 { self.left } else { silence },
+            right: if word & RIGHT_LINK != 0 { self.right } else { silence },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SystemTracker {
     observed_word: u64,
@@ -327,8 +349,8 @@ struct SystemTracker {
 impl SystemTracker {
     fn advance(&mut self, link_word: u64) -> SystemCycleState {
         if link_word != self.observed_word {
-            let was_present = self.observed_word & 1 == 1;
-            let is_present = link_word & 1 == 1;
+            let was_present = self.observed_word & STEREO_LINKS != 0;
+            let is_present = link_word & STEREO_LINKS != 0;
             self.observed_word = link_word;
             self.state = match (was_present, is_present) {
                 (false, true) => SystemCycleState::Priming,
@@ -955,6 +977,8 @@ fn process_cycle<P: GraphProcessor>(
         return false;
     }
     let link_word = callbacks.link_words[0].load(Ordering::Acquire);
+    let silence = &realtime.silent_inputs[..frames];
+    let system = system.linked(link_word, silence);
     let system_state = realtime.input_trackers[0].advance(link_word);
     let empty = StereoInput { left: &[], right: &[] };
     let mut additional = [SoftwareBlock {
@@ -976,6 +1000,7 @@ fn process_cycle<P: GraphProcessor>(
         } else {
             callbacks.link_words[index].load(Ordering::Acquire)
         };
+        let signal = signal.linked(word, silence);
         let state = realtime.input_trackers[index].advance(word);
         additional[index - 1] =
             SoftwareBlock { source: callbacks.source_ids[index], state, signal };
@@ -1429,20 +1454,33 @@ mod tests {
         processed: &Arc<AtomicU32>,
         source_ids: Vec<librewave_core::SourceId>,
     ) -> CallbackState<StartupProcessor> {
+        test_callbacks(
+            StartupProcessor(Arc::clone(processed), source_ids.len()),
+            source_ids,
+            NonZeroU32::new(4).expect("quantum"),
+        )
+    }
+
+    fn test_callbacks<P: GraphProcessor>(
+        processor: P,
+        source_ids: Vec<librewave_core::SourceId>,
+        quantum: NonZeroU32,
+    ) -> CallbackState<P> {
         CallbackState {
             realtime: UnsafeCell::new(RealtimeState {
-                processor: StartupProcessor(Arc::clone(processed), source_ids.len()),
-                silent_inputs: vec![0.0; source_ids.len() * 2 * 4].into_boxed_slice(),
+                processor,
+                silent_inputs: vec![0.0; source_ids.len() * 2 * quantum.get() as usize]
+                    .into_boxed_slice(),
                 validator: CycleValidator {
                     expected_driver: 25,
-                    expected_quantum: NonZeroU32::new(4).expect("nonzero"),
+                    expected_quantum: quantum,
                     previous: None,
                 },
                 input_trackers: [SystemTracker { observed_word: 0, state: SystemCycleState::Idle };
                     MAX_SOFTWARE_INPUTS],
             }),
             faults: FaultRecords::new(),
-            link_words: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            link_words: Arc::new(std::array::from_fn(|_| AtomicU64::new(STEREO_LINKS))),
             active_inputs: Arc::new(InputActivation::new((1 << source_ids.len()) - 1)),
             source_ids,
             parked: AtomicBool::new(false),
@@ -1456,6 +1494,61 @@ mod tests {
             filter_state: AtomicI32::new(FILTER_STATE_STREAMING),
             has_streamed: AtomicBool::new(true),
             stopping: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn single_channel_links_mix_only_the_connected_side() {
+        use crate::audio_host::clock_bridge::tests::primed_worker_fixture;
+        use crate::audio_host::graph_bridge::ClockBridgeGraphProcessor;
+        let mut fixture = primed_worker_fixture();
+        fixture.parts.control.activate().expect("activate primed graph");
+        let processor = ClockBridgeGraphProcessor::new(
+            librewave_engine::ClockAttemptEpoch::try_new(7).expect("epoch"),
+            fixture.parts.graph,
+        );
+        let callbacks = test_callbacks(
+            processor,
+            vec![librewave_core::SYSTEM_SOURCE_ID],
+            NonZeroU32::new(256).expect("quantum"),
+        );
+        for (cycle, linked) in
+            [[true, false], [false, true], [false, false], [true, true]].into_iter().enumerate()
+        {
+            publish_input_channels(&callbacks.link_words[0], linked);
+            let mut samples = [[0.0_f32; 256]; 8];
+            for (side, connected) in linked.iter().enumerate() {
+                samples[side].fill(if *connected { 0.125 } else { f32::NAN });
+            }
+            let mut pointers = samples.each_mut().map(|s| s.as_mut_ptr());
+            let (faulted, allocations) =
+                crate::audio_host::worker::tests::count_allocations(|| {
+                    // SAFETY: The live callback state and eight disjoint 256-frame buffers outlive this call.
+                    unsafe {
+                        process_callback::<ClockBridgeGraphProcessor>(
+                            std::ptr::from_ref(&callbacks).cast_mut().cast(),
+                            25,
+                            1,
+                            48_000,
+                            fixture.graph_position + cycle as u64 * 256,
+                            fixture.graph_time + cycle as u64 * 5_333_333,
+                            256,
+                            pointers.as_mut_ptr(),
+                            0,
+                        )
+                    }
+                });
+            assert_eq!(faulted, 0);
+            assert_eq!(allocations, 0);
+            for (side, connected) in linked.iter().enumerate() {
+                let added = if *connected { 0.125 } else { 0.0 };
+                for output in [4, 6] {
+                    for (mixed, microphone) in samples[output + side].iter().zip(&samples[2 + side])
+                    {
+                        assert!((mixed - microphone - added).abs() < 1e-6);
+                    }
+                }
+            }
         }
     }
 
@@ -1526,8 +1619,6 @@ mod tests {
         let callbacks =
             startup_callbacks(&processed, (2..=4).map(librewave_core::SourceId::new).collect());
         callbacks.active_inputs.requested.store(0b011, Ordering::Release);
-        callbacks.link_words[0].store(1, Ordering::Release);
-        callbacks.link_words[1].store(1, Ordering::Release);
         let mut samples = [[0.0_f32; 4]; 12];
         samples[0].fill(0.125);
         samples[1].fill(0.125);

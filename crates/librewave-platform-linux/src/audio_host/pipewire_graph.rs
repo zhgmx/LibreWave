@@ -1,7 +1,7 @@
 use super::input_layout::InputLayout;
 use super::pipewire_filter_ffi::{
     FILTER_STATE_STREAMING, FilterDiagnostics, FilterHandle, GraphProcessor, InputActivation,
-    MAX_SOFTWARE_INPUTS, ProcessFault, SoftwareLayout,
+    MAX_SOFTWARE_INPUTS, ProcessFault, SoftwareLayout, publish_input_channels,
 };
 use super::{EndpointPlan, PipeWireEndpointDirection};
 use librewave_core::DELIBERATE_ENDPOINTS;
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -55,9 +55,8 @@ struct RegistryState {
     nodes: HashMap<u32, ObservedNode>,
     ports: Vec<ObservedPort>,
     links: HashMap<u32, ObservedLink>,
+    pending_single_channels: [Option<[bool; 2]>; MAX_SOFTWARE_INPUTS],
     input_playback_ports: Vec<[u32; 2]>,
-    input_generations: Vec<u64>,
-    input_presence: Vec<bool>,
     input_link_words: Arc<[AtomicU64; MAX_SOFTWARE_INPUTS]>,
     node_properties: HashMap<u32, pw::properties::PropertiesBox>,
     client_properties: HashMap<u32, pw::properties::PropertiesBox>,
@@ -75,9 +74,8 @@ impl RegistryState {
             nodes: HashMap::new(),
             ports: Vec::new(),
             links: HashMap::new(),
+            pending_single_channels: [None; MAX_SOFTWARE_INPUTS],
             input_playback_ports: Vec::new(),
-            input_generations: Vec::new(),
-            input_presence: Vec::new(),
             input_link_words,
             node_properties: HashMap::new(),
             client_properties: HashMap::new(),
@@ -89,30 +87,41 @@ impl RegistryState {
     }
 
     fn set_input_playback_ports(&mut self, ports: Vec<[u32; 2]>) {
-        self.input_generations.resize(ports.len(), 0);
-        self.input_presence.resize(ports.len(), false);
-        for (index, next) in ports.iter().enumerate() {
-            if self.input_playback_ports.get(index).is_some_and(|old| old != next) {
-                self.input_generations[index] = self.input_generations[index].saturating_add(1);
-                self.input_presence[index] = false;
-                self.input_link_words[index]
-                    .store(self.input_generations[index].saturating_mul(2), Ordering::Release);
+        for (index, previous) in self.input_playback_ports.iter().enumerate() {
+            if ports.get(index) != Some(previous) {
+                publish_input_channels(&self.input_link_words[index], [false; 2]);
             }
         }
         self.input_playback_ports = ports;
-        self.publish_input_links();
+        self.pending_single_channels.fill(None);
+        for (index, &ports) in self.input_playback_ports.iter().enumerate() {
+            publish_input_channels(&self.input_link_words[index], self.connected_channels(ports));
+        }
     }
 
-    fn publish_input_links(&mut self) {
-        for (index, ports) in self.input_playback_ports.iter().enumerate() {
-            let present = ports
-                .iter()
-                .all(|port| self.links.values().any(|link| link.input_port == Some(*port)));
-            if present != self.input_presence[index] {
-                self.input_presence[index] = present;
-                self.input_generations[index] = self.input_generations[index].saturating_add(1);
-                let word = self.input_generations[index].saturating_mul(2) | u64::from(present);
-                self.input_link_words[index].store(word, Ordering::Release);
+    fn connected_channels(&self, ports: [u32; 2]) -> [bool; 2] {
+        ports.map(|port| self.links.values().any(|link| link.input_port == Some(port)))
+    }
+
+    fn update_input_link(&mut self, port: Option<u32>) {
+        let Some(port) = port else { return };
+        let Some(index) = self.input_playback_ports.iter().position(|pair| pair.contains(&port))
+        else {
+            return;
+        };
+        let connected = self.connected_channels(self.input_playback_ports[index]);
+        if connected[0] == connected[1] {
+            self.pending_single_channels[index] = None;
+            publish_input_channels(&self.input_link_words[index], connected);
+        } else {
+            self.pending_single_channels[index] = Some(connected);
+        }
+    }
+
+    fn publish_single_channels(&mut self) {
+        for (word, pending) in self.input_link_words.iter().zip(&mut self.pending_single_channels) {
+            if let Some(connected) = pending.take() {
+                publish_input_channels(word, connected);
             }
         }
     }
@@ -157,16 +166,16 @@ impl RegistryState {
             && let Some(properties) = global.props
         {
             let number = |key| properties.get(key)?.parse::<u32>().ok();
-            self.links.insert(
-                global.id,
-                ObservedLink {
-                    input_port: number("link.input.port"),
-                    input_node: number("link.input.node"),
-                    output_port: number("link.output.port"),
-                    output_node: number("link.output.node"),
-                },
-            );
-            self.publish_input_links();
+            let link = ObservedLink {
+                input_port: number("link.input.port"),
+                input_node: number("link.input.node"),
+                output_port: number("link.output.port"),
+                output_node: number("link.output.node"),
+            };
+            if let Some(previous) = self.links.insert(global.id, link) {
+                self.update_input_link(previous.input_port);
+            }
+            self.update_input_link(link.input_port);
         }
         self.objects.insert(global.id, global.to_owned());
     }
@@ -180,8 +189,8 @@ impl RegistryState {
             self.removed_bindings.push(id);
             self.router.targets.remove(&id);
         }
-        if self.links.remove(&id).is_some() {
-            self.publish_input_links();
+        if let Some(link) = self.links.remove(&id) {
+            self.update_input_link(link.input_port);
         }
         self.node_names.retain(|_, node_id| *node_id != id);
         self.nodes.remove(&id);
@@ -582,6 +591,7 @@ impl<P: GraphProcessor> InactiveGraph<P> {
         }
         {
             let mut state = self.registry_state.borrow_mut();
+            state.publish_single_channels();
             let (_, _, sinks) = state.application_view(&self.endpoints);
             state.owned_application_sinks = Some(
                 sinks.into_iter().map(|(source, node, serial)| (source, (node, serial))).collect(),
@@ -671,6 +681,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         self.observe_applications();
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
+            state.publish_single_channels();
             if !state.router.move_in_progress() {
                 return;
             }
@@ -3060,7 +3071,7 @@ context.modules = [
                 }
                 assert!(!graph.diagnostics().failed);
                 assert!(graph.diagnostics().process_cycles >= 128);
-                assert_eq!(graph.diagnostics().system_link_word & 1, 1);
+                assert_eq!(graph.diagnostics().system_link_word & 0b11, 0b11);
                 drop(player);
                 drop(recorder);
                 graph.teardown().expect("startup cleanup");
