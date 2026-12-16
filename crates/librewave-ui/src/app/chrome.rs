@@ -137,7 +137,7 @@ impl Shell {
             if let Some(menu) = &this.channel
                 && !menu.focus.contains_focused(window, cx)
             {
-                menu.search.read(cx).focus.clone().focus(window, cx);
+                menu.wrap_tab(event.keystroke.modifiers.shift, window, cx);
             }
             cx.stop_propagation();
         }
