@@ -55,6 +55,7 @@ struct Measurement {
 fn measure_mixer(
     frames: usize,
     count: usize,
+    active: usize,
     blocks: usize,
 ) -> Result<Measurement, Box<dyn Error>> {
     let sources: Vec<_> =
@@ -68,7 +69,12 @@ fn measure_mixer(
         librewave_core::OutputControls::default(),
     )?;
     let signal = vec![0.03125; frames * CHANNELS];
-    let inputs: Vec<_> = sources.iter().map(|&id| InputBuffer::new(id, &signal)).collect();
+    let silence = vec![0.0; signal.len()];
+    let inputs: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| InputBuffer::new(id, if index < active { &signal } else { &silence }))
+        .collect();
     let mut microphone = vec![0.0; signal.len()];
     let mut monitor = vec![0.0; signal.len()];
     let mut stream = vec![0.0; signal.len()];
@@ -88,14 +94,18 @@ fn measure_mixer(
         black_box(report?);
         samples.push(u64::try_from(elapsed.as_nanos())?);
     }
-    let sum = f32::from(u16::try_from(count)?) * 0.03125;
+    let sum = f32::from(u16::try_from(active)?) * 0.03125;
     if microphone.iter().any(|v| v.to_bits() != 0.03125_f32.to_bits())
         || monitor.iter().chain(&stream).any(|v| v.to_bits() != sum.to_bits())
     {
         return Err("mixer output integrity check failed".into());
     }
     Ok(Measurement {
-        operation: "mixer_with_meters",
+        operation: if active == count {
+            "mixer_with_meters"
+        } else {
+            "mixer_two_active_with_meters"
+        },
         frames,
         sources: Some(count),
         channels: CHANNELS,
@@ -162,8 +172,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut measurements = Vec::new();
     for frames in QUANTA {
         for sources in [2, MAX_SOURCES] {
-            measurements.push(measure_mixer(frames, sources, MEASURED_BLOCKS)?);
+            measurements.push(measure_mixer(frames, sources, sources, MEASURED_BLOCKS)?);
         }
+        measurements.push(measure_mixer(frames, MAX_SOURCES, 2, MEASURED_BLOCKS)?);
         for channels in [1, 2] {
             measurements.push(measure_asrc(frames, channels, MEASURED_BLOCKS)?);
         }
@@ -200,7 +211,7 @@ mod tests {
 
     #[test]
     fn measurement_runs_real_mixer_and_sinc_processing() {
-        assert_eq!(measure_mixer(64, MAX_SOURCES, 4).expect("mixer").timing.blocks, 4);
+        assert_eq!(measure_mixer(64, MAX_SOURCES, 2, 4).expect("mixer").timing.blocks, 4);
         for channels in [1, 2] {
             let measured = measure_asrc(64, channels, 4).expect("ASRC");
             assert_eq!(measured.timing.blocks, 4);

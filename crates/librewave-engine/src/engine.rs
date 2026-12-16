@@ -94,7 +94,7 @@ impl MixerEngine {
             });
         }
 
-        let input_indices = validate_inputs(&self.config, inputs, sample_count)?;
+        let inputs = validate_inputs(&self.config, inputs, sample_count)?;
         let output_indices = validate_outputs(outputs, sample_count)?;
         if actual_frames == 0 {
             return Ok(ProcessReport {
@@ -119,35 +119,49 @@ impl MixerEngine {
         let monitor_meter = configured_output_index(EndpointId::MonitorMix);
         let stream_meter = configured_output_index(EndpointId::StreamMix);
 
-        for sample_index in 0..sample_count {
-            let channel = sample_index % CHANNELS;
-            let microphone = inputs[input_indices[microphone_index]].samples[sample_index];
-            let mut monitor = 0.0_f64;
-            let mut stream = 0.0_f64;
-
-            for source_index in 0..self.config.sources().len() {
-                let sample = inputs[input_indices[source_index]].samples[sample_index];
-                source_meters[source_index].observe(channel, sample);
-                monitor +=
-                    f64::from(sample) * f64::from(self.controls.monitor[source_index].coefficient);
-                stream +=
-                    f64::from(sample) * f64::from(self.controls.stream[source_index].coefficient);
+        let microphone = inputs[microphone_index].samples;
+        let mut active = [0; MAX_SOURCES];
+        let mut count = 0;
+        for (index, input) in inputs.iter().enumerate() {
+            if input.active {
+                active[count] = index;
+                count += 1;
+            }
+        }
+        for offset in (0..sample_count).step_by(CHANNELS) {
+            let mut monitor = [0.0_f64; CHANNELS];
+            let mut stream = [0.0_f64; CHANNELS];
+            for &source_index in &active[..count] {
+                let samples = inputs[source_index].samples;
+                let monitor_gain = f64::from(self.controls.monitor[source_index].coefficient);
+                let stream_gain = f64::from(self.controls.stream[source_index].coefficient);
+                for channel in 0..CHANNELS {
+                    let sample = samples[offset + channel];
+                    source_meters[source_index].observe(channel, sample);
+                    monitor[channel] += f64::from(sample) * monitor_gain;
+                    stream[channel] += f64::from(sample) * stream_gain;
+                }
             }
 
-            let microphone = microphone.clamp(-1.0, 1.0);
-            let monitor = clip_mix(monitor * f64::from(self.controls.outputs[0].coefficient));
-            let stream = clip_mix(stream * f64::from(self.controls.outputs[1].coefficient));
-            outputs[microphone_output].samples[sample_index] = microphone;
-            outputs[monitor_output].samples[sample_index] = monitor;
-            outputs[stream_output].samples[sample_index] = stream;
-            endpoint_meters[microphone_meter].observe(channel, microphone);
-            endpoint_meters[monitor_meter].observe(channel, monitor);
-            endpoint_meters[stream_meter].observe(channel, stream);
+            for channel in 0..CHANNELS {
+                let index = offset + channel;
+                let mic = microphone[index].clamp(-1.0, 1.0);
+                let monitor =
+                    clip_mix(monitor[channel] * f64::from(self.controls.outputs[0].coefficient));
+                let stream =
+                    clip_mix(stream[channel] * f64::from(self.controls.outputs[1].coefficient));
+                outputs[microphone_output].samples[index] = mic;
+                outputs[monitor_output].samples[index] = monitor;
+                outputs[stream_output].samples[index] = stream;
+                endpoint_meters[microphone_meter].observe(channel, mic);
+                endpoint_meters[monitor_meter].observe(channel, monitor);
+                endpoint_meters[stream_meter].observe(channel, stream);
+            }
         }
 
         Ok(ProcessReport {
             control_update_applied,
-            meters: finish_block(&self.config, &source_meters, &endpoint_meters),
+            meters: finish_block(&self.config, &source_meters, &endpoint_meters, actual_frames),
         })
     }
 }
@@ -238,11 +252,17 @@ impl fmt::Display for ProcessError {
 
 impl std::error::Error for ProcessError {}
 
-fn validate_inputs(
+#[derive(Clone, Copy, Default)]
+struct ValidatedInput<'a> {
+    samples: &'a [f32],
+    active: bool,
+}
+
+fn validate_inputs<'a>(
     config: &MixerConfig,
-    inputs: &[InputBuffer<'_>],
+    inputs: &[InputBuffer<'a>],
     sample_count: usize,
-) -> Result<[usize; MAX_SOURCES], ProcessError> {
+) -> Result<[ValidatedInput<'a>; MAX_SOURCES], ProcessError> {
     if inputs.len() != config.sources().len() {
         return Err(ProcessError::InputCount {
             expected: config.sources().len(),
@@ -250,9 +270,9 @@ fn validate_inputs(
         });
     }
 
-    let mut indices = [0; MAX_SOURCES];
+    let mut validated = [ValidatedInput::default(); MAX_SOURCES];
     let mut present = [false; MAX_SOURCES];
-    for (buffer_index, input) in inputs.iter().enumerate() {
+    for input in inputs {
         let Some(source_index) = config.source_index(input.source) else {
             return Err(ProcessError::UnknownInput(input.source));
         };
@@ -266,15 +286,21 @@ fn validate_inputs(
                 actual: input.samples.len(),
             });
         }
-        for (sample_index, sample) in input.samples.iter().copied().enumerate() {
-            if !sample.is_finite() {
-                return Err(ProcessError::NonFiniteInput { source: input.source, sample_index });
-            }
+        let mut finite = true;
+        let mut active = false;
+        for &sample in input.samples {
+            finite &= sample.is_finite();
+            active |= sample != 0.0;
+        }
+        if !finite {
+            let sample_index =
+                input.samples.iter().position(|v| !v.is_finite()).expect("non-finite input");
+            return Err(ProcessError::NonFiniteInput { source: input.source, sample_index });
         }
         present[source_index] = true;
-        indices[source_index] = buffer_index;
+        validated[source_index] = ValidatedInput { samples: input.samples, active };
     }
-    Ok(indices)
+    Ok(validated)
 }
 
 fn validate_outputs(

@@ -324,6 +324,35 @@ fn stereo_peak_and_rms_meters_use_known_frames() {
 }
 
 #[test]
+fn a_late_right_channel_sample_survives_silent_blocks_and_muting() {
+    let (mut engine, mut stager) = engine_with(&default_controls(), 4);
+    let order = [EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix];
+    let mut application = [-0.0; 8];
+    application[7] = -0.5;
+    for muted in [false, true] {
+        let (silent, data) =
+            run_two(&mut engine, 4, &[0.0; 8], &[0.0; 8], [APPLICATION, MICROPHONE], order);
+        assert_eq!(report(silent).meters().source(APPLICATION), Some(StereoMeter::ZERO));
+        assert_eq!(data[1], [0.0; 8]);
+        if muted {
+            let mut routes = default_controls();
+            routes[1] = controls(APPLICATION, false, 0.0, false, 0.0);
+            stager.try_stage(&routes, librewave_core::OutputControls::default()).expect("mute");
+        }
+        let (block, data) =
+            run_two(&mut engine, 4, &[0.0; 8], &application, [APPLICATION, MICROPHONE], order);
+        let meters = report(block).meters();
+        let app = meters.source(APPLICATION).expect("app");
+        assert_eq!(app.left().peak(), 0.0);
+        assert_eq!(app.right().peak(), 0.5);
+        assert_eq!(app.right().rms(), 0.25);
+        assert_eq!(meters.source(MICROPHONE), Some(StereoMeter::ZERO));
+        assert_eq!(data[1], if muted { [0.0; 8] } else { application });
+        assert_eq!(data[2], data[1]);
+    }
+}
+
+#[test]
 fn large_opposing_finite_samples_remain_finite_and_deterministic() {
     let initial = [
         controls(MICROPHONE, true, 12.0, true, 12.0),

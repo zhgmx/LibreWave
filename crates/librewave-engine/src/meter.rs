@@ -121,8 +121,11 @@ impl StereoAccumulator {
         self.channels[channel].observe(sample);
     }
 
-    fn finish(self) -> StereoMeter {
-        StereoMeter { left: self.channels[0].finish(), right: self.channels[1].finish() }
+    fn finish(self, frames: f64) -> StereoMeter {
+        StereoMeter {
+            left: self.channels[0].finish(frames),
+            right: self.channels[1].finish(frames),
+        }
     }
 }
 
@@ -130,7 +133,6 @@ impl StereoAccumulator {
 struct ChannelAccumulator {
     peak: f32,
     sum_squares: f64,
-    observations: f64,
 }
 
 impl ChannelAccumulator {
@@ -138,12 +140,11 @@ impl ChannelAccumulator {
         self.peak = self.peak.max(sample.abs());
         let sample = f64::from(sample);
         self.sum_squares += sample * sample;
-        self.observations += 1.0;
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn finish(self) -> ChannelMeter {
-        let rms = (self.sum_squares / self.observations).sqrt().min(f64::from(f32::MAX)) as f32;
+    fn finish(self, frames: f64) -> ChannelMeter {
+        let rms = (self.sum_squares / frames).sqrt().min(f64::from(f32::MAX)) as f32;
         ChannelMeter { peak: self.peak, rms }
     }
 }
@@ -152,12 +153,15 @@ pub(crate) fn finish_block(
     config: &MixerConfig,
     sources: &[StereoAccumulator; MAX_SOURCES],
     endpoints: &[StereoAccumulator; OUTPUT_COUNT],
+    frames: usize,
 ) -> BlockMeters {
+    #[allow(clippy::cast_precision_loss)]
+    let frames = frames as f64;
     let mut meters = BlockMeters::zero(config);
     for (index, source) in config.sources().iter().copied().enumerate() {
-        meters.sources[index] = SourceMeter { source, meter: sources[index].finish() };
+        meters.sources[index] = SourceMeter { source, meter: sources[index].finish(frames) };
     }
-    meters.endpoints = std::array::from_fn(|index| endpoints[index].finish());
+    meters.endpoints = std::array::from_fn(|index| endpoints[index].finish(frames));
     meters
 }
 
