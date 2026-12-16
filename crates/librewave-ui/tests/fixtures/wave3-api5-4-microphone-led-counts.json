@@ -13,7 +13,7 @@
     "leds_flip": false
   },
   "provenance": {
-    "collection": "User-authorized physical test through the sole daemon; exact gain readback and manual count.",
+    "collection": "Daemon configuration readback and manual LED observations.",
     "source_revision": "bb60565216ad50ec233bfc0c059734506ea83c24",
     "method": "Coarse sampling and binary search on the 0.5 dB grid. Rising intermediate values: approach from 0 dB. Falling boundary values: approach from 40 dB.",
     "limitations": "Counts only. Fractional cutoffs, physical positions, other APIs and modes, flip and mute behavior are not established.",

@@ -1,6 +1,6 @@
 # Install, run, and remove LibreWave
 
-LibreWave installs from a source checkout into your user account. `librewavectl` owns the complete lifecycle: `setup`, `start`, `stop`, `doctor`, and `uninstall`. The `xtask` development commands build the current checkout and call the same `librewavectl` operations.
+Install from a source checkout in your local desktop session. Run setup as your own user.
 
 ## Requirements
 
@@ -32,7 +32,7 @@ sudo dnf install \
   wayland-devel
 ```
 
-On Ubuntu 24.04, install the same packages that CI uses:
+On Ubuntu 24.04:
 
 ```text
 sudo apt-get update
@@ -55,8 +55,6 @@ sudo apt-get install --no-install-recommends \
   pkg-config
 ```
 
-These packages are only needed to build LibreWave. They do not install or configure it.
-
 ## Install LibreWave
 
 Run these steps from the root of the checkout.
@@ -77,55 +75,25 @@ Run these steps from the root of the checkout.
 
 4. Open LibreWave from your application menu, or run `librewave`.
 
-Opening LibreWave starts the mixer and then shows the window. Closing the window keeps the mixer running. To release the Wave:3 and restore your previous audio setup, select **Stop** in the title bar or run `librewavectl stop`.
+Add `--plan` to the setup command to preview the changes without installing. Make sure `~/.local/bin` is on your `PATH`.
 
-Omit `--autostart` if LibreWave should not start when you log in. To change this later, run setup again with `--autostart` or `--no-autostart`.
-
-To install only the CLI and the daemon, omit `--desktop`. Then start and stop audio with `librewavectl start` and `librewavectl stop`.
-
-### What setup installs
-
-| Path | Purpose |
-| --- | --- |
-| `~/.local/share/librewave/` | Versioned build directories and the active build link |
-| `~/.local/bin/librewavectl`, `~/.local/bin/librewaved` | Links to the active build |
-| `~/.config/systemd/user/librewaved.service` | The daemon unit. Setup leaves it disabled. |
-| `/etc/udev/rules.d/70-librewave-wave3.rules` | Gives the logged-in user access to the Wave:3 |
-
-With `--desktop`, setup also installs:
-
-| Path | Purpose |
-| --- | --- |
-| `~/.local/bin/librewave` | Launcher that starts `librewave-desktop.service` |
-| `~/.config/systemd/user/librewave-desktop.service` | Starts the mixer, then the window |
-| `~/.local/share/applications/com.zhgmx.LibreWave.desktop` | Application menu entry |
-| `~/.config/autostart/com.zhgmx.LibreWave.desktop` | Login entry. It is hidden unless login startup is on. |
-| `~/.local/share/icons/hicolor/scalable/apps/com.zhgmx.LibreWave.svg` | Application icon |
-
-Setup does not start the daemon, enable a unit, open ALSA, create PipeWire objects, or change hardware controls.
+Omit `--autostart` to skip login startup. To change this later, rerun setup with `--autostart` or `--no-autostart`. For a CLI-only installation, omit `--desktop` and skip the last step.
 
 ## Device access
 
-The udev rule tags only USB vendor `0fd9`, product `0070` in normal mode with `uaccess`. systemd-logind then grants the user of the active local session access to the device. The grant follows the device through reconnects and reboots while that session is active. The rule stays installed when LibreWave closes.
+Setup installs `/etc/udev/rules.d/70-librewave-wave3.rules` to grant the active local user access to the Wave:3. The rule remains in effect when LibreWave closes.
 
-Setup records the original numeric ACL of each connected Wave:3 node before it installs the rule. It refuses an ACL that `uaccess` would change for another user or widen for another group. Uninstall removes the rule and restores the recorded ACL when the exact node is still connected. A node that connected later, for example after a reconnect or a reboot, has no recorded ACL. LibreWave does not change it. If your user still has access to that node after the rule is removed, uninstall stops and names the node. Reconnect the Wave:3, then run `librewavectl uninstall` again. `doctor` checks that every connected node grants access while LibreWave is installed.
-
-If you manage device access yourself, use `setup --device-access existing`. This mode installs the same files without the udev rule and does not ask for your password. `start` still checks that the current user can open the device. Use the same access mode for every upgrade. To change the mode, uninstall first.
-
-Run `setup --plan` to see the complete plan without making changes.
+If you already manage USB permissions, add `--device-access existing` to skip the rule and password prompt. Keep the same mode for upgrades. Uninstall before switching modes.
 
 ## Start and stop audio
 
-`librewavectl start`:
+Open LibreWave or run `librewavectl start`. This restarts WirePlumber, hides the raw Wave:3 card and sets the default output to `librewave.system` and input to `librewave.microphone`.
 
-1. Verifies the installed files and refuses extra or modified daemon processes.
-2. Starts `librewaved.service` if it is not running.
-3. Checks PipeWire, WirePlumber, and read-only device admission. This check does not restore saved hardware settings.
-4. Saves your current default output and input.
-5. Installs the WirePlumber rule `80-librewave-wave3.conf`, which hides the raw Wave:3 card, and restarts WirePlumber.
-6. Waits for the mixer, then selects `librewave.system` and `librewave.microphone` as the defaults.
+Run `librewavectl stop` to release the device and restore your previous defaults. Defaults you changed yourself stay in place.
 
-`librewavectl stop` releases the audio resources, waits until every LibreWave node is gone, and removes the WirePlumber rule. It restores each saved default only where LibreWave still owns it, so a default you changed yourself stays. A failed start runs the same restoration.
+## Troubleshooting
+
+Run `librewavectl doctor` to check the installation. Use `librewaved --check-config` to validate profiles without opening the device.
 
 If another WirePlumber fragment creates competing Wave endpoints, start reports it. Name that file with `--suspend-config` and an absolute path:
 
@@ -135,54 +103,16 @@ librewavectl start --suspend-config /absolute/path/to/wireplumber.conf.d/51-elga
 
 LibreWave backs up that file, suspends it while audio runs, and restores it on stop. In the application, choose the file in **Settings > Audio > WirePlumber conflict**.
 
-The daemon stores the audio intent in `~/.config/librewave/profiles/audio-state.json`. After a daemon, PipeWire, or WirePlumber restart, the daemon restores audio and reselects missing defaults. Explicit user choices are kept. Hotplug uses the same recovery path.
-
-A runtime journal records every file that start changed. Setup and uninstall refuse to run while this record exists. If restoration fails, keep the journal and the backup and run `librewavectl stop` again. Do not delete the journal to bypass the check.
-
-Start and stop never change Gain Lock, the hardware gain, the headphone level, or ALSA saved state.
-
-## Check the installation
-
-Run `librewavectl doctor`. It reports:
-
-- The manifest and any interrupted transaction.
-- The hashes of the installed files and the targets of the links.
-- The unit state and the running daemon executables.
-- The udev rule, the WirePlumber rule, and the audio ownership journal.
-- Stale build directories, temporary files, and backups.
-- Live product nodes, through the installed daemon, while audio runs.
-
-`doctor --expect-current --desktop` also compares the installed build with the current checkout. A missing PipeWire observation is reported as blocked, never as passed. A changed file, a stale daemon, or an incomplete restoration is a failure.
+If restoration fails, keep the journal and backups and retry `librewavectl stop` before setup or removal. If setup or uninstall was interrupted, rerun that command. For an incompatible manifest, uninstall with the CLI that created it.
 
 ## Uninstall
 
 1. Run `librewavectl stop` if audio is running.
-2. Run `librewavectl uninstall`.
-3. Read the plan and confirm it.
+2. Run `librewavectl uninstall` and confirm the plan. Add `--purge` if you also want to delete your profiles in `~/.config/librewave/profiles/`.
 
-Uninstall checks every owned path first and stops before the first deletion if one was changed. It restores replaced files from backups, removes the udev rule, restores the recorded USB ACLs, and removes the links, units, desktop files, and build directories. It then verifies that nothing owned remains. Files in the LibreWave state directory that LibreWave does not own stay in place, and uninstall lists each one.
+Uninstall restores replaced files from backups. If it reports that a USB node still grants access after the rule was removed, reconnect the Wave:3 and rerun uninstall.
 
-Your profiles stay in `~/.config/librewave/profiles/`. To remove them too, run `librewavectl uninstall --purge` and confirm.
-
-## Installation records
-
-The manifest, `~/.local/state/librewave/install-manifest.json`, lists every path that LibreWave owns, with its hash, mode, and any backup of a file it replaced. LibreWave never removes a path that is not in the manifest. Setup and uninstall write a journal while they run. An interrupted setup rolls back or finishes on the next run, and an interrupted uninstall resumes.
-
-Each installation records its build identity: the source commit, whether the tree had uncommitted changes, a content fingerprint for a dirty tree, the Rust profile and target, and the hashes of the installed executables.
-
-LibreWave supports only the current manifest, profile, and IPC formats. The lifecycle refuses an unknown manifest or journal schema. Remove an incompatible installation with the CLI that installed it, then run setup again. Do not edit a manifest to bypass validation.
-
-`librewaved --check-config` validates the profiles without starting a service, opening hardware, or changing files. `start` runs this check before it changes anything.
-
-## Profiles
-
-Profiles live in `~/.config/librewave/profiles/`:
-
-- `mixer-state.json` holds the inputs, levels, output levels, and application assignments.
-- `device-state.json` holds the hardware controls that LibreWave manages, keyed by USB topology. It never contains a device serial.
-- `audio-state.json` holds the audio intent.
-
-With no saved mixer profile, the daemon creates the inputs Microphone, System, Music, Browser, Voice Chat, and Game. It assigns installed applications to them from their desktop entry categories and saves this profile, so later starts keep the same assignments. Setup never changes an existing profile.
+## Older profiles
 
 For an old schema-2 mixer profile, stop audio and the daemon, then run `librewavectl convert-profile`. It backs up the original file in the LibreWave state directory. `librewavectl convert-profile --rollback` restores that backup when the profile has not been edited since.
 
@@ -194,10 +124,6 @@ cargo xtask dev-status
 cargo xtask dev-uninstall
 ```
 
-`dev-install` builds the current checkout in debug mode, hashes the exact files that Cargo produced, and runs that CLI's `setup`. Add `--device-access existing` to skip the udev rule. `dev-status` compares the source identity and binary hashes with the manifest and fails on a mismatch. `dev-uninstall` builds only the CLI and uses it for removal.
+These commands build and manage a debug CLI and daemon. Use the [release steps](#install-librewave) for a desktop install.
 
-`xtask` does not install the desktop application. If a desktop installation exists, use the release steps above.
-
-## Limits
-
-Recovery after sleep and after a logout and login is not verified. Long playback runs are not verified.
+To run the desktop app from source, use `cargo run -p librewave`. Without an installation, run `cargo run -p librewaved` in another terminal. `LIBREWAVE_SOCKET` selects a development socket for device and mixer commands. Start and stop always use the normal session socket.
