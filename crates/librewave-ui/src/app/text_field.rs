@@ -194,7 +194,7 @@ impl EventEmitter<Submitted> for TextField {}
 impl TextField {
     pub(super) fn new(value: &str, cx: &mut Context<Self>) -> Self {
         Self {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             text: TextState::new(value),
             placeholder: "",
             selecting: false,
@@ -465,7 +465,6 @@ impl Render for TextField {
         div()
             .id("text-entry")
             .track_focus(&self.focus)
-            .tab_index(0)
             .role(gpui::Role::TextInput)
             .aria_value(self.text.value.clone())
             .when(!self.placeholder.is_empty(), |view| view.aria_placeholder(self.placeholder))
