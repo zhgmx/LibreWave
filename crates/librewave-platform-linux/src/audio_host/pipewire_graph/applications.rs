@@ -92,15 +92,27 @@ impl Member {
         }
     }
 
+    fn blocks_retry(&mut self, streams: &[Stream], targets: &HashMap<u32, MetadataValue>) -> bool {
+        if !self.present(streams) {
+            return false;
+        }
+        self.overridden |= targets.get(&self.node) != self.previous.as_ref();
+        self.overridden || matches!(self.update, TargetUpdate::AwaitingRestore(_))
+    }
+
     fn present(&self, streams: &[Stream]) -> bool {
         streams.iter().any(|stream| stream.node == self.node && stream.serial == self.serial)
     }
 }
 
+enum AssignmentHistory {
+    Submitted(Vec<u64>),
+    Interrupted(Vec<Member>),
+}
+
 struct RememberedAssignment {
     source: SourceId,
-    serials: Vec<u64>,
-    retry_if_unchanged: Option<Vec<Member>>,
+    history: AssignmentHistory,
 }
 
 struct Pending {
@@ -115,11 +127,8 @@ struct Pending {
     observation: StreamObservation,
 }
 struct Rollback {
-    application: ApplicationId,
-    retry_assignment: bool,
+    movement: Pending,
     reason: String,
-    members: Vec<Member>,
-    deadline: Instant,
 }
 
 #[derive(Default)]
@@ -186,16 +195,13 @@ impl Router {
             if let Some(saved) = self.remembered.get_mut(&rule.application)
                 && saved.source == rule.source
             {
-                if let Some(members) = &saved.retry_if_unchanged {
-                    if members.iter().any(|m| {
-                        m.present(streams)
-                            && (m.overridden || self.targets.get(&m.node) != m.previous.as_ref())
-                    }) {
-                        saved.serials = serials;
-                        saved.retry_if_unchanged = None;
-                        continue;
+                let blocked = match &mut saved.history {
+                    AssignmentHistory::Submitted(previous) => *previous == serials,
+                    AssignmentHistory::Interrupted(members) => {
+                        members.iter_mut().any(|member| member.blocks_retry(streams, &self.targets))
                     }
-                } else if saved.serials == serials {
+                };
+                if blocked {
                     continue;
                 }
             }
@@ -207,7 +213,10 @@ impl Router {
             self.pending.as_mut().expect("started move").automatic = true;
             self.remembered.insert(
                 rule.application,
-                RememberedAssignment { source: rule.source, serials, retry_if_unchanged: None },
+                RememberedAssignment {
+                    source: rule.source,
+                    history: AssignmentHistory::Submitted(serials),
+                },
             );
             return writes;
         }
@@ -219,20 +228,25 @@ impl Router {
             for member in
                 pending.members.iter_mut().filter(|m| m.node == subject || subject == u32::MAX)
             {
-                if value.as_ref() == Some(&pending.desired) {
-                    member.update = TargetUpdate::Settled;
-                } else if !matches!(member.update, TargetUpdate::AwaitingMove)
-                    || value != member.previous
+                if matches!(member.update, TargetUpdate::AwaitingMove)
+                    && value.as_ref() == Some(&pending.desired)
                 {
+                    member.update = TargetUpdate::Settled;
+                } else if self.targets.get(&member.node) != value.as_ref() {
                     member.overridden = true;
                     member.previous.clone_from(&value);
                 }
             }
         } else if let Some(rollback) = &mut self.rollback {
-            for member in
-                rollback.members.iter_mut().filter(|m| m.node == subject || subject == u32::MAX)
+            for member in rollback
+                .movement
+                .members
+                .iter_mut()
+                .filter(|m| m.node == subject || subject == u32::MAX)
             {
-                member.observe_restore(value.as_ref());
+                if self.targets.get(&member.node) != value.as_ref() {
+                    member.observe_restore(value.as_ref());
+                }
             }
         }
         if subject == u32::MAX {
@@ -348,10 +362,10 @@ impl Router {
         sinks: &[(SourceId, u32, u64)],
         now: Instant,
     ) -> Vec<Write> {
-        if let Some(rollback) = &mut self.rollback {
+        if let Some(mut rollback) = self.rollback.take() {
             let mut writes = Vec::new();
             let mut resolved = self.default_ready;
-            for member in rollback.members.iter_mut().filter(|m| m.present(streams)) {
+            for member in rollback.movement.members.iter_mut().filter(|m| m.present(streams)) {
                 match &member.update {
                     TargetUpdate::AwaitingRestore(_) => resolved = false,
                     TargetUpdate::RestoreEcho(sent)
@@ -359,30 +373,25 @@ impl Router {
                             && self.targets.get(&member.node) == sent.as_ref() =>
                     {
                         resolved = false;
-                        if self.default_ready && now < rollback.deadline {
+                        if self.default_ready && now < rollback.movement.deadline {
                             writes.push(member.restore());
                         }
                     }
                     _ => {}
                 }
             }
-            if resolved || !self.default_ready || now >= rollback.deadline {
-                if resolved
-                    && rollback.retry_assignment
-                    && let Some(saved) = self.remembered.get_mut(&rollback.application)
-                {
-                    saved.retry_if_unchanged = Some(std::mem::take(&mut rollback.members));
-                }
+            if resolved || !self.default_ready || now >= rollback.movement.deadline {
                 let suffix = if resolved {
                     "Prior metadata acknowledged or external changes preserved."
                 } else {
                     "Metadata restoration could not be confirmed."
                 };
-                self.result = Some(ApplicationRoute::Failed {
-                    application: rollback.application,
-                    reason: format!("{} {suffix}", rollback.reason),
-                });
-                self.rollback = None;
+                self.finish_cancelled_move(
+                    rollback.movement,
+                    format!("{} {suffix}", rollback.reason),
+                );
+            } else {
+                self.rollback = Some(rollback);
             }
             return writes;
         }
@@ -448,9 +457,6 @@ impl Router {
         let Some(mut pending) = self.pending.take() else {
             return Vec::new();
         };
-        let retry_assignment = pending.automatic
-            && pending.observation != StreamObservation::Complete
-            && self.default_ready;
         let writes: Vec<_> = pending
             .members
             .iter_mut()
@@ -463,27 +469,29 @@ impl Router {
             .map(Member::restore)
             .collect();
         if writes.is_empty() {
-            if retry_assignment && let Some(saved) = self.remembered.get_mut(&pending.application) {
-                saved.retry_if_unchanged = Some(pending.members);
-            }
-            self.result = Some(ApplicationRoute::Failed {
-                application: pending.application,
-                reason: reason.into(),
-            });
+            self.finish_cancelled_move(pending, reason.into());
         } else {
             self.result = Some(ApplicationRoute::Restoring {
                 application: pending.application,
                 reason: reason.into(),
             });
-            self.rollback = Some(Rollback {
-                application: pending.application,
-                retry_assignment,
-                reason: reason.into(),
-                members: pending.members,
-                deadline: Instant::now() + MOVE_TIMEOUT,
-            });
+            pending.deadline = Instant::now() + MOVE_TIMEOUT;
+            self.rollback = Some(Rollback { movement: pending, reason: reason.into() });
         }
         writes
+    }
+
+    fn finish_cancelled_move(&mut self, pending: Pending, reason: String) {
+        if pending.automatic
+            && (pending.observation != StreamObservation::Complete
+                || pending.members.iter().any(|member| {
+                    member.overridden || matches!(member.update, TargetUpdate::AwaitingRestore(_))
+                }))
+            && let Some(saved) = self.remembered.get_mut(&pending.application)
+        {
+            saved.history = AssignmentHistory::Interrupted(pending.members);
+        }
+        self.result = Some(ApplicationRoute::Failed { application: pending.application, reason });
     }
 }
 
@@ -785,6 +793,78 @@ mod tests {
     }
 
     #[test]
+    fn a_group_change_during_an_assignment_preserves_a_desktop_override() {
+        for during_rollback in [false, true] {
+            let mut router = router();
+            let streams = [stream(1), stream(2)];
+            let now = Instant::now();
+            let rules = [librewave_core::ApplicationAssignment {
+                application: streams[0].identity,
+                source: SourceId::new(3),
+            }];
+            let writes = router.reconcile(&rules, &streams[..1], &sinks(), now);
+            router.update_target(1, writes[0].value.clone());
+            if during_rollback {
+                assert_eq!(
+                    router.advance(&streams, &sinks(), now),
+                    [Write { subject: 1, value: None }]
+                );
+                router.update_target(1, None);
+            }
+            router.update_target(1, Some(MetadataValue { type_: None, value: "desktop".into() }));
+            assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
+            assert!(!router.move_in_progress());
+            assert_eq!(router.reconcile(&rules, &streams, &sinks(), now), [] as [Write; 0]);
+            assert_eq!(router.reconcile(&rules, &streams[1..], &sinks(), now).len(), 1);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_restoration_protects_survivors_until_the_app_relaunches() {
+        for survivor in 0..2 {
+            let mut router = router();
+            let streams = [stream(1), stream(2), stream(3)];
+            let rules = [librewave_core::ApplicationAssignment {
+                application: streams[0].identity,
+                source: SourceId::new(3),
+            }];
+            let now = Instant::now();
+            for write in router.reconcile(&rules, &streams, &sinks(), now) {
+                router.update_target(write.subject, write.value);
+            }
+            router.wait_for_streams(StreamObservation::OverLimit, now);
+            assert_eq!(router.advance(&streams, &sinks(), now).len(), 3);
+            router.update_target(1, None);
+            router.update_target(1, Some(MetadataValue { type_: None, value: "desktop".into() }));
+            let later = Instant::now() + MOVE_TIMEOUT;
+            router.advance(&streams[..2], &sinks(), later);
+            assert!(!router.move_in_progress());
+            for group in [&streams[..2], &streams[survivor..=survivor]] {
+                assert_eq!(router.reconcile(&rules, group, &sinks(), later), [] as [Write; 0]);
+            }
+            let writes = router.reconcile(&rules, &[stream(4)], &sinks(), later);
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].subject, 4);
+        }
+    }
+
+    #[test]
+    fn desktop_return_to_the_requested_target_is_not_another_move_reply() {
+        let mut router = router();
+        let streams = [stream(1)];
+        let now = Instant::now();
+        let writes = router
+            .begin(0, streams[0].identity, SourceId::new(3), &streams, &sinks(), now)
+            .expect("move");
+        router.update_target(1, writes[0].value.clone());
+        router.update_target(1, Some(MetadataValue { type_: None, value: "desktop".into() }));
+        router.update_target(1, writes[0].value.clone());
+        assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
+        assert!(matches!(router.result, Some(ApplicationRoute::Failed { .. })));
+        assert_eq!(router.targets.get(&1), writes[0].value.as_ref());
+    }
+
+    #[test]
     fn overflow_without_an_acknowledgement_releases_the_move_at_its_deadline() {
         let mut router = router();
         let streams = [stream(1)];
@@ -830,7 +910,8 @@ mod tests {
         assert!(writes.iter().all(|w| w.value
             == Some(MetadataValue { type_: Some("Spa:Id".into()), value: "100".into() })));
         for w in writes {
-            r.targets.insert(w.subject, w.value.expect("valid fixture"));
+            r.update_target(w.subject, w.value.clone());
+            r.update_target(w.subject, w.value);
         }
         streams[0].links = vec![(2, 42), (3, 42)];
         streams[1].links = vec![(4, 42)];
