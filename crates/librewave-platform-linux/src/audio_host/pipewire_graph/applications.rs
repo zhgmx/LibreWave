@@ -127,6 +127,7 @@ struct Pending {
     desired: MetadataValue,
     members: Vec<Member>,
     deadline: Instant,
+    checked_revision: Option<u64>,
     automatic: bool,
     observation: StreamObservation,
     cancellation: Option<&'static str>,
@@ -158,6 +159,15 @@ impl Router {
 
     pub fn move_in_progress(&self) -> bool {
         self.pending.is_some() || self.rollback.is_some()
+    }
+
+    pub fn move_due(&self, now: Instant) -> bool {
+        self.pending
+            .as_ref()
+            .or_else(|| self.rollback.as_ref().map(|rollback| &rollback.movement))
+            .is_some_and(|movement| {
+                movement.checked_revision != Some(self.revision) || now >= movement.deadline
+            })
     }
 
     pub fn observe_streams(&mut self, observation: StreamObservation, now: Instant) {
@@ -350,6 +360,7 @@ impl Router {
             desired,
             members,
             deadline: now + MOVE_TIMEOUT,
+            checked_revision: None,
             automatic: false,
             observation: StreamObservation::Complete,
             cancellation: None,
@@ -365,6 +376,7 @@ impl Router {
         now: Instant,
     ) -> Vec<Write> {
         if let Some(mut rollback) = self.rollback.take() {
+            rollback.movement.checked_revision = Some(self.revision);
             let mut writes = Vec::new();
             let mut resolved = self.default_ready;
             for member in rollback.movement.members.iter_mut().filter(|m| m.present(streams)) {
@@ -401,6 +413,8 @@ impl Router {
         let Some(pending) = &mut self.pending else {
             return Vec::new();
         };
+        pending.checked_revision =
+            (pending.observation == StreamObservation::Complete).then_some(self.revision);
         let group: Vec<_> = streams.iter().filter(|s| s.identity == pending.application).collect();
         let overridden = pending.members.iter().any(|member| member.overridden);
         let failure = if let Some(reason) = pending.cancellation {
