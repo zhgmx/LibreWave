@@ -296,6 +296,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         let services_ready = matches!(pipewire, ServiceState::Available)
             && matches!(wireplumber, ServiceState::Available);
         let restarted = self.observe_service_restart(invocations);
+        let retry_after_restart = restarted && self.attempt.is_none() && self.parked.is_none();
         if let Some(host) = self.parked.as_mut()
             && (cleanup_pending || !host.endpoints_live() || restarted)
             && self.release_parked().is_err()
@@ -344,7 +345,6 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                     self.retry_at = now;
                 } else {
                     self.attempt = None;
-                    self.invocations = None;
                     self.retry_at = now + RETRY_INTERVAL;
                 }
             } else {
@@ -359,12 +359,13 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             self.reason = MixerInactiveReason::NoSingleDevice;
             return None;
         };
-        if !allow_start || self.attempt.is_some() || now < self.retry_at {
+        if !allow_start || self.attempt.is_some() || (now < self.retry_at && !retry_after_restart) {
             return None;
         }
         let invocations = if self.parked.is_some() {
             self.invocations.as_ref().unwrap_or(invocations)
         } else {
+            self.invocations = None;
             invocations
         };
         Some(StartRequest { candidate: candidate.clone(), invocations: invocations.clone() })
