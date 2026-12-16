@@ -549,9 +549,14 @@ impl State {
         {
             return None;
         }
-        snapshot.generation = self.snapshot.generation.saturating_add(1);
-        self.snapshot = snapshot.clone();
-        Some(Event::SnapshotUpdated { origin, snapshot })
+        snapshot.generation = self.snapshot.generation;
+        self.snapshot = snapshot;
+        Some(self.snapshot_updated(origin))
+    }
+
+    fn snapshot_updated(&mut self, origin: Origin) -> Event {
+        self.snapshot.generation = self.snapshot.generation.saturating_add(1);
+        Event::SnapshotUpdated { origin, snapshot: self.snapshot.clone() }
     }
 
     /// # Errors
@@ -563,15 +568,18 @@ impl State {
         admission: DeviceAdmissionSnapshot,
         origin: Origin,
     ) -> Result<Option<Event>, DeviceUpdateError> {
-        let mut snapshot = self.snapshot.clone();
-        let device = snapshot
+        let device = self
+            .snapshot
             .devices
             .iter_mut()
             .find(|device| device.id == id)
             .ok_or(DeviceUpdateError::DeviceNotFound { id })?;
+        if device.connection == connection && device.admission == admission {
+            return Ok(None);
+        }
         device.connection = connection;
         device.admission = admission;
-        Ok(self.replace(snapshot, origin))
+        Ok(Some(self.snapshot_updated(origin)))
     }
 }
 
@@ -700,6 +708,40 @@ mod tests {
             state.snapshot().devices[0].admission.control_access(),
             ControlAccessState::PermissionDenied
         );
+    }
+
+    #[test]
+    fn connection_changes_publish_one_snapshot_and_missing_devices_leave_it_intact() {
+        let mut state = State::default();
+        let mut expected = Snapshot::empty();
+        expected.devices.push(DeviceSnapshot {
+            id: DeviceId(7),
+            model: DeviceModel::Wave3,
+            connection: DeviceConnection::Connected,
+            audio_cards: Vec::new(),
+            admission: DeviceAdmissionSnapshot::NotInspected,
+        });
+        state.replace(expected.clone(), Origin::Recovery);
+        let update = |state: &mut State, id| {
+            state.update_device_inspection(
+                id,
+                DeviceConnection::Disconnected,
+                DeviceAdmissionSnapshot::NotInspected,
+                Origin::Device,
+            )
+        };
+        expected.generation = 2;
+        expected.devices[0].connection = DeviceConnection::Disconnected;
+        assert_eq!(
+            update(&mut state, DeviceId(7)),
+            Ok(Some(Event::SnapshotUpdated { origin: Origin::Device, snapshot: expected.clone() }))
+        );
+        assert_eq!(update(&mut state, DeviceId(7)), Ok(None));
+        assert_eq!(
+            update(&mut state, DeviceId(8)),
+            Err(DeviceUpdateError::DeviceNotFound { id: DeviceId(8) })
+        );
+        assert_eq!(state.snapshot(), &expected);
     }
 
     #[test]
