@@ -35,10 +35,16 @@ struct ObservedPort {
     format_dsp: Option<String>,
 }
 
+struct ObservedNode {
+    media_class: Option<String>,
+    client: Option<u32>,
+    serial: Option<u64>,
+}
+
 struct RegistryState {
     objects: HashMap<u32, pw::registry::GlobalObject<pw::properties::PropertiesBox>>,
     node_names: HashMap<String, u32>,
-    node_classes: HashMap<u32, String>,
+    nodes: HashMap<u32, ObservedNode>,
     ports: Vec<ObservedPort>,
     link_inputs: HashMap<u32, u32>,
     input_playback_ports: Vec<[u32; 2]>,
@@ -58,7 +64,7 @@ impl RegistryState {
         Self {
             objects: HashMap::new(),
             node_names: HashMap::new(),
-            node_classes: HashMap::new(),
+            nodes: HashMap::new(),
             ports: Vec::new(),
             link_inputs: HashMap::new(),
             input_playback_ports: Vec::new(),
@@ -111,9 +117,16 @@ impl RegistryState {
                 if let Some(name) = properties.get("node.name") {
                     self.node_names.insert(name.to_owned(), global.id);
                 }
-                if let Some(class) = properties.get("media.class") {
-                    self.node_classes.insert(global.id, class.to_owned());
-                }
+                self.nodes.insert(
+                    global.id,
+                    ObservedNode {
+                        media_class: properties.get("media.class").map(str::to_owned),
+                        client: properties.get("client.id").and_then(|value| value.parse().ok()),
+                        serial: properties
+                            .get("object.serial")
+                            .and_then(|value| value.parse().ok()),
+                    },
+                );
             }
         } else if global.type_ == ObjectType::Port {
             if let Some(properties) = global.props {
@@ -155,8 +168,12 @@ impl RegistryState {
         self.link_inputs.remove(&id);
         self.publish_input_links();
         self.node_names.retain(|_, node_id| *node_id != id);
-        self.node_classes.remove(&id);
+        self.nodes.remove(&id);
         self.ports.retain(|port| port.id != id && port.node_id != id);
+    }
+
+    fn node_class(&self, id: u32) -> Option<&str> {
+        self.nodes.get(&id)?.media_class.as_deref()
     }
 
     fn node_id(&self, name: &str) -> Result<u32, GraphError> {
@@ -870,10 +887,7 @@ fn validate_endpoint_count(state: &RegistryState, expected: usize) -> Result<(),
         .iter()
         .filter(|(name, id)| {
             name.starts_with("librewave.")
-                && matches!(
-                    state.node_classes.get(id).map(String::as_str),
-                    Some("Audio/Sink" | "Audio/Source/Virtual")
-                )
+                && matches!(state.node_class(**id), Some("Audio/Sink" | "Audio/Source/Virtual"))
         })
         .count();
     if count == expected { Ok(()) } else { Err(GraphError::EndpointCount(count)) }
@@ -1624,7 +1638,10 @@ mod tests {
                 loop {
                     graph.inner.main_loop.loop_().iterate(Timeout::Finite(LOOP_ITERATION));
                     let state = graph.inner.registry_state.borrow();
-                    if state.node_classes.values().any(|class| class == "Stream/Output/Audio")
+                    if state
+                        .nodes
+                        .values()
+                        .any(|node| node.media_class.as_deref() == Some("Stream/Output/Audio"))
                         == present
                     {
                         return;
@@ -1876,9 +1893,9 @@ mod tests {
                         .inner
                         .registry_state
                         .borrow()
-                        .node_classes
+                        .nodes
                         .values()
-                        .filter(|class| *class == "Stream/Output/Audio")
+                        .filter(|node| node.media_class.as_deref() == Some("Stream/Output/Audio"))
                         .count()
                         == count
                     {
@@ -2581,14 +2598,11 @@ context.modules = [
             {
                 let ids = graph.node_ids().expect("endpoint ids");
                 let state = graph.inner.registry_state.borrow();
-                assert_eq!(state.node_classes.get(&ids[0]).map(String::as_str), Some("Audio/Sink"));
+                assert_eq!(state.node_class(ids[0]), Some("Audio/Sink"));
                 for id in &ids[1..4] {
-                    assert_eq!(
-                        state.node_classes.get(id).map(String::as_str),
-                        Some("Audio/Source/Virtual")
-                    );
+                    assert_eq!(state.node_class(*id), Some("Audio/Source/Virtual"));
                 }
-                assert!(!state.node_classes.contains_key(&ids[4]));
+                assert_eq!(state.node_class(ids[4]), None);
             }
 
             let driver = graph.node_ids().expect("graph ids")[0];
