@@ -41,12 +41,20 @@ struct ObservedNode {
     serial: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObservedLink {
+    input_port: Option<u32>,
+    input_node: Option<u32>,
+    output_port: Option<u32>,
+    output_node: Option<u32>,
+}
+
 struct RegistryState {
     objects: HashMap<u32, pw::registry::GlobalObject<pw::properties::PropertiesBox>>,
     node_names: HashMap<String, u32>,
     nodes: HashMap<u32, ObservedNode>,
     ports: Vec<ObservedPort>,
-    link_inputs: HashMap<u32, u32>,
+    links: HashMap<u32, ObservedLink>,
     input_playback_ports: Vec<[u32; 2]>,
     input_generations: Vec<u64>,
     input_presence: Vec<bool>,
@@ -66,7 +74,7 @@ impl RegistryState {
             node_names: HashMap::new(),
             nodes: HashMap::new(),
             ports: Vec::new(),
-            link_inputs: HashMap::new(),
+            links: HashMap::new(),
             input_playback_ports: Vec::new(),
             input_generations: Vec::new(),
             input_presence: Vec::new(),
@@ -97,8 +105,9 @@ impl RegistryState {
 
     fn publish_input_links(&mut self) {
         for (index, ports) in self.input_playback_ports.iter().enumerate() {
-            let present =
-                ports.iter().all(|port| self.link_inputs.values().any(|input| input == port));
+            let present = ports
+                .iter()
+                .all(|port| self.links.values().any(|link| link.input_port == Some(*port)));
             if present != self.input_presence[index] {
                 self.input_presence[index] = present;
                 self.input_generations[index] = self.input_generations[index].saturating_add(1);
@@ -145,12 +154,18 @@ impl RegistryState {
                 }
             }
         } else if global.type_ == ObjectType::Link
-            && let Some(input) = global
-                .props
-                .and_then(|properties| properties.get("link.input.port"))
-                .and_then(|id| id.parse().ok())
+            && let Some(properties) = global.props
         {
-            self.link_inputs.insert(global.id, input);
+            let number = |key| properties.get(key)?.parse::<u32>().ok();
+            self.links.insert(
+                global.id,
+                ObservedLink {
+                    input_port: number("link.input.port"),
+                    input_node: number("link.input.node"),
+                    output_port: number("link.output.port"),
+                    output_node: number("link.output.node"),
+                },
+            );
             self.publish_input_links();
         }
         self.objects.insert(global.id, global.to_owned());
@@ -165,8 +180,9 @@ impl RegistryState {
             self.removed_bindings.push(id);
             self.router.targets.remove(&id);
         }
-        self.link_inputs.remove(&id);
-        self.publish_input_links();
+        if self.links.remove(&id).is_some() {
+            self.publish_input_links();
+        }
         self.node_names.retain(|_, node_id| *node_id != id);
         self.nodes.remove(&id);
         self.ports.retain(|port| port.id != id && port.node_id != id);
@@ -1425,7 +1441,10 @@ mod tests {
                     let port = state
                         .port_id(filter, "in", &format!("input_{slot}_{channel}"))
                         .expect("port");
-                    assert_eq!(state.link_inputs.values().filter(|&&id| id == port).count(), 1);
+                    assert_eq!(
+                        state.links.values().filter(|link| link.input_port == Some(port)).count(),
+                        1
+                    );
                 }
             }
             drop(state);
@@ -2706,7 +2725,7 @@ context.modules = [
 
             if quantum.get() == 256 {
                 let ids = graph.node_ids().expect("original nodes");
-                let links = graph.inner.registry_state.borrow().link_inputs.clone();
+                let links = graph.inner.registry_state.borrow().links.clone();
                 proof.fail_next.store(true, Ordering::Relaxed);
                 run_cycles(&mut graph, 4);
                 assert!(graph.diagnostics().failed && graph.usable());
@@ -2723,7 +2742,7 @@ context.modules = [
                 run_cycles(&mut graph, 32);
                 assert!(consumer.diagnostics().active_system_cycles > active);
                 assert_eq!(graph.node_ids().expect("resumed nodes"), ids);
-                assert_eq!(graph.inner.registry_state.borrow().link_inputs, links);
+                assert_eq!(graph.inner.registry_state.borrow().links, links);
             }
 
             for link in peer_links.drain(2..) {

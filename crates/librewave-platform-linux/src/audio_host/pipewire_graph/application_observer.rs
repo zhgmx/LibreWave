@@ -430,13 +430,11 @@ impl RegistryState {
                 stream.ports.push(port.id);
             }
         }
-        for link in self.objects.values().filter(|o| o.type_ == ObjectType::Link) {
-            let Some(properties) = link.props.as_ref() else { continue };
-            let number = |key| properties.get(key)?.parse::<u32>().ok();
-            if let Some(node) = number("link.output.node")
+        for link in self.links.values() {
+            if let Some(node) = link.output_node
                 && let Some(stream) = by_node.get_mut(&node)
-                && let Some(port) = number("link.output.port")
-                && let Some(target) = number("link.input.node")
+                && let Some(port) = link.output_port
+                && let Some(target) = link.input_node
             {
                 stream.links.push((port, target));
             }
