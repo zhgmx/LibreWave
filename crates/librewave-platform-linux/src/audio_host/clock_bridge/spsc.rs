@@ -69,7 +69,7 @@ impl<const CHANNELS: usize> Producer<CHANNELS> {
         if !samples.len().is_multiple_of(CHANNELS) {
             return Err(RingPushError::PartialFrame { samples: samples.len(), channels: CHANNELS });
         }
-        if let Some(sample_index) = samples.iter().position(|sample| !sample.is_finite()) {
+        if let Some(sample_index) = super::first_non_finite(samples) {
             return Err(RingPushError::NonFinite { sample_index });
         }
         let frames = samples.len() / CHANNELS;

@@ -278,6 +278,14 @@ pub(super) fn decode_s24_3le(
     Ok(frames)
 }
 
+pub(super) fn first_non_finite(samples: &[f32]) -> Option<usize> {
+    let mut finite = true;
+    for &sample in samples {
+        finite &= sample.is_finite();
+    }
+    if finite { None } else { samples.iter().position(|sample| !sample.is_finite()) }
+}
+
 pub(super) fn encode_s24_3le(
     samples: &[f32],
     channels: usize,
@@ -296,7 +304,7 @@ pub(super) fn encode_s24_3le(
     if output.len() != expected {
         return Err(PackedS24Error::OutputLength { expected, actual: output.len() });
     }
-    if let Some(sample_index) = samples.iter().position(|sample| !sample.is_finite()) {
+    if let Some(sample_index) = first_non_finite(samples) {
         return Err(PackedS24Error::NonFinite { sample_index });
     }
     for (sample, encoded) in
@@ -399,5 +407,13 @@ mod tests {
             encode_s24_3le(&[f32::NAN], 1, &mut [0; 3]),
             Err(PackedS24Error::NonFinite { sample_index: 0 })
         );
+        let mut samples = [0.125; 514];
+        samples[513] = f32::NEG_INFINITY;
+        let mut encoded = [0xa5; 514 * PACKED_S24_SAMPLE_BYTES];
+        assert_eq!(
+            encode_s24_3le(&samples, 2, &mut encoded),
+            Err(PackedS24Error::NonFinite { sample_index: 513 })
+        );
+        assert!(encoded.iter().all(|byte| *byte == 0xa5));
     }
 }
