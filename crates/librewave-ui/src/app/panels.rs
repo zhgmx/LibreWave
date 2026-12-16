@@ -1,7 +1,7 @@
 use super::{Shell, meters::MetersChanged, stage::STAGE_WIDTH};
 use gpui::{
     App, Context, ElementId, Entity, Render, RenderOnce, StyleRefinement, Subscription, Window,
-    prelude::*, px,
+    div, prelude::*, px,
 };
 use librewave_core::SourceId;
 
@@ -62,8 +62,13 @@ impl RenderOnce for PanelView {
             })
         });
         match style {
-            Some(style) => view.cached(style),
-            None => view.into_element(),
+            Some(style) if window.is_a11y_active() => {
+                let mut panel = div().child(view);
+                *panel.style() = style;
+                panel.into_any_element()
+            }
+            Some(style) => view.cached(style).into_any_element(),
+            None => view.into_any_element(),
         }
     }
 }
