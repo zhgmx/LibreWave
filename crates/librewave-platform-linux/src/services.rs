@@ -152,10 +152,24 @@ fn probe_unit(unit: &str, cancel: &AtomicBool) -> UnitObservation {
         cancel,
     ) {
         Ok(output) if output.status.success() => return unit_properties(&output.stdout),
-        Ok(output) => classify_probe(false, &output.stdout, &output.stderr),
+        Ok(output) => failed_unit_query(unit, &output.stderr),
         Err(error) => classify_spawn_error(&error),
     };
     UnitObservation { availability, invocation: None }
+}
+
+fn failed_unit_query(unit: &str, stderr: &[u8]) -> ServiceAvailability {
+    let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let failure = if permission_denied(&message) {
+        ServiceFailure::PermissionDenied
+    } else if message.lines().any(|line| {
+        line.contains(unit) && (line.contains("not found") || line.contains("could not be found"))
+    }) {
+        ServiceFailure::NotInstalled
+    } else {
+        ServiceFailure::ProbeFailed
+    };
+    ServiceAvailability::Unavailable(failure)
 }
 
 fn unit_properties(stdout: &[u8]) -> UnitObservation {
@@ -186,16 +200,19 @@ fn probe_pipewire(cancel: &AtomicBool) -> ServiceAvailability {
     }
 }
 
+fn permission_denied(message: &str) -> bool {
+    message.contains("permission denied")
+        || message.contains("operation not permitted")
+        || message.contains("access denied")
+}
+
 fn classify_probe(success: bool, stdout: &[u8], stderr: &[u8]) -> ServiceAvailability {
     if success {
         return ServiceAvailability::Available;
     }
     let output = format!("{} {}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr))
         .to_ascii_lowercase();
-    let failure = if output.contains("permission denied")
-        || output.contains("operation not permitted")
-        || output.contains("access denied")
-    {
+    let failure = if permission_denied(&output) {
         ServiceFailure::PermissionDenied
     } else if output.contains("not found") || output.contains("no such file") {
         ServiceFailure::NotInstalled
@@ -295,6 +312,33 @@ mod tests {
         let unit = unit_properties(FIXTURE_WIREPLUMBER_ACTIVE.as_bytes());
         assert_eq!(unit.availability, ServiceAvailability::Available);
         assert_eq!(unit.invocation.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn failed_queries_do_not_report_a_stopped_or_missing_service() {
+        for error in [
+            b"Failed to connect to user scope bus via local transport: No such file or directory"
+                .as_slice(),
+            b"Failed to connect to bus: Connection refused",
+            b"Failed to get properties of wireplumber.service: Connection timed out",
+        ] {
+            assert_eq!(
+                failed_unit_query(WIREPLUMBER, error),
+                ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed),
+            );
+        }
+        assert_eq!(
+            failed_unit_query(WIREPLUMBER, b"Unit wireplumber.service could not be found."),
+            ServiceAvailability::Unavailable(ServiceFailure::NotInstalled),
+        );
+        assert_eq!(
+            failed_unit_query(WIREPLUMBER, b"Access denied"),
+            ServiceAvailability::Unavailable(ServiceFailure::PermissionDenied),
+        );
+        assert_eq!(
+            unit_properties(b"ActiveState=failed").availability,
+            ServiceAvailability::Unavailable(ServiceFailure::NotRunning),
+        );
     }
 
     #[test]
