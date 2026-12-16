@@ -2501,3 +2501,36 @@ fn additional_software_input_reaches_independent_mixes_and_meters() {
     let meters = parts.meters.try_take().expect("meters after disconnect");
     assert_eq!(meters.source(source), Some(librewave_engine::StereoMeter::ZERO));
 }
+
+#[test]
+fn brief_peaks_survive_between_meter_reads_and_expire_after_delivery() {
+    let mut parts = simulation_parts();
+    let mut positions = activate(&mut parts);
+    let mut output = OutputStorage::new();
+    let frames = SIMULATION_PLAYBACK_PERIOD;
+    let mut submitter = ExactSubmitter::new(frames);
+    let quiet = [0.0; SIMULATION_PLAYBACK_PERIOD];
+    let left = [0.75; SIMULATION_PLAYBACK_PERIOD];
+    let right = [-0.5; SIMULATION_PLAYBACK_PERIOD];
+
+    for cycle in 0..19 {
+        publish_capture(&mut parts, &mut positions, frames, 0.0);
+        let signal = GraphInputSignal::connected(
+            if cycle == 7 { &left } else { &quiet },
+            if cycle == 13 { &right } else { &quiet },
+        );
+        process_graph(&mut parts, &mut positions, frames, signal, &mut output);
+        process_playback(&mut parts, &mut positions, &mut submitter, frames);
+    }
+    let window = parts.meters.try_take().expect("live audio");
+    let system = window.source(SYSTEM_SOURCE_ID).expect("System");
+    assert_eq!(system.left().peak(), 0.75);
+    assert_eq!(system.right().peak(), 0.5);
+    assert!((system.left().rms() - 0.75 / 19.0_f32.sqrt()).abs() < 1e-6);
+    assert!((system.right().rms() - 0.5 / 19.0_f32.sqrt()).abs() < 1e-6);
+    assert!(parts.meters.try_take().is_none());
+
+    active_cycle(&mut parts, &mut positions, 0.0, &mut output, &mut submitter);
+    let next = parts.meters.try_take().expect("next reading");
+    assert_eq!(next.source(SYSTEM_SOURCE_ID), Some(librewave_engine::StereoMeter::ZERO));
+}
