@@ -125,6 +125,7 @@ struct Pending {
     deadline: Instant,
     automatic: bool,
     observation: StreamObservation,
+    cancellation: Option<&'static str>,
 }
 struct Rollback {
     movement: Pending,
@@ -158,7 +159,8 @@ impl Router {
         let Some(pending) = &mut self.pending else {
             return false;
         };
-        if pending.observation == StreamObservation::OverLimit
+        if pending.cancellation.is_some()
+            || pending.observation == StreamObservation::OverLimit
             || (pending.observation == StreamObservation::AwaitingDetails
                 && now >= pending.deadline)
         {
@@ -329,18 +331,24 @@ impl Router {
         }
         let desired =
             MetadataValue { type_: Some("Spa:Id".into()), value: target_serial.to_string() };
-        let members = group
-            .iter()
-            .map(|s| Member {
-                node: s.node,
-                serial: s.serial,
-                previous: self.targets.get(&s.node).cloned(),
-                update: TargetUpdate::AwaitingMove,
+        let mut members = Vec::with_capacity(group.len());
+        let mut writes = Vec::new();
+        for stream in group {
+            let previous = self.targets.get(&stream.node).cloned();
+            let update = if previous.as_ref() == Some(&desired) {
+                TargetUpdate::Settled
+            } else {
+                writes.push(Write { subject: stream.node, value: Some(desired.clone()) });
+                TargetUpdate::AwaitingMove
+            };
+            members.push(Member {
+                node: stream.node,
+                serial: stream.serial,
+                previous,
+                update,
                 overridden: false,
-            })
-            .collect();
-        let writes =
-            group.iter().map(|s| Write { subject: s.node, value: Some(desired.clone()) }).collect();
+            });
+        }
         self.pending = Some(Pending {
             application,
             source,
@@ -351,6 +359,7 @@ impl Router {
             deadline: now + MOVE_TIMEOUT,
             automatic: false,
             observation: StreamObservation::Complete,
+            cancellation: None,
         });
         self.result = Some(ApplicationRoute::Pending { application, source });
         Ok(writes)
@@ -395,14 +404,17 @@ impl Router {
             }
             return writes;
         }
-        let Some(pending) = &self.pending else {
+        let movement = self.movement();
+        let Some(pending) = &mut self.pending else {
             return Vec::new();
         };
         let group: Vec<_> = streams.iter().filter(|s| s.identity == pending.application).collect();
         let overridden = pending.members.iter().any(|member| member.overridden);
-        let failure = if let Err(reason) = pending.observation.check() {
+        let failure = if let Some(reason) = pending.cancellation {
             Some(reason)
-        } else if self.movement() != ApplicationMovement::Allowed {
+        } else if let Err(reason) = pending.observation.check() {
+            Some(reason)
+        } else if movement != ApplicationMovement::Allowed {
             Some("WirePlumber movement policy disappeared or changed.")
         } else if !sinks.contains(&(pending.source, pending.target, pending.target_serial)) {
             Some("The selected input disappeared or was replaced.")
@@ -437,6 +449,7 @@ impl Router {
                         && m.present(streams)
                 })
             {
+                pending.cancellation = Some(reason);
                 return Vec::new();
             }
             return self.cancel(streams, reason);
@@ -846,6 +859,65 @@ mod tests {
             assert_eq!(writes.len(), 1);
             assert_eq!(writes[0].subject, 4);
         }
+    }
+
+    #[test]
+    fn already_targeted_members_need_links_but_no_move_reply() {
+        for desktop_edit in [true, false] {
+            let mut router = router();
+            let mut streams = [stream(1), stream(2)];
+            let now = Instant::now();
+            let desired = Some(MetadataValue { type_: Some("Spa:Id".into()), value: "100".into() });
+            router.update_target(1, desired.clone());
+            let rules = [librewave_core::ApplicationAssignment {
+                application: streams[0].identity,
+                source: SourceId::new(3),
+            }];
+            let writes = router.reconcile(&rules, &streams, &sinks(), now);
+            router.update_target(2, desired.clone());
+            streams[1].links = vec![(4, 42), (5, 42)];
+            assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
+            assert!(router.move_in_progress());
+            if desktop_edit {
+                router
+                    .update_target(1, Some(MetadataValue { type_: None, value: "desktop".into() }));
+                router.update_target(1, desired.clone());
+                assert_eq!(
+                    router.advance(&streams, &sinks(), now),
+                    [Write { subject: 2, value: None }]
+                );
+                router.update_target(2, None);
+                router.advance(&streams, &sinks(), now);
+                assert!(matches!(router.result, Some(ApplicationRoute::Failed { .. })));
+                assert_eq!(router.targets.get(&1), desired.as_ref());
+            } else {
+                streams[0].links = vec![(2, 42), (3, 42)];
+                router.advance(&streams, &sinks(), now);
+                assert!(matches!(router.result, Some(ApplicationRoute::Verified { .. })));
+            }
+            assert_eq!(writes, [Write { subject: 2, value: desired }]);
+        }
+    }
+
+    #[test]
+    fn an_observed_policy_failure_survives_a_late_reply_and_matching_links() {
+        let mut router = router();
+        let mut streams = [stream(1)];
+        let now = Instant::now();
+        let writes = router
+            .begin(0, streams[0].identity, SourceId::new(3), &streams, &sinks(), now)
+            .expect("move");
+        router.moving = Some(false);
+        assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
+        router.moving = Some(true);
+        router.update_target(1, writes[0].value.clone());
+        streams[0].links = vec![(2, 42), (3, 42)];
+        assert_eq!(router.advance(&streams, &sinks(), now), [Write { subject: 1, value: None }]);
+        router.update_target(1, None);
+        router.advance(&streams, &sinks(), now);
+        assert!(
+            matches!(router.result, Some(ApplicationRoute::Failed { ref reason, .. }) if reason.contains("policy"))
+        );
     }
 
     #[test]
