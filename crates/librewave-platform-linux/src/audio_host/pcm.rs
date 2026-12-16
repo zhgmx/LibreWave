@@ -310,18 +310,10 @@ pub(super) fn encode_s24_3le(
     for (sample, encoded) in
         samples.iter().copied().zip(output.as_chunks_mut::<PACKED_S24_SAMPLE_BYTES>().0)
     {
-        let raw = if sample <= -1.0 {
-            S24_MIN
-        } else if sample >= 1.0 {
-            S24_MAX
-        } else {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                (f64::from(sample) * S24_SCALE)
-                    .round()
-                    .clamp(f64::from(S24_MIN), f64::from(S24_MAX)) as i32
-            }
-        };
+        let scaled = f64::from(sample) * S24_SCALE;
+        #[allow(clippy::cast_possible_truncation)]
+        let quantized = (scaled + 0.5_f64.copysign(scaled)) as i32;
+        let raw = quantized.clamp(S24_MIN, S24_MAX);
         let bytes = raw.to_le_bytes();
         encoded.copy_from_slice(&bytes[..PACKED_S24_SAMPLE_BYTES]);
     }
@@ -390,10 +382,32 @@ mod tests {
     #[test]
     fn s24_3le_encoding_rounds_and_saturates_deterministically() {
         let half_step = (0.5 / S24_SCALE) as f32;
-        let samples = [-2.0, -1.0, -half_step, 0.0, half_step, 1.0, 2.0];
-        let mut encoded = [0; 21];
+        let below_half = half_step.next_down();
+        let just_below_one = 1.0_f32.next_down();
+        let samples = [
+            f32::MIN,
+            -2.0,
+            -1.0,
+            -just_below_one,
+            -half_step,
+            -below_half,
+            0.0,
+            below_half,
+            half_step,
+            just_below_one,
+            1.0,
+            2.0,
+            f32::MAX,
+        ];
+        let mut encoded = [0; 13 * PACKED_S24_SAMPLE_BYTES];
         assert_eq!(encode_s24_3le(&samples, 1, &mut encoded), Ok(samples.len()));
-        assert_eq!(encoded.as_slice(), bytes(&[S24_MIN, S24_MIN, -1, 0, 1, S24_MAX, S24_MAX]));
+        assert_eq!(
+            encoded.as_slice(),
+            bytes(&[
+                S24_MIN, S24_MIN, S24_MIN, S24_MIN, -1, 0, 0, 0, 1, S24_MAX, S24_MAX, S24_MAX,
+                S24_MAX,
+            ])
+        );
     }
 
     #[test]
