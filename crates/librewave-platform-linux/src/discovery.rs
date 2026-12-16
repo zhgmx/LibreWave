@@ -64,11 +64,15 @@ pub(super) fn discover_devices(
             continue;
         };
         let topology = UsbTopology::new(&topology_name);
-        let alsa_cards = alsa_cards
-            .iter()
-            .filter(|card| card_matches_usb(card, &entry_path))
-            .map(|card| card.info.clone())
-            .collect();
+        let alsa_cards = cards_for_usb(&alsa_cards, &entry_path).unwrap_or_else(|error| {
+            report.failures.push(failure(
+                DiscoverySource::UsbSysfs,
+                &entry_path,
+                &error,
+                &paths.usb_devices,
+            ));
+            Vec::new()
+        });
         report.devices.push(UsbDeviceCandidate {
             identity: definition.identity(),
             topology,
@@ -181,11 +185,16 @@ fn parse_alsa_summary(
     result
 }
 
-fn card_matches_usb(card: &AlsaCardObservation, usb_path: &Path) -> bool {
-    let Ok(usb_path) = fs::canonicalize(usb_path) else {
-        return false;
-    };
-    card.device_path.starts_with(usb_path)
+fn cards_for_usb(cards: &[AlsaCardObservation], usb_path: &Path) -> io::Result<Vec<AlsaCardInfo>> {
+    if cards.is_empty() {
+        return Ok(Vec::new());
+    }
+    let device = fs::canonicalize(usb_path)?;
+    Ok(cards
+        .iter()
+        .filter(|card| card.device_path.starts_with(&device))
+        .map(|card| card.info.clone())
+        .collect())
 }
 
 fn read_attribute(
@@ -318,6 +327,31 @@ mod tests {
         assert_eq!(device.alsa_cards[0].number, 7);
         assert_eq!(device.alsa_cards[0].id.as_deref(), Some("Wave3"));
         assert_eq!(device.alsa_cards[0].name.as_deref(), Some("Elgato Wave:3"));
+    }
+
+    #[test]
+    fn matches_the_current_usb_parent_and_ignores_similar_names() {
+        let fixture = FixtureRoot::new();
+        let registry = DeviceRegistry::default();
+        let other = fixture.root.join("sys/devices/pci/usb1/1-8.30");
+        let card = fixture.paths.sound_cards.join("card10");
+        fs::create_dir_all(other.join("1-8.30:1.0/sound/card10")).expect("second device");
+        fs::create_dir_all(&card).expect("second card");
+        symlink(other.join("1-8.30:1.0/sound/card10"), card.join("device")).expect("second link");
+        fs::write(other.join("idVendor"), FIXTURE_VENDOR).expect("write vendor");
+        fs::write(other.join("idProduct"), FIXTURE_PRODUCT).expect("write product");
+
+        let card_numbers = || {
+            let report = discover_devices(&registry, &fixture.paths);
+            assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
+            assert_eq!(report.devices.len(), 1);
+            report.devices[0].alsa_cards.iter().map(|card| card.number).collect::<Vec<_>>()
+        };
+        assert_eq!(card_numbers(), [7]);
+        let usb_entry = fixture.paths.usb_devices.join("1-8.3");
+        fs::remove_file(&usb_entry).expect("unlink previous target");
+        symlink(other, usb_entry).expect("replace USB target");
+        assert_eq!(card_numbers(), [10]);
     }
 
     #[test]
