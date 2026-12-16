@@ -334,9 +334,13 @@ impl Daemon {
     }
 
     fn update_mixer_runtime(&mut self, origin: librewave_core::Origin) {
+        let runtime = self.audio.as_ref().map(AudioSupervisor::runtime);
+        if runtime == Some(self.snapshot().mixer.runtime) {
+            return;
+        }
         let mut snapshot = self.snapshot().clone();
-        let profile = snapshot.mixer.profile.clone();
-        snapshot.mixer = match self.audio.as_ref().map(AudioSupervisor::runtime) {
+        let profile = snapshot.mixer.profile;
+        snapshot.mixer = match runtime {
             Some(MixerRuntimeState::Active) => MixerSnapshot::active(profile),
             Some(MixerRuntimeState::Inactive { reason }) => {
                 MixerSnapshot::inactive_for(profile, reason)
