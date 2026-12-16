@@ -489,11 +489,8 @@ fn inconclusive_service_probes_do_not_interrupt_a_healthy_attempt() {
     assert!(audio.attempt.is_none(), "worker failure still requires teardown");
 }
 
-#[test]
-fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
-    use librewave_core::{
-        InputName, MICROPHONE_SOURCE_ID, MeterSnapshot, SYSTEM_SOURCE_ID, SourceId,
-    };
+fn processed_meters() -> (MixerProfile, librewave_engine::BlockMeters) {
+    use librewave_core::{InputName, MICROPHONE_SOURCE_ID, SYSTEM_SOURCE_ID, SourceId};
     use librewave_engine::{InputBuffer, MixerConfig, MixerEngine, OutputBuffer};
     let extra = SourceId::new(3);
     let profile = MixerProfile::default()
@@ -527,12 +524,20 @@ fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
             ],
         )
         .expect("real processed block");
+    (profile, report.meters())
+}
+
+#[test]
+fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
+    use librewave_core::{MeterSnapshot, SourceId};
+    let extra = SourceId::new(3);
+    let (_, block) = processed_meters();
     let (mut audio, control) = supervisor();
     let candidate = candidate();
     tick(&mut audio, Some(&candidate), true);
     let now = Instant::now();
     assert_eq!(audio.meter_snapshot_at(now), MeterSnapshot::Waiting);
-    control.meters.borrow_mut().push_back(report.meters());
+    control.meters.borrow_mut().push_back(block);
     audio.poll_meters_at(now);
     let MeterSnapshot::Live { frame } = audio.meter_snapshot_at(now) else {
         panic!("live block");
@@ -542,7 +547,7 @@ fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
     assert_eq!(frame.outputs[1].peak_left, 750_000);
     assert_eq!(frame.outputs[2].rms_right, 750_000);
     assert!(control.meters.borrow().is_empty());
-    let mut smaller = report.meters();
+    let mut smaller = block;
     smaller.map_sources(|id| (id != extra).then_some(id));
     control.meters.borrow_mut().push_back(smaller);
     audio.poll_meters_at(now + Duration::from_millis(99));
@@ -567,6 +572,8 @@ fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
 
 #[test]
 fn profile_persistence_commits_only_after_save_and_cancels_on_failure() {
+    use crate::manager::persist_mixer_profile;
+    use librewave_core::{InputName, MeterSnapshot, SourceId};
     struct Store {
         control: Rc<Control>,
         failure: u8,
@@ -589,16 +596,41 @@ fn profile_persistence_commits_only_after_save_and_cancels_on_failure() {
         }
     }
     for failure in 0..=3 {
-        let (mut audio, control) = supervisor();
-        tick(&mut audio, Some(&candidate()), true);
+        let (mut audio, control) = running_supervisor();
+        let mut store = Store { control: Rc::clone(&control), failure: 0 };
+        let (profile, block) = processed_meters();
+        persist_mixer_profile(Some(&mut audio), &mut store, &profile).expect("initial profile");
+        let now = Instant::now();
+        control.meters.borrow_mut().push_back(block);
+        audio.poll_meters_at(now);
+        let before = audio.meter_snapshot_at(now);
+        assert!(matches!(before, MeterSnapshot::Live { .. }));
+        let id = SourceId::new(3);
+        let moved = profile.moved(id, 0).expect("reorder");
+        persist_mixer_profile(Some(&mut audio), &mut store, &moved).expect("commit reorder");
+        assert_eq!(audio.meter_snapshot_at(now), before);
+        let replacement = moved
+            .without_input(id)
+            .expect("remove Music")
+            .with_input(InputName::try_new("Game").expect("name"))
+            .expect("add Game");
         control.events.borrow_mut().clear();
         control.prepare_error.set(failure == 3);
-        let mut store = Store { control: Rc::clone(&control), failure };
-        let result = crate::manager::persist_mixer_profile(
-            Some(&mut audio),
-            &mut store,
-            &MixerProfile::first_run(&[]),
-        );
+        store.failure = failure;
+        let result = persist_mixer_profile(Some(&mut audio), &mut store, &replacement);
+        if failure == 0 {
+            assert_eq!(audio.meter_snapshot_at(now), MeterSnapshot::Waiting);
+            let mut fresh = block;
+            fresh.map_sources(|source| Some(if source == id { SourceId::new(4) } else { source }));
+            control.meters.borrow_mut().push_back(fresh);
+            audio.poll_meters();
+            let MeterSnapshot::Live { frame } = audio.meter_snapshot() else {
+                panic!("the next block should be available immediately");
+            };
+            assert_eq!(frame.sources[2].source, SourceId::new(4));
+        } else {
+            assert_eq!(audio.meter_snapshot_at(now), before);
+        }
         assert_eq!(result.is_ok(), failure == 0);
         let expected: &[&str] = match failure {
             0 => &["prepare profile", "save profile", "commit profile"],
