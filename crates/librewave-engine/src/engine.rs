@@ -120,8 +120,6 @@ impl MixerEngine {
         let stream_meter = configured_output_index(EndpointId::StreamMix);
 
         let microphone = inputs[microphone_index].samples;
-        // PipeWire reserves the full source layout, including disconnected slots.
-        // Keep configured summation order and meter even muted, non-silent inputs.
         let mut active = [0; MAX_SOURCES];
         let mut count = 0;
         for (index, input) in inputs.iter().enumerate() {
@@ -288,7 +286,6 @@ fn validate_inputs<'a>(
                 actual: input.samples.len(),
             });
         }
-        // Scan without a branch per sample. Only malformed blocks need a location.
         let mut finite = true;
         let mut active = false;
         for &sample in input.samples {
