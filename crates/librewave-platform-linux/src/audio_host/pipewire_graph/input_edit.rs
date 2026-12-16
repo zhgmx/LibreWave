@@ -8,7 +8,9 @@ use pipewire as pw;
 use pw::loop_::Timeout;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 pub(super) struct PreparedInputs {
     endpoints: Vec<EndpointPlan>,
@@ -72,15 +74,13 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             }
         }
         let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
-        loop {
-            self.inner.main_loop.loop_().iterate(Timeout::Finite(LOOP_ITERATION));
-            let state = self.inner.registry_state.borrow();
-            if expected_adapter_ports(&state, &prepared.endpoints).is_ok() {
-                break;
-            }
+        while expected_adapter_ports(&self.inner.registry_state.borrow(), &prepared.endpoints)
+            .is_err()
+        {
             if Instant::now() >= deadline {
                 return Err(GraphError::PortConfigurationTimeout);
             }
+            self.inner.main_loop.loop_().iterate(Timeout::Finite(LOOP_ITERATION));
         }
         let state = self.inner.registry_state.borrow();
         let filter = state.node_id(FILTER_NODE_NAME)?;
@@ -149,7 +149,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         self.inner.activation.requested.store(requested, Ordering::Release);
         let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
         while self.inner.activation.applied.load(Ordering::Acquire) != requested {
-            self.inner.main_loop.loop_().iterate(Timeout::Finite(LOOP_ITERATION));
+            self.inner.main_loop.loop_().iterate(Timeout::Finite(ACTIVATION_POLL_INTERVAL));
             if self.diagnostics().failed {
                 return Err(GraphError::AttemptFault(ProcessFault::Processor));
             }
@@ -168,7 +168,10 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             return Err(GraphError::InvalidEndpointContract);
         };
         let next_mask = prepared.layout.active_mask();
-        self.activate_inputs(prepared.retained_mask)?;
+        let active = self.inner.activation.applied.load(Ordering::Acquire) & u64::from(u32::MAX);
+        if active != u64::from(prepared.retained_mask) {
+            self.activate_inputs(prepared.retained_mask)?;
+        }
         self.inner.additional_links.retain(|source, _| prepared.layout.slot(*source).is_some());
         if !prepared.replacement_links.is_empty() {
             roundtrip(&self.inner.main_loop, &self.inner.core)?;
