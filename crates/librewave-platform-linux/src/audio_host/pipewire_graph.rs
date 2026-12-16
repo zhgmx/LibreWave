@@ -775,16 +775,13 @@ fn create_adapter(
         "audio.rate" => "48000",
         *pw::keys::AUDIO_CHANNELS => "2",
         "audio.position" => "[ FL FR ]",
-        "monitor.passthrough" => "true"
+        "monitor.passthrough" => "true",
+        "monitor.channel-volumes" => "true"
     };
     if matches!(port_mode, AdapterPortMode::SelfConfigured) {
         properties.insert("adapter.auto-port-config", "{ mode = dsp monitor = true }");
     }
-    if plan.direction == PipeWireEndpointDirection::Input {
-        properties.insert("monitor.channel-volumes", "true");
-    }
     if driver {
-        properties.insert("monitor.channel-volumes", "true");
         properties.insert(*pw::keys::PRIORITY_DRIVER, "200001");
         properties.insert("node.force-quantum", quantum.get().to_string());
     }
@@ -2542,6 +2539,97 @@ context.modules = [
             drop(links);
             producer.destroy();
             graph.teardown().expect("tear down volume graph");
+        }
+
+        struct ConstantSources;
+
+        impl GraphProcessor for ConstantSources {
+            fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault> {
+                for output in [block.microphone, block.monitor, block.stream] {
+                    output.left.fill(0.25);
+                    output.right.fill(-0.5);
+                }
+                Ok(())
+            }
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and a private policy session"]
+        fn private_source_levels_reach_recording_clients() {
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            require_program("pw-record");
+            let server = PrivatePipeWire::start(256, 42);
+            let _policy = server.start_wireplumber();
+            let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("deliberate endpoints");
+            let mut graph = InactiveGraph::construct(
+                REMOTE,
+                &plans,
+                NonZeroU32::new(256).expect("fixed quantum"),
+                AdapterPortMode::WirePlumber,
+                ConstantSources,
+            )
+            .expect("construct graph")
+            .activate()
+            .expect("activate graph");
+            let ids = graph.node_ids().expect("graph ids");
+            let path = server.root.join("source-levels.raw");
+            let recorded_frames = || fs::metadata(&path).expect("signal size").len() / 8;
+            for (plan, id) in plans[1..4].iter().zip(&ids[1..4]) {
+                let _recorder = TestChild(
+                    server
+                        .command("pw-record")
+                        .args([
+                            "--target",
+                            &plan.node_name,
+                            "--raw",
+                            "--rate",
+                            "48000",
+                            "--channels",
+                            "2",
+                            "--format",
+                            "f32",
+                            "-",
+                        ])
+                        .stdout(fs::File::create(&path).expect("private signal"))
+                        .spawn()
+                        .expect("record virtual source"),
+                );
+                for (props, expected) in [
+                    ("{ channelVolumes = [ 1.0 1.0 ] mute = false }", [0.25, -0.5]),
+                    ("{ channelVolumes = [ 0.25 0.5 ] }", [0.0625, -0.25]),
+                    ("{ mute = true }", [0.0, 0.0]),
+                    ("{ mute = false }", [0.0625, -0.25]),
+                ] {
+                    let changed = server
+                        .command("pw-cli")
+                        .args(["set-param", &id.to_string(), "Props", props])
+                        .output()
+                        .expect("source properties");
+                    assert!(changed.status.success());
+                    let target_frames = recorded_frames() + 8_192;
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while recorded_frames() < target_frames {
+                        graph.iterate(Duration::from_millis(10));
+                        assert!(
+                            !graph.diagnostics().failed && Instant::now() < deadline,
+                            "no source signal"
+                        );
+                    }
+                    let data = fs::read(&path).expect("generated stereo samples");
+                    for frame in data.as_chunks::<8>().0.iter().rev().take(1_024) {
+                        let observed = frame.as_chunks::<4>().0;
+                        for (channel, sample) in observed.iter().zip(expected) {
+                            let actual = f32::from_ne_bytes(*channel);
+                            assert!(
+                                (actual - sample).abs() < 1e-5,
+                                "{} {props} expected {sample}, got {actual}",
+                                plan.node_name
+                            );
+                        }
+                    }
+                }
+            }
+            graph.teardown().expect("tear down source graph");
         }
 
         fn assert_driver_stable<P: GraphProcessor>(graph: &ActiveGraph<P>, plans: &[EndpointPlan]) {
