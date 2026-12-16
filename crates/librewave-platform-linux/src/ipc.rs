@@ -13,6 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const TICK_INTERVAL: Duration = Duration::from_millis(5);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -278,12 +279,30 @@ where
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
+                wait_ready(&listener.listener, libc::POLLIN, TICK_INTERVAL)?;
             }
             Err(error) => return Err(error),
         }
     }
     remove_owned_socket(&listener.path, listener.identity)
+}
+
+// Wait at most one supervision interval. On hangup, error or interruption
+// return to the nonblocking operation for EOF, errno or a shutdown check.
+fn wait_ready(socket: &impl AsRawFd, events: i16, timeout: Duration) -> io::Result<()> {
+    let mut fd = libc::pollfd { fd: socket.as_raw_fd(), events, revents: 0 };
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: timeout.min(TICK_INTERVAL).subsec_nanos().cast_signed().into(),
+    };
+    // SAFETY: one live descriptor, a valid timeout and no signal mask change.
+    if unsafe { libc::ppoll(&raw mut fd, 1, &raw const timeout, std::ptr::null()) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn read_frame<T: FnMut()>(
@@ -292,8 +311,10 @@ fn read_frame<T: FnMut()>(
     tick: &mut T,
 ) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + timeout;
+    let readable = |socket: &UnixStream, left| wait_ready(socket, libc::POLLIN, left);
     let mut length = [0; 4];
-    read_exact_until(stream, &mut length, deadline, tick, Instant::now).map_err(map_eof)?;
+    read_exact_until(stream, &mut length, deadline, tick, Instant::now, readable)
+        .map_err(map_eof)?;
     let length = u32::from_be_bytes(length) as usize;
     if length > MAX_FRAME_SIZE {
         return Err(io::Error::new(
@@ -302,7 +323,8 @@ fn read_frame<T: FnMut()>(
         ));
     }
     let mut payload = vec![0; length];
-    read_exact_until(stream, &mut payload, deadline, tick, Instant::now).map_err(map_eof)?;
+    read_exact_until(stream, &mut payload, deadline, tick, Instant::now, readable)
+        .map_err(map_eof)?;
     Ok(payload)
 }
 
@@ -319,16 +341,17 @@ fn read_exact_until<R: Read, T: FnMut(), N: FnMut() -> Instant>(
     deadline: Instant,
     tick: &mut T,
     mut now: N,
+    wait: impl Fn(&R, Duration) -> io::Result<()>,
 ) -> io::Result<()> {
     while !buffer.is_empty() {
-        let left = remaining(deadline, now())?;
+        remaining(deadline, now())?;
         match reader.read(buffer) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => buffer = &mut buffer[count..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 tick();
-                std::thread::sleep(left.min(Duration::from_millis(5)));
+                wait(reader, remaining(deadline, now())?)?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -345,16 +368,17 @@ fn write_all_until<W: Write, T: FnMut(), N: FnMut() -> Instant>(
     deadline: Instant,
     tick: &mut T,
     mut now: N,
+    wait: impl Fn(&W, Duration) -> io::Result<()>,
 ) -> io::Result<()> {
     while !buffer.is_empty() {
-        let left = remaining(deadline, now())?;
+        remaining(deadline, now())?;
         match writer.write(buffer) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => buffer = &buffer[count..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 tick();
-                std::thread::sleep(left.min(Duration::from_millis(5)));
+                wait(writer, remaining(deadline, now())?)?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -379,7 +403,9 @@ fn write_frame<T: FnMut()>(
     timeout: Duration,
     tick: &mut T,
 ) -> io::Result<()> {
-    write_all_until(stream, frame, Instant::now() + timeout, tick, Instant::now)
+    write_all_until(stream, frame, Instant::now() + timeout, tick, Instant::now, |socket, left| {
+        wait_ready(socket, libc::POLLOUT, left)
+    })
 }
 
 fn codec_io_error(error: &CodecError) -> io::Error {
@@ -565,11 +591,23 @@ mod tests {
             let deadline = start + Duration::from_millis(250);
             let mut bytes = [0; 8];
             let result = if write {
-                write_all_until(&mut trickle, &bytes, deadline, &mut || ticks += 1, || clock.get())
+                write_all_until(
+                    &mut trickle,
+                    &bytes,
+                    deadline,
+                    &mut || ticks += 1,
+                    || clock.get(),
+                    |_, _| unreachable!(),
+                )
             } else {
-                read_exact_until(&mut trickle, &mut bytes, deadline, &mut || ticks += 1, || {
-                    clock.get()
-                })
+                read_exact_until(
+                    &mut trickle,
+                    &mut bytes,
+                    deadline,
+                    &mut || ticks += 1,
+                    || clock.get(),
+                    |_, _| unreachable!(),
+                )
             };
             assert_eq!(result.expect_err("absolute timeout").kind(), io::ErrorKind::TimedOut);
             assert_eq!(ticks, 3);
@@ -601,6 +639,27 @@ mod tests {
         let payload =
             read_frame(&mut client, Duration::from_secs(1), &mut || {}).expect("response");
         assert_eq!(decode_response(&payload).expect("decode").request_id, 7);
+    }
+
+    #[test]
+    fn stalled_frame_keeps_running_maintenance_and_detects_hangup() {
+        let (server, mut client) = UnixStream::pair().expect("socket pair");
+        client.write_all(&[0, 0, 0, 4, b'{']).expect("partial payload");
+        let mut ticks = 0;
+        let error = handle_connection_with_tick(
+            server,
+            PeerCredentialPolicy::current_user(),
+            Duration::from_secs(1),
+            |_| panic!("incomplete request reached handler"),
+            &mut || {
+                ticks += 1;
+                if ticks == 5 {
+                    client.shutdown(std::net::Shutdown::Write).expect("hang up");
+                }
+            },
+        )
+        .expect_err("truncated request");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
