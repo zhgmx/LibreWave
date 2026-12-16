@@ -350,6 +350,64 @@ fn missing_device_or_service_does_not_construct_an_audio_host() {
     assert_eq!(control.creates.get(), 0);
 }
 
+fn observe_services(
+    audio: &mut AudioSupervisor<FakeHost>,
+    device: &UsbDeviceCandidate,
+    pipewire: Option<&str>,
+    wireplumber: Option<&str>,
+) {
+    let invocations = HostServiceInvocations {
+        pipewire: pipewire.map(str::to_owned),
+        wireplumber: wireplumber.map(str::to_owned),
+    };
+    reconcile(
+        audio,
+        ReconcileContext {
+            candidate: Some(device),
+            pipewire: &ServiceState::Available,
+            wireplumber: &ServiceState::Available,
+            invocations: &invocations,
+            allow_start: true,
+        },
+    );
+}
+
+#[test]
+fn service_identities_learned_after_startup_detect_restarts() {
+    let device = candidate();
+    for (pipewire, wireplumber) in [(Some("pw2"), None), (None, Some("wp2"))] {
+        let (mut audio, control) = supervisor();
+        tick(&mut audio, Some(&device), true);
+        observe_services(&mut audio, &device, Some("pw1"), None);
+        observe_services(&mut audio, &device, None, Some("wp1"));
+        tick(&mut audio, Some(&device), true);
+        assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+        assert!(!control.events.borrow().contains(&"cleanup"));
+        observe_services(&mut audio, &device, pipewire, wireplumber);
+        assert_eq!(reason(&audio), MixerInactiveReason::AudioAttemptFailed);
+        assert!(control.events.borrow().contains(&"cleanup"));
+        audio.retry_at = Instant::now();
+        observe_services(&mut audio, &device, pipewire, wireplumber);
+        assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+        assert_eq!(control.creates.get(), 2);
+    }
+}
+
+#[test]
+fn a_failed_service_lookup_during_resume_preserves_the_graph_identity() {
+    let device = candidate();
+    let (mut audio, control) = supervisor();
+    observe_services(&mut audio, &device, None, Some("original"));
+    control.live_graph.set(true);
+    tick(&mut audio, None, true);
+    tick(&mut audio, Some(&device), true);
+    assert!(control.events.borrow().contains(&"retry"));
+    assert_eq!(control.creates.get(), 1);
+    observe_services(&mut audio, &device, None, Some("replacement"));
+    assert!(audio.parked.is_none());
+    assert_eq!(reason(&audio), MixerInactiveReason::AudioAttemptFailed);
+}
+
 #[test]
 fn inconclusive_service_probes_do_not_interrupt_a_healthy_attempt() {
     use librewave_core::ServiceFailureReason::{NotRunning, ProbeFailed};
