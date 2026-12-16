@@ -1132,3 +1132,30 @@ fn non_finite_rate_match_input_is_terminal_after_prepare() {
     assert!(matcher.needs_reset());
     assert!(output.iter().all(|sample| *sample == 3.0));
 }
+
+#[test]
+fn bounded_meter_windows_weight_frames_and_reuse_slots_without_allocating() {
+    let (mut engine, _stager) = engine_with(&default_controls(), 3);
+    let order = [EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix];
+    let channels = [MICROPHONE, APPLICATION];
+    let pulse = report(run_two(&mut engine, 1, &[0.0; 2], &[1.0, 0.0], channels, order).0).meters();
+    let quiet = report(run_two(&mut engine, 3, &[0.0; 6], &[0.0; 6], channels, order).0).meters();
+    let (mut publisher, mut reader) =
+        MeterPublisher::window(std::num::NonZeroUsize::new(2).expect("two slots"));
+    let ((), allocations) = count_allocator_operations(|| {
+        for _ in 0..64 {
+            assert!(publisher.try_publish(quiet));
+            assert!(publisher.try_publish(pulse));
+            assert!(!publisher.try_publish(pulse));
+            let meters = reader.try_take().expect("two blocks");
+            let output = meters.endpoint(EndpointId::StreamMix).expect("stream");
+            assert_eq!(output.left().peak(), 1.0);
+            assert_eq!(output.left().rms(), 0.5);
+            assert_eq!(output.right().peak(), 0.0);
+            assert_eq!(reader.try_take(), None);
+            assert!(publisher.try_publish(quiet));
+            assert_eq!(reader.try_take(), Some(quiet));
+        }
+    });
+    assert_eq!(allocations, 0);
+}

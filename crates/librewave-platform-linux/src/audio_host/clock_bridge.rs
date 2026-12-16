@@ -15,8 +15,11 @@ use librewave_engine::{
     RateMatchControllerError, RateMatchError, RateMatcher, RateMatcherConfig, StageError,
 };
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+const METER_WINDOW_BLOCKS: NonZeroUsize = NonZeroUsize::new(64).expect("nonempty meter window");
 
 pub(super) mod observation;
 mod spsc;
@@ -828,7 +831,7 @@ impl ClockBridgeParts {
         .map_err(|_| BridgeBuildError::EngineConfig)?;
         let (engine, stager) = MixerEngine::new(mixer_config, controls, outputs)
             .map_err(|_| BridgeBuildError::ControlMapping)?;
-        let (meter_publisher, meters) = MeterPublisher::channel();
+        let (meter_publisher, meters) = MeterPublisher::window(METER_WINDOW_BLOCKS);
         let shared = Arc::new(SharedAttempt {
             attempt_epoch: config.attempt_epoch,
             state: AtomicU8::new(BridgeState::Allocated as u8),

@@ -67,6 +67,7 @@ impl SourceMeter {
 pub struct BlockMeters {
     sources: [SourceMeter; MAX_SOURCES],
     source_count: usize,
+    frames: f64,
     endpoints: [StereoMeter; OUTPUT_COUNT],
 }
 
@@ -75,12 +76,41 @@ impl BlockMeters {
         let mut meters = Self {
             sources: [SourceMeter::EMPTY; MAX_SOURCES],
             source_count: config.sources().len(),
+            frames: 0.0,
             endpoints: [StereoMeter::ZERO; OUTPUT_COUNT],
         };
         for (index, source) in config.sources().iter().copied().enumerate() {
             meters.sources[index].source = source;
         }
         meters
+    }
+
+    pub(crate) fn include(&mut self, next: &Self) {
+        if self.frames == 0.0
+            || !self.sources().iter().map(|s| s.source).eq(next.sources().iter().map(|s| s.source))
+        {
+            *self = *next;
+            return;
+        }
+        let channel = |first: ChannelMeter, second: ChannelMeter| {
+            ChannelAccumulator {
+                peak: first.peak.max(second.peak),
+                sum_squares: f64::from(first.rms).powi(2) * self.frames
+                    + f64::from(second.rms).powi(2) * next.frames,
+            }
+            .finish(self.frames + next.frames)
+        };
+        let merge = |first: &mut StereoMeter, second: StereoMeter| {
+            first.left = channel(first.left, second.left);
+            first.right = channel(first.right, second.right);
+        };
+        for (first, second) in self.sources.iter_mut().zip(next.sources()) {
+            merge(&mut first.meter, second.meter);
+        }
+        for (first, second) in self.endpoints.iter_mut().zip(next.endpoints) {
+            merge(first, second);
+        }
+        self.frames += next.frames;
     }
 
     pub fn map_sources(&mut self, mut map: impl FnMut(SourceId) -> Option<SourceId>) {
@@ -158,6 +188,7 @@ pub(crate) fn finish_block(
     #[allow(clippy::cast_precision_loss)]
     let frames = frames as f64;
     let mut meters = BlockMeters::zero(config);
+    meters.frames = frames;
     for (index, source) in config.sources().iter().copied().enumerate() {
         meters.sources[index] = SourceMeter { source, meter: sources[index].finish(frames) };
     }
