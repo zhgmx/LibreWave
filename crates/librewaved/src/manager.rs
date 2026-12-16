@@ -384,25 +384,20 @@ impl Daemon {
         } else {
             self.poll_services();
         }
-        let candidate = if self.candidates.len() == 1 {
-            self.candidates.values().next().cloned()
-        } else {
-            None
-        };
+        let candidate =
+            if self.candidates.len() == 1 { self.candidates.values().next() } else { None };
         let audio = &self.snapshot().audio;
-        let pipewire = audio.pipewire.clone();
-        let wireplumber = audio.wireplumber.clone();
-        let profile = self.snapshot().mixer.profile.clone();
         let previous_runtime = supervisor.runtime();
-        let invocations = self.audio_invocations.clone();
-        supervisor.tick(crate::audio::ReconcileContext {
-            candidate: candidate.as_ref(),
-            pipewire: &pipewire,
-            wireplumber: &wireplumber,
-            invocations: &invocations,
-            profile: &profile,
+        let start = supervisor.reconcile(crate::audio::ReconcileContext {
+            candidate,
+            pipewire: &audio.pipewire,
+            wireplumber: &audio.wireplumber,
+            invocations: &self.audio_invocations,
             allow_start,
-            admission: &mut |candidate| {
+        });
+        if let Some(request) = start {
+            let profile = self.snapshot().mixer.profile.clone();
+            supervisor.start_attempt(request, &profile, &mut |candidate| {
                 self.admit_audio_candidate(candidate, librewave_core::Origin::Recovery).map_err(
                     |error| match error.kind {
                         IpcErrorKind::AudioAccess { error } => {
@@ -416,8 +411,8 @@ impl Daemon {
                         },
                     },
                 )
-            },
-        });
+            });
+        }
         supervisor.poll_meters();
         if supervisor.runtime() != previous_runtime
             && supervisor.runtime() == MixerRuntimeState::Active

@@ -100,14 +100,18 @@ struct RunningAttempt<H> {
 
 type HostFactory<H> = dyn FnMut(ClockAttemptEpoch, &MixerProfile) -> Result<H, LinuxAudioError>;
 
+#[derive(Clone, Copy)]
 pub(super) struct ReconcileContext<'a> {
     pub candidate: Option<&'a UsbDeviceCandidate>,
     pub pipewire: &'a ServiceState,
     pub wireplumber: &'a ServiceState,
     pub invocations: &'a HostServiceInvocations,
-    pub profile: &'a MixerProfile,
     pub allow_start: bool,
-    pub admission: &'a mut dyn FnMut(&UsbDeviceCandidate) -> Result<(), LinuxAudioError>,
+}
+
+pub(super) struct StartRequest {
+    candidate: UsbDeviceCandidate,
+    invocations: HostServiceInvocations,
 }
 
 pub(super) struct AudioSupervisor<H = ComposedAudioHost> {
@@ -249,22 +253,15 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         Ok(())
     }
 
-    pub(super) fn tick(&mut self, context: ReconcileContext<'_>) {
-        let ReconcileContext {
-            candidate,
-            pipewire,
-            wireplumber,
-            invocations,
-            profile,
-            allow_start,
-            admission,
-        } = context;
+    pub(super) fn reconcile(&mut self, context: ReconcileContext<'_>) -> Option<StartRequest> {
+        let ReconcileContext { candidate, pipewire, wireplumber, invocations, allow_start } =
+            context;
         let now = Instant::now();
         if !self.enabled {
             if (self.attempt.is_some() || self.parked.is_some()) && now >= self.retry_at {
                 let _ = self.stop();
             }
-            return;
+            return None;
         }
         let services_ready = matches!(pipewire, ServiceState::Available)
             && matches!(wireplumber, ServiceState::Available);
@@ -273,7 +270,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                 || services_restarted(self.invocations.as_ref(), invocations))
             && self.release_parked().is_err()
         {
-            return;
+            return None;
         }
         if self
             .attempt
@@ -281,7 +278,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             .is_some_and(|attempt| attempt.lifecycle.state() != LifecycleState::Ready)
             && now < self.retry_at
         {
-            return;
+            return None;
         }
         if let Some(attempt) = self.attempt.as_mut() {
             let same_candidate = candidate == Some(&attempt.candidate);
@@ -318,7 +315,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                     eprintln!("librewaved: audio cleanup pending: {error:?}");
                     self.reason = MixerInactiveReason::CleanupPending;
                     self.retry_at = now + RETRY_INTERVAL;
-                    return;
+                    return None;
                 }
                 if retain {
                     self.parked = self.attempt.take().map(|attempt| attempt.host);
@@ -329,30 +326,30 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                     self.retry_at = now + RETRY_INTERVAL;
                 }
             } else {
-                return;
+                return None;
             }
         }
         if !services_ready {
             self.reason = MixerInactiveReason::HostServicesUnavailable;
-            return;
+            return None;
         }
         let Some(candidate) = candidate else {
             self.reason = MixerInactiveReason::NoSingleDevice;
-            return;
+            return None;
         };
         if !allow_start || self.attempt.is_some() || now < self.retry_at {
-            return;
+            return None;
         }
-        self.start_attempt(candidate, profile, invocations, admission);
+        Some(StartRequest { candidate: candidate.clone(), invocations: invocations.clone() })
     }
 
-    fn start_attempt(
+    pub(super) fn start_attempt(
         &mut self,
-        candidate: &UsbDeviceCandidate,
+        request: StartRequest,
         profile: &MixerProfile,
-        invocations: &HostServiceInvocations,
         admission: &mut dyn FnMut(&UsbDeviceCandidate) -> Result<(), LinuxAudioError>,
     ) {
+        let StartRequest { candidate, invocations } = request;
         let now = Instant::now();
         let Ok(epoch) = ClockAttemptEpoch::try_new(self.next_epoch) else {
             self.reason = MixerInactiveReason::AudioAttemptFailed;
@@ -384,13 +381,12 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                 }
             }
         };
-        let mut attempt =
-            RunningAttempt { candidate: candidate.clone(), lifecycle: AudioLifecycle::new(), host };
+        let mut attempt = RunningAttempt { candidate, lifecycle: AudioLifecycle::new(), host };
         self.meter_frame = None;
-        match attempt.lifecycle.start(&mut attempt.host, Some(candidate), admission) {
+        match attempt.lifecycle.start(&mut attempt.host, Some(&attempt.candidate), admission) {
             Ok(()) => {
                 self.next_reconcile = Instant::now() + RECONCILE_INTERVAL;
-                self.invocations = Some(invocations.clone());
+                self.invocations = Some(invocations);
                 self.attempt = Some(attempt);
             }
             Err(error) => {
