@@ -8,60 +8,34 @@ pub use persistence::PersistenceError;
 mod manager;
 
 use librewave_core::{
-    AudioCardSnapshot, AudioSnapshot, DeviceAdmissionSnapshot, DeviceConnection, DeviceId,
-    DeviceSnapshot, ServiceFailureReason, ServiceState, Snapshot,
+    AudioCardSnapshot, DeviceAdmissionSnapshot, DeviceConnection, DeviceId, DeviceSnapshot,
+    ServiceFailureReason, ServiceState,
 };
-use librewave_platform_linux::{DiscoveryReport, ServiceAvailability, UsbDeviceCandidate};
+use librewave_platform_linux::{ServiceAvailability, UsbDeviceCandidate};
 pub use manager::Daemon;
-use manager::DeviceIdAllocator;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-fn snapshot_from_discovery(
-    allocator: &mut DeviceIdAllocator,
-    discovery: DiscoveryReport,
-    audio: AudioSnapshot,
-) -> (Snapshot, BTreeMap<DeviceId, UsbDeviceCandidate>) {
-    let mut devices: Vec<_> = discovery
-        .devices
-        .into_iter()
-        .map(|device| {
-            let id = allocator.id_for(&device.topology);
-            (
-                device.clone(),
-                DeviceSnapshot {
-                    id,
-                    model: device.identity.model(),
-                    connection: DeviceConnection::Connected,
-                    audio_cards: device
-                        .alsa_cards
-                        .into_iter()
-                        .map(|card| AudioCardSnapshot {
-                            number: card.number,
-                            id: card.id,
-                            name: card.name,
-                        })
-                        .collect(),
-                    admission: DeviceAdmissionSnapshot::not_inspected(),
-                },
-            )
-        })
-        .collect();
-    devices.sort_by_key(|(_, device)| device.id);
-    let mut candidates = BTreeMap::new();
-    for (candidate, device) in &mut devices {
-        candidates.insert(device.id, candidate.clone());
+fn device_snapshot(
+    id: DeviceId,
+    candidate: &UsbDeviceCandidate,
+    previous: Option<&DeviceSnapshot>,
+) -> DeviceSnapshot {
+    DeviceSnapshot {
+        id,
+        model: candidate.identity.model(),
+        connection: DeviceConnection::Connected,
+        audio_cards: candidate
+            .alsa_cards
+            .iter()
+            .map(|card| AudioCardSnapshot {
+                number: card.number,
+                id: card.id.clone(),
+                name: card.name.clone(),
+            })
+            .collect(),
+        admission: previous
+            .map_or_else(DeviceAdmissionSnapshot::not_inspected, |device| device.admission.clone()),
     }
-    let snapshots = devices.into_iter().map(|(_, device)| device).collect();
-    (
-        Snapshot {
-            generation: 0,
-            devices: snapshots,
-            audio,
-            mixer: librewave_core::MixerSnapshot::default(),
-        },
-        candidates,
-    )
 }
 
 fn service_state(availability: ServiceAvailability) -> ServiceState {

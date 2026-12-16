@@ -12,7 +12,7 @@ use crate::persistence::{
     DesiredState, DesiredStateStore, DesiredWave3Controls, FileDesiredStateStore,
     FileMixerStateStore, MixerStateStore,
 };
-use crate::{PersistenceError, audio::AudioSupervisor, control, snapshot_from_discovery};
+use crate::{PersistenceError, audio::AudioSupervisor, control, device_snapshot};
 use librewave_core::{
     AdmissionError, Command, DeviceAdmissionSnapshot, DeviceConnection, DeviceGeneration, DeviceId,
     DeviceSnapshot, DeviceWriteAccess, DeviceWriteLockReason, Event, MixRoute, MixTarget,
@@ -20,8 +20,6 @@ use librewave_core::{
     Wave3ConfigSnapshot, Wave3Control,
 };
 use librewave_ipc::{IpcError, IpcErrorKind, Response};
-#[cfg(test)]
-use librewave_platform_linux::HostAudioInventory;
 use librewave_platform_linux::{
     HostServiceInvocations, LinuxInventory, UsbDeviceCandidate, UsbTopology, Wave3UsbConnection,
     admission_error,
@@ -1469,35 +1467,33 @@ impl Daemon {
     fn refresh_inventory(&mut self, origin: librewave_core::Origin) -> Option<Event> {
         self.poll_services();
         let discovery = self.inventory.discover(&self.paths);
-        let audio = self.snapshot().audio.clone();
-        let (mut snapshot, candidates) =
-            snapshot_from_discovery(&mut self.allocator, discovery, audio);
-        snapshot.mixer = self.snapshot().mixer.clone();
-        for device in &mut snapshot.devices {
-            if let Some(previous) =
-                self.snapshot().devices.iter().find(|previous| previous.id == device.id)
-            {
-                device.admission = previous.admission.clone();
-            }
-        }
-        self.next_inventory = Instant::now() + INVENTORY_INTERVAL;
-        self.candidates = candidates;
+        self.candidates = discovery
+            .devices
+            .into_iter()
+            .map(|candidate| (self.allocator.id_for(&candidate.topology), candidate))
+            .collect();
         self.connections.retain(|id, _| self.candidates.contains_key(id));
-        self.state.replace(snapshot, origin)
-    }
-
-    #[cfg(test)]
-    fn snapshot_from_inventory(
-        &mut self,
-        inventory: HostAudioInventory,
-    ) -> (Snapshot, BTreeMap<DeviceId, UsbDeviceCandidate>) {
-        snapshot_from_discovery(
-            &mut self.allocator,
-            inventory.discovery,
-            librewave_core::AudioSnapshot {
-                pipewire: crate::service_state(inventory.services.pipewire),
-                wireplumber: crate::service_state(inventory.services.wireplumber),
+        let current = self.state.snapshot();
+        let devices: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|(&id, candidate)| {
+                let previous = current.devices.iter().find(|device| device.id == id);
+                device_snapshot(id, candidate, previous)
+            })
+            .collect();
+        self.next_inventory = Instant::now() + INVENTORY_INTERVAL;
+        if devices == current.devices {
+            return None;
+        }
+        self.state.replace(
+            Snapshot {
+                generation: current.generation,
+                devices,
+                audio: current.audio.clone(),
+                mixer: current.mixer.clone(),
             },
+            origin,
         )
     }
 
@@ -1735,7 +1731,7 @@ fn outcome_observed(outcome: &ConnectionOutcome) -> Option<Wave3ConfigSnapshot> 
 }
 
 #[derive(Default)]
-pub(crate) struct DeviceIdAllocator {
+struct DeviceIdAllocator {
     ids_by_topology: BTreeMap<UsbTopology, DeviceId>,
     next_id: u64,
 }
@@ -1747,7 +1743,7 @@ impl DeviceIdAllocator {
         Self { ids_by_topology: BTreeMap::new(), next_id }
     }
 
-    pub(crate) fn id_for(&mut self, topology: &UsbTopology) -> DeviceId {
+    fn id_for(&mut self, topology: &UsbTopology) -> DeviceId {
         if let Some(id) = self.ids_by_topology.get(topology) {
             return *id;
         }
