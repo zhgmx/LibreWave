@@ -381,6 +381,31 @@ fn a_late_right_channel_sample_survives_silent_blocks_and_muting() {
 }
 
 #[test]
+fn shared_samples_are_checked_again_when_the_next_block_reuses_storage() {
+    let (mut engine, _stager) = engine_with(&default_controls(), 1);
+    let order = [EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix];
+    let mut shared = [0.0; 2];
+    let mut process = |samples: &[f32]| {
+        run_two(&mut engine, 1, samples, samples, [MICROPHONE, APPLICATION], order)
+    };
+    let (quiet, data) = process(&shared);
+    assert_eq!(report(quiet).meters().source(APPLICATION), Some(StereoMeter::ZERO));
+    assert_eq!(data[1], [0.0, 0.0]);
+
+    shared[1] = -0.25;
+    let (live, data) = process(&shared);
+    assert_eq!(report(live).meters().source(APPLICATION).expect("source").right().peak(), 0.25);
+    assert_eq!(data[0], [0.0, -0.25]);
+    assert_eq!(data[1], [0.0, -0.5]);
+
+    shared[1] = f32::NAN;
+    assert_eq!(
+        process(&shared).0,
+        Err(ProcessError::NonFiniteInput { source: MICROPHONE, sample_index: 1 })
+    );
+}
+
+#[test]
 fn large_opposing_finite_samples_remain_finite_and_deterministic() {
     let initial = [
         controls(MICROPHONE, true, 12.0, true, 12.0),

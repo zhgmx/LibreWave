@@ -1616,11 +1616,10 @@ impl GraphClockProcessor {
                 librewave_engine::MAX_SOURCES];
             engine_inputs[0] =
                 InputBuffer::new(MICROPHONE_SOURCE_ID, &self.microphone_input[..sample_count]);
-            for (index, (source, buffer)) in
-                self.software_sources.iter().zip(&self.software_input).enumerate()
-            {
-                let samples = if missed { &self.silent_input } else { buffer };
-                engine_inputs[index + 1] = InputBuffer::new(*source, &samples[..sample_count]);
+            for (index, (input, buffer)) in inputs.iter().zip(&self.software_input).enumerate() {
+                let samples =
+                    if missed || !input.signal.connected { &self.silent_input } else { buffer };
+                engine_inputs[index + 1] = InputBuffer::new(input.source, &samples[..sample_count]);
             }
             let monitor = &mut self.monitor_output[monitor_start..monitor_start + sample_count];
             let mut engine_outputs = [
@@ -1768,7 +1767,6 @@ fn prepare_system_input(
         if system.left.is_some() || system.right.is_some() {
             return fault(shared, BridgeError::MissingSystemBuffer);
         }
-        interleaved.fill(0.0);
         return Ok(());
     }
     let (Some(left), Some(right)) = (system.left, system.right) else {

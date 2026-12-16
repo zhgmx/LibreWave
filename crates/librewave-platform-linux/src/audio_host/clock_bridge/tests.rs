@@ -2491,4 +2491,13 @@ fn additional_software_input_reaches_independent_mixes_and_meters() {
     }
     let meters = parts.meters.try_take().expect("actual meter frame");
     assert!((meters.source(source).expect("source meter").left().peak() - 0.5).abs() < 0.0001);
+
+    positions.graph = report.end_frame;
+    positions.graph_time += scaled_frame_time(frames, 0);
+    publish_capture(&mut parts, &mut positions, frames, 0.25);
+    process_graph(&mut parts, &mut positions, frames, GraphInputSignal::unconnected(), &mut output);
+    assert_eq!(output.monitor_left[..frames], output.microphone_left[..frames]);
+    assert_eq!(output.monitor_right[..frames], output.microphone_right[..frames]);
+    let meters = parts.meters.try_take().expect("meters after disconnect");
+    assert_eq!(meters.source(source), Some(librewave_engine::StereoMeter::ZERO));
 }
