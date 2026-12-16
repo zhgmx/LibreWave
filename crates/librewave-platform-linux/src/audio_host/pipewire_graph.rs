@@ -1545,15 +1545,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "private move failed: {observed:?}");
             }
             assert!(!graph.diagnostics().failed, "routing interrupted the mixer callback");
-            assert!(
-                server
-                    .command("wpctl")
-                    .args(["settings", "linking.allow-moving-streams", "false"])
-                    .stdout(Stdio::null())
-                    .status()
-                    .expect("disable private movement")
-                    .success()
-            );
+            server.disable_stream_moves();
             let deadline = Instant::now() + Duration::from_secs(2);
             let revision = loop {
                 graph.iterate(Duration::from_millis(10));
@@ -2177,6 +2169,23 @@ mod tests {
                     unsafe { std::env::set_var(name, value) };
                 }
                 Self { child, root, prior_environment }
+            }
+
+            fn disable_stream_moves(&self) {
+                let status = self
+                    .command("pw-metadata")
+                    .args([
+                        "-n",
+                        "sm-settings",
+                        "0",
+                        "linking.allow-moving-streams",
+                        "false",
+                        "Spa:String:JSON",
+                    ])
+                    .stdout(Stdio::null())
+                    .status()
+                    .expect("disable private movement");
+                assert!(status.success());
             }
 
             fn command(&self, program: &str) -> Command {
