@@ -285,7 +285,8 @@ where
     let mut connections: Vec<Connection> = Vec::with_capacity(MAX_CONNECTIONS);
     let mut descriptors = Vec::with_capacity(MAX_CONNECTIONS + 1);
     while !should_shutdown() {
-        if connections.is_empty() {
+        let ran_control_tick = connections.is_empty();
+        if ran_control_tick {
             control_tick();
         } else {
             maintenance_tick();
@@ -310,27 +311,35 @@ where
             });
         }
         wait_ready(&mut descriptors, timeout)?;
-        if should_shutdown() {
-            break;
-        }
+        let mut stopping = should_shutdown();
         let mut events = descriptors.iter().map(|fd| fd.revents != 0);
         connections.retain_mut(|connection| {
-            if events.next() != Some(true) && Instant::now() < connection.transfer.deadline {
+            if stopping
+                || (events.next() != Some(true) && Instant::now() < connection.transfer.deadline)
+            {
                 return true;
             }
-            match connection.advance(&mut handler, &mut maintenance_tick) {
+            let pending = match connection.advance(&mut handler, &mut maintenance_tick) {
                 Ok(complete) => !complete,
                 Err(error) => {
                     report_connection_error(error);
                     false
                 }
-            }
+            };
+            stopping = should_shutdown();
+            pending
         });
+        if stopping {
+            break;
+        }
         if !accepting || events.next() != Some(true) {
             continue;
         }
-        if !connections.is_empty() {
+        if !ran_control_tick {
             control_tick();
+            if should_shutdown() {
+                break;
+            }
         }
         let stream = match listener.listener.accept() {
             Ok((stream, _)) => stream,
@@ -755,6 +764,102 @@ mod tests {
         assert_eq!(errors.len(), 0, "{errors:?}");
         assert_eq!(commands, [Command::GetStatus, Command::GetDesktopDefaults, Command::GetStatus]);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn partial_socket_writes_resume_from_the_first_unsent_byte() {
+        let (mut server, mut client) = UnixStream::pair().expect("socket pair");
+        server.set_nonblocking(true).expect("nonblocking server");
+        let limit: libc::c_int = 4096;
+        let size = libc::socklen_t::try_from(std::mem::size_of_val(&limit)).expect("integer size");
+        // SAFETY: the socket is open and the pointer covers exactly one live option value.
+        let result = unsafe {
+            libc::setsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const limit).cast(),
+                size,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        let bytes: Vec<_> = (0..=250_u8).cycle().take(64 * 1024).collect();
+        let mut transfer = Transfer::new(Frame::Outgoing(bytes.clone()), Duration::from_secs(2));
+        let mut received = vec![0; bytes.len()];
+        client.set_read_timeout(Some(Duration::from_secs(1))).expect("read deadline");
+        let mut offset = 0;
+        loop {
+            let complete = transfer.advance(&mut server, &mut || {}, Instant::now).expect("write");
+            assert!(transfer.offset > offset);
+            client.read_exact(&mut received[offset..transfer.offset]).expect("drain socket");
+            if complete {
+                break;
+            }
+            offset = transfer.offset;
+        }
+        assert!(offset > 0, "reply should require multiple writes");
+        assert_eq!(received, bytes);
+    }
+
+    fn dispatch_control_ticks(partial_clients: usize, stop_after: usize) -> Vec<usize> {
+        use std::cell::{Cell, OnceCell, RefCell};
+
+        let path = std::env::temp_dir()
+            .join(format!("librewave-batch-{}-{partial_clients}.sock", std::process::id()));
+        let frame = encode_request(&RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 7,
+            command: Command::GetStatus,
+        })
+        .expect("request");
+        let clients = OnceCell::new();
+        let ticks = Cell::new(0);
+        let mut resumed = false;
+        let dispatched = RefCell::new(Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        serve_with_tick(
+            &path,
+            |_| {
+                dispatched.borrow_mut().push(ticks.get());
+                Ok(Response::Status { snapshot: librewave_core::Snapshot::empty() })
+            },
+            || {
+                ticks.set(ticks.get() + 1);
+                clients.get_or_init(|| {
+                    (0..=partial_clients)
+                        .map(|index| {
+                            let mut client = UnixStream::connect(&path).expect("connect");
+                            let bytes = if index < partial_clients { &frame[..1] } else { &frame };
+                            client.write_all(bytes).expect("queue request");
+                            client
+                        })
+                        .collect::<Vec<_>>()
+                });
+            },
+            || {
+                if !resumed && ticks.get() == partial_clients {
+                    resumed = true;
+                    for mut client in &clients.get().expect("connected")[..partial_clients] {
+                        client.write_all(&frame[1..]).expect("finish pending frame");
+                    }
+                }
+            },
+            |error| panic!("connection failed: {error}"),
+            || dispatched.borrow().len() >= stop_after || Instant::now() >= deadline,
+        )
+        .expect("serve queued requests");
+        assert!(!path.exists());
+        dispatched.into_inner()
+    }
+
+    #[test]
+    fn completing_the_last_pending_request_keeps_control_work_before_the_next_accept() {
+        assert_eq!(dispatch_control_ticks(1, 2), [1, 2]);
+    }
+
+    #[test]
+    fn shutdown_skips_other_ready_requests_and_the_queued_client() {
+        assert_eq!(dispatch_control_ticks(2, 1), [2]);
     }
 
     #[test]
