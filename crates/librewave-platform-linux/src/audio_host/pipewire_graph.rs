@@ -394,7 +394,6 @@ impl<P: GraphProcessor> InactiveGraph<P> {
                 "node.sync-group" => "librewave.graph",
                 *pw::keys::NODE_DRIVER => "false",
                 "node.want-driver" => "true",
-                *pw::keys::NODE_ALWAYS_PROCESS => "true",
                 *pw::keys::NODE_PAUSE_ON_IDLE => "false",
                 "node.suspend-on-idle" => "false"
             },
@@ -2421,6 +2420,11 @@ context.modules = [
             run_cycles(&mut graph, 8);
             assert!(!graph.diagnostics().failed, "idle graph faulted");
             assert_eq!(graph.diagnostics().dropped_faults, 0);
+            assert_eq!(
+                graph.diagnostics().startup_incomplete_cycles,
+                0,
+                "the mixer ran before its internal links supplied all buffers"
+            );
             assert!(proof.idle.load(Ordering::Relaxed) >= 8);
             let plans: [EndpointPlan; 4] = plans.try_into().expect("four endpoint plans");
             assert_driver_stable(&graph, &plans);
