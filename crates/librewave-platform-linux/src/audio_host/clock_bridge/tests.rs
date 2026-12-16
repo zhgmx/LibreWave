@@ -1862,6 +1862,113 @@ fn fifo_shortage_and_overflow_are_terminal() {
 }
 
 #[test]
+fn one_missing_graph_period_advances_both_fifos_without_publishing_a_fake_clock() {
+    let mut parts = simulation_parts();
+    let mut positions = activate(&mut parts);
+    let frames = SIMULATION_PLAYBACK_PERIOD;
+    let mut output = OutputStorage::new();
+    let live = [0.25; SIMULATION_PLAYBACK_PERIOD];
+    publish_capture(&mut parts, &mut positions, frames * 2, 0.0);
+    let _ = parts.playback.graph_observation_reader.try_take();
+    let capture_before = parts.graph.capture_consumer.read_sequence();
+    let playback_before = parts.graph.playback_producer.write_sequence();
+    positions.graph += 256;
+    positions.graph_time += scaled_frame_time(frames, 0);
+    let actual = graph_observation(positions.graph, positions.graph_time, frames);
+    parts.control.try_stage_profile(&MixerProfile::default()).expect("stage live controls");
+    let (report, allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+        parts.graph.process(
+            actual,
+            &[GraphInput {
+                source: SYSTEM_SOURCE_ID,
+                signal: GraphInputSignal::connected(&live, &live),
+            }],
+            output.buffers(frames),
+        )
+    });
+    assert_eq!(allocations, 0);
+    let report = report.expect("resume");
+    assert_eq!(report.start_frame, positions.graph);
+    assert!(report.control_update_applied);
+    assert_eq!(parts.control.state(), BridgeState::Active);
+    assert_eq!(parts.graph.playback_producer.write_sequence() - playback_before, 512);
+    let captured = parts.graph.capture_consumer.read_sequence() - capture_before;
+    assert!((500..=524).contains(&captured));
+    assert_eq!(u64::try_from(report.capture_input_frames).expect("frame count"), captured);
+    assert_eq!(parts.playback.graph_observation_reader.try_take(), Ok(actual));
+    assert_eq!(parts.graph.capture_estimator.latest_output(), Some(actual.clock()));
+    let fill = parts.playback.consumer.available_frames().expect("fill");
+    let mut queued = vec![0.0; fill * 2];
+    parts.playback.consumer.peek_exact(&mut queued).expect("queued monitor");
+    let tail = &queued[queued.len() - 1024..];
+    for (previous, current) in tail[..512].iter().zip(&tail[512..]) {
+        assert!((current - previous - 0.25).abs() < 0.0001);
+    }
+}
+
+#[test]
+fn a_rejected_current_block_cannot_publish_the_missed_period() {
+    let mut parts = simulation_parts();
+    let mut positions = activate(&mut parts);
+    let frames = SIMULATION_PLAYBACK_PERIOD;
+    publish_capture(&mut parts, &mut positions, frames * 2, 0.0);
+    let capture = parts.graph.capture_consumer.read_sequence();
+    let playback = parts.graph.playback_producer.write_sequence();
+    let controller = parts.graph.capture_controller.integral();
+    positions.graph += 256;
+    positions.graph_time += scaled_frame_time(frames, 0);
+    let invalid = [f32::NAN; SIMULATION_PLAYBACK_PERIOD];
+    let mut output = OutputStorage::new();
+    assert!(matches!(
+        parts.graph.process(
+            graph_observation(positions.graph, positions.graph_time, frames),
+            &[GraphInput {
+                source: SYSTEM_SOURCE_ID,
+                signal: GraphInputSignal::connected(&invalid, &invalid)
+            }],
+            output.buffers(frames),
+        ),
+        Err(BridgeError::NonFinite { domain: BridgeClockDomain::PipeWireGraph, .. })
+    ));
+    assert_eq!(parts.graph.capture_consumer.read_sequence(), capture);
+    assert_eq!(parts.graph.playback_producer.write_sequence(), playback);
+    assert_eq!(parts.graph.capture_controller.integral(), controller);
+}
+
+#[test]
+fn a_second_period_capture_shortage_preserves_queued_controls_and_both_fifos() {
+    let mut parts = simulation_parts();
+    let mut positions = activate(&mut parts);
+    let frames = SIMULATION_PLAYBACK_PERIOD;
+    let fill = parts.graph.capture_consumer.available_frames().expect("capture fill");
+    parts
+        .graph
+        .capture_consumer
+        .peek_exact(&mut vec![0.0; fill - 384])
+        .expect("leave one and a half periods")
+        .commit();
+    let capture = parts.graph.capture_consumer.read_sequence();
+    let playback = parts.graph.playback_producer.write_sequence();
+    positions.graph += 256;
+    positions.graph_time += scaled_frame_time(frames, 0);
+    parts.control.try_stage_profile(&MixerProfile::default()).expect("stage controls");
+    assert!(matches!(
+        parts.graph.process(
+            graph_observation(positions.graph, positions.graph_time, frames),
+            &[GraphInput { source: SYSTEM_SOURCE_ID, signal: GraphInputSignal::unconnected() }],
+            OutputStorage::new().buffers(frames),
+        ),
+        Err(BridgeError::Shortage { domain: BridgeClockDomain::WaveCapture, .. })
+    ));
+    assert_eq!(parts.graph.capture_consumer.read_sequence(), capture);
+    assert_eq!(parts.graph.playback_producer.write_sequence(), playback);
+    assert!(matches!(
+        parts.control.try_stage_profile(&MixerProfile::default()),
+        Err(BridgeControlError::Stage(StageError::Full))
+    ));
+}
+
+#[test]
 fn application_hardware_and_graph_position_contracts_are_exact() {
     let mut parts = simulation_parts();
     let mut positions = activate(&mut parts);
@@ -2003,12 +2110,24 @@ fn partial_playback_failure_commits_only_accepted_application_progress() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn playback_fifo_rejection_after_graph_processing_commits_no_boundary_state() {
+    assert_rejected_graph_boundary(false);
+    assert_rejected_graph_boundary(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn assert_rejected_graph_boundary(missed_period: bool) {
     let mut parts = simulation_parts();
     let mut positions = activate(&mut parts);
     let free_frames = parts.graph.playback_producer.free_frames().expect("playback free frames");
-    let retained_free_frames = SIMULATION_PLAYBACK_PERIOD - 1;
+    let frames = if missed_period {
+        positions.graph += 256;
+        positions.graph_time += scaled_frame_time(SIMULATION_PLAYBACK_PERIOD, 0);
+        SIMULATION_PLAYBACK_PERIOD * 2
+    } else {
+        SIMULATION_PLAYBACK_PERIOD
+    };
+    let retained_free_frames = frames - 1;
     let fill_frames = free_frames
         .checked_sub(retained_free_frames)
         .expect("simulation has more than one quantum of producer headroom");
@@ -2019,8 +2138,7 @@ fn playback_fifo_rejection_after_graph_processing_commits_no_boundary_state() {
         .expect("fill playback FIFO to one frame short of a graph quantum")
         .commit();
 
-    let capture_report =
-        publish_capture(&mut parts, &mut positions, SIMULATION_PLAYBACK_PERIOD, 0.25);
+    let capture_report = publish_capture(&mut parts, &mut positions, frames, 0.25);
     assert_eq!(capture_report.observation_publication, ObservationPublication::Published);
     let capture_read_sequence = parts.graph.capture_consumer.read_sequence();
     let playback_write_sequence = parts.graph.playback_producer.write_sequence();
