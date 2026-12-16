@@ -253,6 +253,17 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         Ok(())
     }
 
+    fn observe_service_restart(&mut self, observed: &HostServiceInvocations) -> bool {
+        let Some(known) = self.invocations.as_mut() else {
+            return false;
+        };
+        [(&mut known.pipewire, &observed.pipewire), (&mut known.wireplumber, &observed.wireplumber)]
+            .into_iter()
+            .any(|(previous, current)| {
+                current.as_ref().is_some_and(|id| previous.get_or_insert_with(|| id.clone()) != id)
+            })
+    }
+
     pub(super) fn reconcile(&mut self, context: ReconcileContext<'_>) -> Option<StartRequest> {
         let ReconcileContext { candidate, pipewire, wireplumber, invocations, allow_start } =
             context;
@@ -265,9 +276,9 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         }
         let services_ready = matches!(pipewire, ServiceState::Available)
             && matches!(wireplumber, ServiceState::Available);
+        let restarted = self.observe_service_restart(invocations);
         if let Some(host) = self.parked.as_mut()
-            && (!host.endpoints_live()
-                || services_restarted(self.invocations.as_ref(), invocations))
+            && (!host.endpoints_live() || restarted)
             && self.release_parked().is_err()
         {
             return None;
@@ -283,7 +294,6 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         if let Some(attempt) = self.attempt.as_mut() {
             let same_candidate = candidate == Some(&attempt.candidate);
             let ready = attempt.lifecycle.state() == LifecycleState::Ready;
-            let same_invocation = !services_restarted(self.invocations.as_ref(), invocations);
             let can_continue = [pipewire, wireplumber].iter().all(|state| {
                 matches!(
                     state,
@@ -291,7 +301,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                         | ServiceState::Unavailable { reason: ServiceFailureReason::ProbeFailed }
                 )
             });
-            let progress = if ready && same_candidate && can_continue && same_invocation {
+            let progress = if ready && same_candidate && can_continue && !restarted {
                 attempt.host.poll()
             } else {
                 Err(LinuxAudioError::AudioAttempt {
@@ -310,7 +320,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             if let Err(error) = progress.and(physical_hidden) {
                 eprintln!("librewaved: audio attempt lost: {error:?}");
                 self.reason = host_failure_reason(&error);
-                let retain = ready && same_invocation && attempt.host.retain_endpoints();
+                let retain = ready && !restarted && attempt.host.retain_endpoints();
                 if let Err(error) = attempt.lifecycle.teardown(&mut attempt.host) {
                     eprintln!("librewaved: audio cleanup pending: {error:?}");
                     self.reason = MixerInactiveReason::CleanupPending;
@@ -340,6 +350,11 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         if !allow_start || self.attempt.is_some() || now < self.retry_at {
             return None;
         }
+        let invocations = if self.parked.is_some() {
+            self.invocations.as_ref().unwrap_or(invocations)
+        } else {
+            invocations
+        };
         Some(StartRequest { candidate: candidate.clone(), invocations: invocations.clone() })
     }
 
@@ -439,14 +454,6 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         }
         Ok(())
     }
-}
-
-fn services_restarted(old: Option<&HostServiceInvocations>, new: &HostServiceInvocations) -> bool {
-    old.is_some_and(|old| {
-        [(&old.pipewire, &new.pipewire), (&old.wireplumber, &new.wireplumber)]
-            .iter()
-            .any(|(a, b)| a.is_some() && b.is_some() && a != b)
-    })
 }
 
 fn host_failure_reason(error: &LinuxAudioError) -> MixerInactiveReason {
