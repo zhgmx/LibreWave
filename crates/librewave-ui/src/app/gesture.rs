@@ -1,8 +1,8 @@
 use super::{MixerEdit, Shell};
 use gpui::{
-    AccessibleAction, Bounds, Canvas, CursorStyle, DispatchPhase, Div, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Orientation, Pixels, Point, Role, ScrollDelta, ScrollEvent,
-    SharedString, Stateful, WeakEntity, canvas, prelude::*,
+    AccessibleAction, Along, Axis, Bounds, Canvas, CursorStyle, DispatchPhase, Div, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Orientation, Pixels, Point, Role, ScrollDelta,
+    ScrollEvent, SharedString, Stateful, WeakEntity, canvas, prelude::*,
 };
 use librewave_core::{MixTarget, SourceId};
 use std::rc::Rc;
@@ -15,7 +15,18 @@ pub(super) enum LevelControl {
     Hardware(&'static str),
 }
 
-pub(super) type LevelAt = dyn Fn(Point<Pixels>, Bounds<Pixels>) -> Option<MixerEdit>;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LevelDrag {
+    pub(super) control: LevelControl,
+    start: Pixels,
+    offset: Pixels,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Thumb {
+    pub(super) position: f32,
+    pub(super) extent: Pixels,
+}
 
 pub(super) type LevelStep = dyn Fn(Option<MixerEdit>, i32) -> Option<MixerEdit>;
 
@@ -41,14 +52,14 @@ pub(super) fn edit_control(edit: MixerEdit) -> Option<LevelControl> {
 impl Shell {
     fn begin_level_gesture(
         &mut self,
-        control: LevelControl,
+        drag: LevelDrag,
         edit: Option<MixerEdit>,
         cx: &mut gpui::Context<Self>,
     ) {
-        if self.settings_modal.is_some() {
+        if self.settings_modal.is_some() || self.level_gesture.is_some() {
             return;
         }
-        self.level_gesture = Some(control);
+        self.level_gesture = Some(drag);
         if let Some(edit) = edit {
             self.preview_fader(edit, cx);
         }
@@ -133,18 +144,24 @@ impl Shell {
 pub(super) fn level_gesture(
     control: LevelControl,
     enabled: bool,
-    active: bool,
+    gesture: Option<LevelDrag>,
+    thumb: Thumb,
     shell: WeakEntity<Shell>,
-    at: Rc<LevelAt>,
+    at: impl Fn(Point<Pixels>, Bounds<Pixels>) -> Option<MixerEdit> + 'static,
     step: Rc<LevelStep>,
 ) -> Canvas<Option<gpui::Hitbox>> {
+    let active = gesture.filter(|drag| drag.control == control);
+    let axis = match control {
+        LevelControl::Fader(..) => Axis::Vertical,
+        LevelControl::Output(_) | LevelControl::Hardware(_) => Axis::Horizontal,
+    };
     canvas(
         move |bounds, window, _| {
             enabled.then(|| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal))
         },
         move |bounds, hitbox, window, _| {
             let Some(hitbox) = hitbox else {
-                if active {
+                if active.is_some() {
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
                             let _ = shell.update(cx, Shell::cancel_level_gesture);
@@ -167,9 +184,8 @@ pub(super) fn level_gesture(
                     this.wheel_level(control, &*step, event.delta, cx);
                 });
             });
-            if active {
-                window.set_window_cursor_style(CursorStyle::PointingHand);
-                let position_edit = Rc::clone(&at);
+            if let Some(drag) = active {
+                window.set_window_cursor_style(CursorStyle::ClosedHand);
                 let entity = shell.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase != DispatchPhase::Bubble {
@@ -177,9 +193,17 @@ pub(super) fn level_gesture(
                     }
                     if event.pressed_button != Some(MouseButton::Left) {
                         let _ = entity.update(cx, Shell::end_level_gesture);
-                    } else if let Some(edit) = position_edit(event.position, bounds) {
-                        let _ = entity.update(cx, |this, cx| this.preview_fader(edit, cx));
+                        return;
                     }
+                    let position = event.position.apply_along(axis, |p| p - drag.offset);
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.level_gesture == Some(drag)
+                            && (this.preview.is_some() || event.position.along(axis) != drag.start)
+                            && let Some(edit) = at(position, bounds)
+                        {
+                            this.preview_fader(edit, cx);
+                        }
+                    });
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
@@ -187,16 +211,30 @@ pub(super) fn level_gesture(
                     }
                 });
             } else {
-                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
+                window.set_cursor_style(
+                    match axis {
+                        Axis::Vertical => CursorStyle::ResizeUpDown,
+                        Axis::Horizontal => CursorStyle::ResizeLeftRight,
+                    },
+                    &hitbox,
+                );
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.button == MouseButton::Left
                         && hitbox.is_hovered(window)
                     {
-                        let edit = at(event.position, bounds);
-                        let _ = shell.update(cx, |this, cx| {
-                            this.begin_level_gesture(control, edit, cx);
-                        });
+                        let start = event.position.along(axis);
+                        let center = bounds.origin.along(axis)
+                            + thumb.extent / 2.
+                            + (bounds.size.along(axis) - thumb.extent) * thumb.position;
+                        let (offset, edit) = if (start - center).abs() <= thumb.extent / 2. {
+                            (start - center, None)
+                        } else {
+                            (Pixels::ZERO, at(event.position, bounds))
+                        };
+                        let drag = LevelDrag { control, start, offset };
+                        let _ =
+                            shell.update(cx, |this, cx| this.begin_level_gesture(drag, edit, cx));
                     }
                 });
             }

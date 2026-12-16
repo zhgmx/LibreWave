@@ -3,7 +3,9 @@ use super::controls::{
     Tone, activate, button_face, caption, card, icon, icon_button, icon_tile, identified, label,
     tabular, tip,
 };
-use super::gesture::{LevelControl, LevelDescription, LevelStep, accessible_level, level_gesture};
+use super::gesture::{
+    LevelControl, LevelDescription, LevelDrag, LevelStep, Thumb, accessible_level, level_gesture,
+};
 use super::scrollbar;
 use super::theme::{
     CAPTION, DANGER, FAINT, FOCUS, HEADING, HEADING_LINE, ICON_SMALL, INK, LINE, MONITOR, MUTED,
@@ -764,7 +766,7 @@ fn output_track(
     shown: FaderGain,
     color: u32,
     enabled: bool,
-    gesture: Option<LevelControl>,
+    gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
     let control = LevelControl::Output(target);
@@ -780,12 +782,17 @@ fn output_track(
         Some(MixerEdit::Output { target, fader: wheel_fader(base, notches) })
     };
     let step: std::rc::Rc<LevelStep> = std::rc::Rc::new(step);
+    let position = fader_fraction(shown);
     let mut track = identified(key)
         .flex_1()
         .min_w(px(80.))
         .h(px(32.))
         .relative()
+        .rounded(px(RADIUS))
         .focusable()
+        .when(enabled, |view| view.hover(|style| style.bg(rgb(RAISED))))
+        .when(gesture.is_some_and(|drag| drag.control == control), |view| view.bg(rgb(RAISED)))
+        .focus_visible(|style| style.bg(rgb(RAISED)))
         .tab_stop(enabled)
         .tab_index(0)
         .child(
@@ -796,13 +803,14 @@ fn output_track(
                 .top(px(14.))
                 .h(px(4.))
                 .rounded_full()
-                .bg(rgb(LINE)),
+                .bg(rgb(LINE))
+                .child(div().h_full().w(relative(position)).rounded_full().bg(rgb(color))),
         )
         .child(
             div().absolute().left_0().right(px(CAP)).top(px(8.)).h(px(CAP)).child(
                 div()
                     .absolute()
-                    .left(relative(fader_fraction(shown)))
+                    .left(relative(position))
                     .w(px(CAP))
                     .h(px(CAP))
                     .rounded_full()
@@ -813,9 +821,10 @@ fn output_track(
             level_gesture(
                 control,
                 enabled,
-                gesture == Some(control),
+                gesture,
+                Thumb { position, extent: px(CAP) },
                 cx.weak_entity(),
-                std::rc::Rc::new(at),
+                at,
                 std::rc::Rc::clone(&step),
             )
             .absolute()
@@ -927,7 +936,7 @@ fn fader_track(
     shown: FaderGain,
     color: u32,
     enabled: bool,
-    gesture: Option<LevelControl>,
+    gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
     let control = LevelControl::Fader(source, target);
@@ -955,15 +964,18 @@ fn fader_track(
         .focusable()
         .tab_index(0)
         .tab_stop(enabled)
+        .when(enabled, |view| view.hover(|style| style.bg(rgb(RAISED))))
+        .when(gesture.is_some_and(|drag| drag.control == control), |view| view.bg(rgb(RAISED)))
         .focus_visible(|style| style.bg(rgb(RAISED)))
         .child(fader_rail(fader_fraction(shown), color))
         .child(
             level_gesture(
                 control,
                 enabled,
-                gesture == Some(control),
+                gesture,
+                Thumb { position: 1. - fader_fraction(shown), extent: px(CAP) },
                 cx.weak_entity(),
-                std::rc::Rc::new(at),
+                at,
                 std::rc::Rc::clone(&step),
             )
             .absolute()

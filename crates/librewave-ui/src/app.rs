@@ -156,7 +156,7 @@ struct Shell {
     in_flight_fader: Option<MixerEdit>,
     queued_fader: Option<MixerEdit>,
     linked_faders: std::collections::BTreeSet<librewave_core::SourceId>,
-    level_gesture: Option<gesture::LevelControl>,
+    level_gesture: Option<gesture::LevelDrag>,
     wheel_control: Option<gesture::LevelControl>,
     wheel_travel: f32,
     wheel_at: Option<std::time::Instant>,
@@ -529,9 +529,9 @@ impl Shell {
                 if let Err(error) = result {
                     let _ = this.apply_error(&error);
                     this.cancel_level_gesture(cx);
+                    cx.notify();
                 }
                 this.pump_preview(cx);
-                cx.notify();
             });
         })
         .detach();
@@ -1535,6 +1535,45 @@ mod tests {
     }
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
+    fn grabbing_the_thumb_preserves_the_level_and_tracks_from_the_grab_point(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut shell = shell_with(snapshot_with_controls(DeviceWriteAccess::Ready));
+            shell.pending = true;
+            shell
+        });
+        let gain = cx.debug_bounds("gain-slider").expect("gain slider");
+        let at = gpui::point(
+            gain.left() + px(8.) + (gain.size.width - px(16.)) * (18.46 / 40.) + px(5.),
+            gain.center().y,
+        );
+        cx.simulate_click(at, gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert!(view.release.is_none(), "a click must not round a physical reading");
+        });
+        let track = cx.debug_bounds("fader-1-monitor").expect("monitor fader");
+        let travel = track.size.height - px(16.);
+        let grab = gpui::point(track.center().x, track.top() + px(8.) + travel / 6. + px(6.));
+        cx.simulate_mouse_down(grab, gpui::MouseButton::Left, gpui::Modifiers::none());
+        view.read_with(cx, |view, _| assert!(view.preview.is_none()));
+        let moved = gpui::point(grab.x, grab.y + travel / 6.);
+        cx.simulate_mouse_move(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.release.expect("queued").edit,
+                MixerEdit::Input(FaderEdit {
+                    source: librewave_core::MICROPHONE_SOURCE_ID,
+                    target: MixTarget::Monitor,
+                    fader: FaderGain::from_decibels(-12.).expect("valid gain"),
+                })
+            );
+        });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
     fn a_level_drag_follows_the_pointer_and_ends_on_release(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut shell = shell_with(Snapshot::empty());
@@ -1546,11 +1585,13 @@ mod tests {
         let control =
             gesture::LevelControl::Fader(librewave_core::SourceId::new(1), MixTarget::Monitor);
         cx.simulate_mouse_down(top, gpui::MouseButton::Left, gpui::Modifiers::none());
-        view.read_with(cx, |view, _| assert_eq!(view.level_gesture, Some(control)));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.level_gesture.map(|drag| drag.control), Some(control));
+        });
         let below = gpui::point(fader.center().x, fader.bottom() + gpui::px(200.));
         cx.simulate_mouse_move(below, gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
-            assert_eq!(view.level_gesture, Some(control));
+            assert_eq!(view.level_gesture.map(|drag| drag.control), Some(control));
             let edit = view.preview.as_ref().expect("preview").edit;
             assert!(matches!(
                 edit,
