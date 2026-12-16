@@ -127,6 +127,15 @@ impl Router {
         self.pending.is_some() || self.rollback.is_some()
     }
 
+    pub fn can_wait_for_stream_details(&self, now: Instant) -> bool {
+        self.pending.as_ref().is_some_and(|pending| {
+            pending.interruption.is_none()
+                && now < pending.deadline
+                && self.movement() == ApplicationMovement::Allowed
+                && !pending.members.iter().any(|member| member.overridden)
+        })
+    }
+
     pub fn interrupt_move(&mut self, reason: &'static str) {
         if let Some(pending) = &mut self.pending {
             pending.interruption = Some(reason);
@@ -391,8 +400,7 @@ impl Router {
             None
         };
         if let Some(reason) = failure {
-            if (pending.interruption.is_some() || overridden)
-                && self.default_ready
+            if self.default_ready
                 && now < pending.deadline
                 && pending.members.iter().any(|m| {
                     matches!(m.update, TargetUpdate::AwaitingMove)
@@ -769,6 +777,23 @@ mod tests {
         assert_eq!(router.advance(&streams, &sinks(), now + MOVE_TIMEOUT), [] as [Write; 0]);
         assert!(!router.move_in_progress());
         assert!(matches!(router.result, Some(ApplicationRoute::Failed { .. })));
+    }
+
+    #[test]
+    fn a_new_stream_during_movement_does_not_strand_a_late_target_reply() {
+        let mut router = router();
+        let streams = [stream(1), stream(2), stream(3)];
+        let now = Instant::now();
+        let writes = router
+            .begin(0, streams[0].identity, SourceId::new(3), &streams[..2], &sinks(), now)
+            .expect("move");
+        router.update_target(1, writes[0].value.clone());
+        assert_eq!(router.advance(&streams, &sinks(), now), [] as [Write; 0]);
+        router.update_target(2, writes[1].value.clone());
+        assert_eq!(
+            router.advance(&streams, &sinks(), now),
+            [Write { subject: 1, value: None }, Write { subject: 2, value: None }]
+        );
     }
 
     #[test]

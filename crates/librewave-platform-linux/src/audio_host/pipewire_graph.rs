@@ -647,11 +647,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             if !state.router.move_in_progress() {
                 return;
             }
-            let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
-            if let Err(reason) = state.check_stream_limit() {
-                state.router.interrupt_move(reason);
-            }
-            state.router.advance(&streams, &sinks, Instant::now())
+            state.advance_application_move(&self.inner.endpoints, Instant::now())
         };
         self.write_targets(writes);
     }

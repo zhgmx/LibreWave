@@ -306,8 +306,28 @@ fn stream_client(state: &RegistryState, node: u32) -> Option<u32> {
 }
 
 impl RegistryState {
+    pub(super) fn advance_application_move(
+        &mut self,
+        endpoints: &[EndpointPlan],
+        now: Instant,
+    ) -> Vec<Write> {
+        if let Err(reason) = self.check_stream_limit() {
+            self.router.interrupt_move(reason);
+        } else if self.router.can_wait_for_stream_details(now)
+            && self.check_stream_details().is_err()
+        {
+            return Vec::new();
+        }
+        let (streams, _, sinks) = self.application_view(endpoints);
+        self.router.advance(&streams, &sinks, now)
+    }
+
     fn check_stream_observation(&self) -> Result<(), &'static str> {
         self.check_stream_limit()?;
+        self.check_stream_details()
+    }
+
+    fn check_stream_details(&self) -> Result<(), &'static str> {
         for (&node, class) in &self.node_classes {
             if class != "Stream/Output/Audio" {
                 continue;
@@ -324,7 +344,7 @@ impl RegistryState {
         Ok(())
     }
 
-    pub(super) fn check_stream_limit(&self) -> Result<(), &'static str> {
+    fn check_stream_limit(&self) -> Result<(), &'static str> {
         if self
             .node_classes
             .values()
@@ -458,22 +478,94 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_can_gain_its_application_identity_from_the_first_client_reply() {
-        let mut state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
-        let node = properties! {
-            "media.class" => "Stream/Output/Audio",
-            "client.id" => "2",
-            "object.serial" => "42",
-        };
-        observe(&mut state, 1, ObjectType::Node, &node);
-        observe(&mut state, 2, ObjectType::Client, &properties! { "application.name" => "Player" });
-        state.node_properties.insert(1, node);
-        assert!(state.check_stream_observation().is_err());
-        state.client_properties.insert(2, properties! { "application.id" => "org.test.Player" });
-        state.check_stream_observation().expect("complete observation");
-        let (streams, unknown, _) = state.application_view(&[]);
-        assert_eq!(unknown, 0);
-        assert_eq!(streams[0].name.as_str(), "org.test.Player");
+    fn a_final_link_cannot_verify_a_move_before_the_new_stream_is_identified() {
+        use librewave_core::{ApplicationRoute, SYSTEM_SOURCE_ID};
+        let plans = crate::audio_host::endpoint_plans(&[EndpointId::System]).expect("sink");
+        for new_app in [Some("org.test.Player"), Some("org.test.Other"), None] {
+            let mut state =
+                RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
+            state.router.default_ready = true;
+            state.router.settings_ready = true;
+            state.router.moving = Some(true);
+            observe(
+                &mut state,
+                10,
+                ObjectType::Node,
+                &properties! {
+                    "node.name" => "librewave.system", "object.serial" => "100",
+                },
+            );
+            let player = properties! {
+                "media.class" => "Stream/Output/Audio", "object.serial" => "41",
+                "application.id" => "org.test.Player",
+            };
+            observe(&mut state, 1, ObjectType::Node, &player);
+            state.node_properties.insert(1, player);
+            observe(
+                &mut state,
+                3,
+                ObjectType::Port,
+                &properties! {
+                    "node.id" => "1", "port.direction" => "out", "port.name" => "out",
+                    "format.dsp" => "32 bit float mono audio",
+                },
+            );
+            let now = Instant::now();
+            let (streams, _, sinks) = state.application_view(&plans);
+            let writes = state
+                .router
+                .begin(
+                    state.router.revision,
+                    streams[0].identity,
+                    SYSTEM_SOURCE_ID,
+                    &streams,
+                    &sinks,
+                    now,
+                )
+                .expect("move");
+            state.router.update_target(1, writes[0].value.clone());
+            observe(
+                &mut state,
+                4,
+                ObjectType::Link,
+                &properties! {
+                    "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
+                },
+            );
+            let second = properties! {
+                "media.class" => "Stream/Output/Audio", "client.id" => "5", "object.serial" => "42",
+            };
+            observe(&mut state, 2, ObjectType::Node, &second);
+            observe(
+                &mut state,
+                5,
+                ObjectType::Client,
+                &properties! { "application.name" => "Player" },
+            );
+            assert_eq!(state.advance_application_move(&plans, now), [] as [Write; 0]);
+            assert!(matches!(state.router.result, Some(ApplicationRoute::Pending { .. })));
+            state.node_properties.insert(2, second);
+            assert!(state.check_stream_observation().is_err());
+            assert_eq!(state.advance_application_move(&plans, now), [] as [Write; 0]);
+            assert!(matches!(state.router.result, Some(ApplicationRoute::Pending { .. })));
+            let mut after = now;
+            if let Some(app) = new_app {
+                state.client_properties.insert(5, properties! { "application.id" => app });
+                state.check_stream_observation().expect("complete observation");
+            } else {
+                after += std::time::Duration::from_secs(3);
+            }
+            let writes = state.advance_application_move(&plans, after);
+            if new_app == Some("org.test.Other") {
+                assert_eq!(writes, [] as [Write; 0]);
+                assert!(matches!(state.router.result, Some(ApplicationRoute::Verified { .. })));
+            } else {
+                assert_eq!(writes, [Write { subject: 1, value: None }]);
+                state.router.update_target(1, None);
+                state.advance_application_move(&plans, after);
+                assert!(matches!(state.router.result, Some(ApplicationRoute::Failed { .. })));
+            }
+        }
     }
 
     #[test]
