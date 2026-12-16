@@ -4,7 +4,6 @@ const SECOND_GENERATION: DeviceGeneration = DeviceGeneration::new([0; 16], 2);
 use crate::PersistenceError;
 use crate::levels::{DeviceLevels, LevelHost, LevelLock, LevelStore, SavedLevels};
 use librewave_core::{AudioSnapshot, FaderGain, Origin, ServiceState};
-use librewave_platform_linux::ServiceAvailability;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
@@ -552,12 +551,6 @@ fn mixer_post_rename_ambiguity_keeps_retained_state_and_retry_converges() {
 #[test]
 fn from_snapshot_seeds_allocator_above_existing_ids() {
     let fixture = discovery_fixture();
-    let candidate = LinuxInventory::new()
-        .discover(&fixture.paths)
-        .devices
-        .into_iter()
-        .next()
-        .expect("fixture candidate");
     let snapshot = Snapshot {
         generation: 0,
         devices: vec![DeviceSnapshot {
@@ -574,17 +567,12 @@ fn from_snapshot_seeds_allocator_above_existing_ids() {
         mixer: librewave_core::MixerSnapshot::default(),
     };
     let mut daemon = Daemon::from_snapshot(snapshot);
-    let (refreshed, _) = daemon.snapshot_from_inventory(HostAudioInventory {
-        discovery: librewave_platform_linux::DiscoveryReport {
-            devices: vec![candidate],
-            failures: Vec::new(),
-        },
-        services: librewave_platform_linux::HostAudioServices {
-            pipewire: ServiceAvailability::Available,
-            wireplumber: ServiceAvailability::Available,
-        },
-    });
+    daemon.paths = fixture.paths.clone();
+    let status = daemon.handle(Command::GetStatus, Origin::Client).expect("discover device");
+    let Response::Status { snapshot: refreshed } = status else { panic!("expected status") };
     assert_eq!(refreshed.devices[0].id, DeviceId(10));
+    let repeated = daemon.handle(Command::GetStatus, Origin::Client).expect("repeat status");
+    assert_eq!(repeated, Response::Status { snapshot: refreshed });
 }
 
 #[test]
