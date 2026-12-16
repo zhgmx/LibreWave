@@ -324,6 +324,34 @@ fn stereo_peak_and_rms_meters_use_known_frames() {
 }
 
 #[test]
+fn mixed_audio_and_meters_span_an_odd_block_without_carrying_samples() {
+    let mut initial = default_controls();
+    initial[1] = controls(APPLICATION, true, 0.0, false, 0.0);
+    let (mut engine, _stager) = engine_with(&initial, 65);
+    let mut microphone = [0.0; 130];
+    microphone[62] = 0.5;
+    microphone[64] = -0.25;
+    let mut application = [0.0; 130];
+    application[63] = -0.25;
+    application[64] = 0.75;
+    application[129] = 0.5;
+    let order = [EndpointId::StreamMix, EndpointId::Microphone, EndpointId::MonitorMix];
+    let (result, data) =
+        run_two(&mut engine, 65, &microphone, &application, [APPLICATION, MICROPHONE], order);
+
+    let mut monitor = [0.0; 130];
+    monitor[62..66].copy_from_slice(&[0.5, -0.25, 0.5, 0.0]);
+    monitor[129] = 0.5;
+    assert_eq!(data[0], microphone);
+    assert_eq!(data[1], microphone);
+    assert_eq!(data[2], monitor);
+    let meters = report(result).meters();
+    let mix = meters.endpoint(EndpointId::MonitorMix).expect("monitor");
+    assert_close(mix.left().rms(), (0.5_f32 / 65.0).sqrt());
+    assert_close(mix.right().rms(), (0.3125_f32 / 65.0).sqrt());
+}
+
+#[test]
 fn a_late_right_channel_sample_survives_silent_blocks_and_muting() {
     let (mut engine, mut stager) = engine_with(&default_controls(), 4);
     let order = [EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix];
