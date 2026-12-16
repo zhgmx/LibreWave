@@ -52,7 +52,8 @@ impl Installed {
         }
     }
 }
-const LIST_HEIGHT: f32 = 300.;
+const ROW_HEIGHT: f32 = 48.;
+const LIST_HEIGHT: f32 = ROW_HEIGHT * 6.;
 const NOTE_HEIGHT: f32 = CAPTION_LINE + SPACE_MD;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,14 +85,37 @@ fn kind_of(application: ApplicationId) -> (RuleKind, InputName) {
     }
 }
 
+enum AppRow {
+    Heading(&'static str),
+    Choice(Choice),
+    Note(&'static str),
+}
+
+impl AppRow {
+    fn section(
+        rows: &mut Vec<Self>,
+        heading: &'static str,
+        choices: impl IntoIterator<Item = Choice>,
+    ) {
+        let mut choices = choices.into_iter().peekable();
+        if choices.peek().is_some() {
+            rows.push(Self::Heading(heading));
+            rows.extend(choices.map(Self::Choice));
+        }
+    }
+}
+
+enum Listing {
+    Assigned { name: String, detail: String },
+    Active { name: String, detail: String, blocked: bool },
+    Installed { elsewhere: Option<String> },
+}
+
 struct Choice {
-    key: String,
+    index: usize,
     application: ApplicationId,
-    name: String,
-    detail: String,
-    icon: Option<std::path::PathBuf>,
+    listing: Listing,
     enabled: bool,
-    hint: &'static str,
 }
 
 impl Shell {
@@ -242,6 +266,11 @@ impl Shell {
     }
 
     pub(super) fn poll_applications(&mut self, cx: &mut Context<Self>) {
+        if self.application_input.is_none()
+            || self.window_visibility == gpui::WindowVisibility::Hidden
+        {
+            return;
+        }
         if !self.audio_active()
             || self.applications_received.is_some_and(|t| t.elapsed() > Duration::from_millis(1500))
         {
@@ -262,7 +291,8 @@ impl Shell {
                 .spawn(async move { Client::new(socket).request(Command::GetApplications) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.apply_application_result(epoch, result) {
+                if this.apply_application_result(epoch, result) && this.application_input.is_some()
+                {
                     cx.notify();
                 }
             });
@@ -380,7 +410,7 @@ impl Shell {
         snapshot: &Snapshot,
         source: SourceId,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let query = self
             .assignment_name
             .as_ref()
@@ -391,85 +421,86 @@ impl Shell {
                 || detail.to_lowercase().contains(&query)
         };
         let rules = &snapshot.mixer.profile.assignments;
-        let channel = |id: SourceId| {
+        let channel_name = |id: SourceId| {
             snapshot.mixer.profile.source(id).map_or("System", |s| s.name.as_str()).to_owned()
         };
         let assigned_elsewhere = |application: ApplicationId| {
             rules
                 .iter()
                 .find(|rule| rule.application == application && rule.source != source)
-                .map(|rule| format!("In {}", channel(rule.source)))
+                .map(|rule| format!("In {}", channel_name(rule.source)))
         };
-        let mut list = div()
-            .id("application-list")
-            .h(px(LIST_HEIGHT))
-            .overflow_y_scroll()
-            .p(px(SPACE_SM))
-            .flex()
-            .flex_col();
-
-        let mut empty = true;
-        let here: Vec<Choice> = rules
-            .iter()
-            .filter(|rule| rule.source == source)
-            .enumerate()
-            .filter_map(|(index, rule)| {
+        let mut rows = Vec::with_capacity(self.installed_applications.list().len() + 3);
+        let here = rules.iter().filter(|rule| rule.source == source).enumerate().filter_map(
+            |(index, rule)| {
                 let (kind, id) = kind_of(rule.application);
                 let installed = self.installed_applications.find(rule.application);
                 let name = installed.map_or_else(|| id.as_str().to_owned(), |app| app.name.clone());
                 let detail = format!("{} · {}", kind.label(), id.as_str());
                 matches(&name, &detail).then(|| Choice {
-                    key: format!("app-assigned-{index}"),
+                    index,
                     application: rule.application,
-                    name,
-                    detail,
-                    icon: installed.and_then(|app| app.icon.clone()),
+                    listing: Listing::Assigned { name, detail },
                     enabled: !self.busy(),
-                    hint: "Forget this assignment",
                 })
-            })
-            .collect();
-        empty &= here.is_empty();
-        list = Self::list_section(list, "Assigned here", here, source, snapshot, cx);
+            },
+        );
+        AppRow::section(&mut rows, "Assigned here", here);
 
         let active = self.active_choices(snapshot, source, &matches, &assigned_elsewhere);
-        empty &= active.is_empty();
-        list = Self::list_section(list, "Active", active, source, snapshot, cx);
+        AppRow::section(&mut rows, "Active", active);
 
-        let installed: Vec<Choice> = self
-            .installed_applications
-            .list()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, app): (usize, &InstalledApplication)| {
-                let id = InputName::try_new(&app.id).ok()?;
-                let application = ApplicationId::Desktop(id);
+        let installed =
+            self.installed_applications.list().iter().enumerate().filter_map(|(index, app)| {
+                if !matches(&app.name, &app.id) {
+                    return None;
+                }
+                let application = ApplicationId::Desktop(InputName::try_new(&app.id).ok()?);
                 if rules.iter().any(|r| r.application == application && r.source == source)
                     || self.is_playing(application, app)
                 {
                     return None;
                 }
-                let detail = assigned_elsewhere(application).unwrap_or_else(|| app.id.clone());
-                matches(&app.name, &app.id).then(|| Choice {
-                    key: format!("app-installed-{index}"),
+                Some(Choice {
+                    index,
                     application,
-                    name: app.name.clone(),
-                    detail,
-                    icon: app.icon.clone(),
+                    listing: Listing::Installed { elsewhere: assigned_elsewhere(application) },
                     enabled: !self.busy(),
-                    hint: "Assign to this channel when it plays",
                 })
-            })
-            .collect();
-        let loading = self.installed_applications == Installed::Reading;
-        empty &= installed.is_empty();
-        list = Self::list_section(list, "All applications", installed, source, snapshot, cx);
-        if loading {
-            list = list.child(note("Reading installed applications…"));
-        } else if empty {
-            list = list.child(note("No applications match."));
+            });
+        AppRow::section(&mut rows, "All applications", installed);
+        if self.installed_applications == Installed::Reading {
+            rows.push(AppRow::Note("Reading installed applications…"));
+        } else if rows.is_empty() {
+            rows.push(AppRow::Note("No applications match."));
         }
-        list
+
+        let generation = snapshot.mixer.generation();
+        gpui::uniform_list(
+            "application-list",
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                rows[range]
+                    .iter()
+                    .map(|row| {
+                        let content = match row {
+                            AppRow::Heading(name) => {
+                                label(name).px(px(SPACE_SM)).into_any_element()
+                            }
+                            AppRow::Note(text) => note(text).into_any_element(),
+                            AppRow::Choice(choice) => this
+                                .application_row(choice, source, generation, cx)
+                                .into_any_element(),
+                        };
+                        div().w_full().h(px(ROW_HEIGHT)).flex().items_center().child(content)
+                    })
+                    .collect()
+            }),
+        )
+        .w_full()
+        .h(px(LIST_HEIGHT))
+        .flex_shrink_0()
+        .px(px(SPACE_SM))
     }
 
     fn is_playing(&self, application: ApplicationId, entry: &InstalledApplication) -> bool {
@@ -517,20 +548,10 @@ impl Shell {
                             .map_or(streams.clone(), |place| format!("{streams} · {place}"));
                         let name = app.name.as_str().to_owned();
                         matches(&name, &detail).then(|| Choice {
-                            key: format!("app-active-{index}"),
+                            index,
                             application: app.id,
-                            name,
-                            detail,
-                            icon: self
-                                .installed_applications
-                                .find(app.id)
-                                .and_then(|installed| installed.icon.clone()),
+                            listing: Listing::Active { name, detail, blocked: app.move_blocked },
                             enabled: !self.busy() && movable && !app.move_blocked,
-                            hint: if app.move_blocked {
-                                "This application does not allow its audio to move"
-                            } else {
-                                "Assign to this channel"
-                            },
                         })
                     })
                     .collect()
@@ -539,74 +560,90 @@ impl Shell {
         }
     }
 
-    fn list_section(
-        list: Stateful<Div>,
-        name: &str,
-        choices: Vec<Choice>,
+    fn application_row(
+        &self,
+        choice: &Choice,
         source: SourceId,
-        snapshot: &Snapshot,
+        generation: librewave_core::MixerGeneration,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        if choices.is_empty() {
-            return list;
-        }
-        let generation = snapshot.mixer.generation();
-        let mut list = list.child(label(name).px(px(SPACE_SM)).pt(px(SPACE_SM)).pb(px(SPACE_XS)));
-        for choice in choices {
-            let assigned = snapshot
-                .mixer
-                .profile
-                .assignments
-                .iter()
-                .any(|r| r.application == choice.application && r.source == source);
-            let application = choice.application;
-            let (kind, _) = kind_of(application);
-            let row = identified(&choice.key)
-                .w_full()
-                .min_h(px(44.))
-                .px(px(SPACE_SM))
-                .py(px(6.))
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(gpui::rgba(0))
-                .flex()
-                .items_center()
-                .gap(px(SPACE_MD))
-                .hover(|style| style.bg(rgb(RAISED)))
-                .child(application_icon(choice.icon, kind, assigned))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(BODY))
-                                .line_height(px(BODY_LINE))
-                                .child(choice.name),
-                        )
-                        .child(caption(choice.detail).text_color(rgb(FAINT)).truncate()),
-                )
-                .child(if assigned {
-                    icon("x", MUTED, ICON_SMALL)
+        let application = choice.application;
+        let assigned = matches!(choice.listing, Listing::Assigned { .. });
+        let (kind, _) = kind_of(application);
+        let (section, name, detail, hint) = match &choice.listing {
+            Listing::Assigned { name, detail } => {
+                ("assigned", name, detail, "Forget this assignment")
+            }
+            Listing::Active { name, detail, blocked } => (
+                "active",
+                name,
+                detail,
+                if *blocked {
+                    "This application does not allow its audio to move"
                 } else {
-                    icon("plus", FAINT, ICON_SMALL)
-                })
-                .tooltip(tip(choice.hint));
-            list = list.child(activate(row, choice.enabled, cx, move |this, _, cx| {
-                this.send(
-                    Command::SetApplicationAssignment {
-                        expected_generation: generation,
-                        application,
-                        source: (!assigned).then_some(source),
-                    },
-                    cx,
-                );
-            }));
-        }
-        list
+                    "Assign to this channel"
+                },
+            ),
+            Listing::Installed { elsewhere } => {
+                let app = &self.installed_applications.list()[choice.index];
+                (
+                    "installed",
+                    &app.name,
+                    elsewhere.as_ref().unwrap_or(&app.id),
+                    "Assign to this channel when it plays",
+                )
+            }
+        };
+        let entry = match choice.listing {
+            Listing::Installed { .. } => Some(&self.installed_applications.list()[choice.index]),
+            _ => self.installed_applications.find(application),
+        };
+        let row = identified(&format!("app-{section}-{}", choice.index))
+            .aria_label(format!("{hint}: {name}"))
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px(px(SPACE_SM))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(gpui::rgba(0))
+            .flex()
+            .items_center()
+            .gap(px(SPACE_MD))
+            .when(choice.enabled, |row| {
+                row.hover(|style| style.bg(rgb(super::theme::RAISED_HOVER)))
+            })
+            .child(application_icon(entry.and_then(|app| app.icon.clone()), kind, assigned))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(BODY))
+                            .line_height(px(BODY_LINE))
+                            .child(name.clone()),
+                    )
+                    .child(caption(detail.clone()).text_color(rgb(FAINT)).truncate()),
+            )
+            .child(if assigned {
+                icon("x", MUTED, ICON_SMALL)
+            } else {
+                icon("plus", FAINT, ICON_SMALL)
+            })
+            .tooltip(tip(format!("{hint}\n{name}\n{detail}")));
+        activate(row, choice.enabled, cx, move |this, _, cx| {
+            this.send(
+                Command::SetApplicationAssignment {
+                    expected_generation: generation,
+                    application,
+                    source: (!assigned).then_some(source),
+                },
+                cx,
+            );
+        })
     }
 
     fn custom_entry(&self, cx: &mut Context<Self>) -> Div {
@@ -778,6 +815,68 @@ fn note(text: &str) -> Div {
 mod tests {
     use super::*;
     use crate::app::tests::shell_with;
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn application_requests_only_run_with_a_visible_picker(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut snapshot = Snapshot::empty();
+            snapshot.mixer.runtime = librewave_core::MixerRuntimeState::Active;
+            shell_with(snapshot)
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.poll_applications(cx);
+                assert!(view.application_request_epoch.is_none());
+                view.open_channel(librewave_core::SYSTEM_SOURCE_ID, cx);
+                view.window_visibility = gpui::WindowVisibility::Hidden;
+                view.poll_applications(cx);
+                assert!(view.application_request_epoch.is_none());
+                view.window_visibility = gpui::WindowVisibility::Visible;
+                view.poll_applications(cx);
+                assert!(view.application_request_epoch.is_some());
+            });
+        });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn filtering_reveals_an_unrendered_application(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut shell = shell_with(Snapshot::empty());
+            shell.installed_applications = Installed::Ready(
+                (0..100)
+                    .map(|i| InstalledApplication {
+                        id: format!("org.example.Player{i}"),
+                        name: format!("Music player {i}"),
+                        executable: None,
+                        icon: None,
+                        categories: Vec::new(),
+                    })
+                    .collect(),
+            );
+            shell
+        });
+        let edit = cx.debug_bounds("edit-input-2").expect("edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        assert!(cx.debug_bounds("app-installed-0").is_some());
+        assert!(cx.debug_bounds("app-installed-99").is_none());
+
+        cx.update(|window, cx| {
+            view.read(cx)
+                .assignment_name
+                .as_ref()
+                .expect("search")
+                .read(cx)
+                .focus
+                .clone()
+                .focus(window, cx);
+        });
+        cx.simulate_input("PLAYER99");
+        assert!(cx.debug_bounds("app-installed-0").is_none());
+        assert!(cx.debug_bounds("app-installed-99").is_some());
+    }
+
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn channel_panel_discards_drafts_and_reopens_from_saved_state(cx: &mut gpui::TestAppContext) {
