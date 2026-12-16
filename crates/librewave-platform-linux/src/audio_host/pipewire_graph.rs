@@ -281,6 +281,7 @@ pub(super) struct InactiveGraph<P: GraphProcessor> {
 pub(super) struct ActiveGraph<P: GraphProcessor> {
     application_nodes: HashMap<u32, (pw::node::NodeListener, pw::node::Node)>,
     application_clients: HashMap<u32, (pw::client::ClientListener, pw::client::Client)>,
+    checked_assignments_at: Option<u64>,
     default_metadata: Option<MetadataBinding>,
     settings_metadata: Option<MetadataBinding>,
     inner: InactiveGraph<P>,
@@ -566,6 +567,7 @@ impl<P: GraphProcessor> InactiveGraph<P> {
             fail_input_preparation: false,
             application_nodes: HashMap::new(),
             application_clients: HashMap::new(),
+            checked_assignments_at: None,
             default_metadata: None,
             settings_metadata: None,
         })
@@ -1649,6 +1651,51 @@ mod tests {
             assert!(graph.route_application(revision, application, SourceId::new(3)).is_err());
             graph.route_application(next, relaunched, SourceId::new(3)).expect("route new stream");
             wait_application(&mut graph, Some(SourceId::new(3)));
+            drop(player);
+            graph.teardown().expect("release graph");
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; routes a silent player in a private policy session"]
+        fn private_assignment_updates_reach_an_idle_player() {
+            use librewave_core::{
+                ApplicationAssignment, ApplicationRoute, ApplicationSnapshot, SourceId,
+            };
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 33);
+            let _policy = server.start_wireplumber();
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            let input = SourceId::new(3);
+            endpoints.push(EndpointId::Input { source: input });
+            let plans = endpoint_plans(&endpoints).expect("input plans");
+            let mut graph = application_graph(&plans);
+            let player = application_player(&server, Some("librewave.system"));
+            let (_, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            for target in [input, SYSTEM_SOURCE_ID] {
+                let rules = [ApplicationAssignment { application, source: target }];
+                graph.assignments_changed();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    graph.reconcile_assignments(&rules);
+                    graph.iterate(LOOP_ITERATION);
+                    if matches!(graph.applications(), ApplicationSnapshot::Ready {
+                        route: Some(ApplicationRoute::Verified { source, .. }), ..
+                    } if source == target)
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "route unverified: {:?}",
+                        graph.applications()
+                    );
+                }
+                graph.reconcile_assignments(&rules);
+                let ((), allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+                    graph.reconcile_assignments(&rules);
+                });
+                assert_eq!(allocations, 0, "idle routing allocated");
+            }
             drop(player);
             graph.teardown().expect("release graph");
         }
