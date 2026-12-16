@@ -123,7 +123,16 @@ fn restoration(current: &DesktopDefaults, saved: &DesktopDefaults) -> DesktopDef
     result
 }
 
+fn is_default_metadata(
+    global: &pw::registry::GlobalObject<&pw::spa::utils::dict::DictRef>,
+) -> bool {
+    global.type_ == ObjectType::Metadata
+        && global.props.as_ref().is_some_and(|props| props.get("metadata.name") == Some("default"))
+}
+
 struct MetadataClient {
+    _registry_listener: pw::registry::Listener,
+    _registry: pw::registry::RegistryRc,
     _metadata_listener: pw::metadata::MetadataListener,
     metadata: pw::metadata::Metadata,
     defaults: Rc<RefCell<io::Result<DesktopDefaults>>>,
@@ -141,18 +150,15 @@ impl MetadataClient {
         let registry = core.get_registry_rc().map_err(io::Error::other)?;
         let found = Rc::new(RefCell::new(Vec::new()));
         let globals = Rc::clone(&found);
+        let removed = Rc::clone(&found);
         let listener = registry
             .add_listener_local()
             .global(move |global| {
-                if global.type_ == ObjectType::Metadata
-                    && global
-                        .props
-                        .as_ref()
-                        .is_some_and(|props| props.get("metadata.name") == Some("default"))
-                {
+                if is_default_metadata(global) {
                     globals.borrow_mut().push(global.to_owned());
                 }
             })
+            .global_remove(move |id| removed.borrow_mut().retain(|object| object.id != id))
             .register();
         roundtrip(&core, &loop_)?;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -160,7 +166,8 @@ impl MetadataClient {
             loop_.loop_().iterate(Timeout::Finite(Duration::from_millis(5)));
         }
         roundtrip(&core, &loop_)?;
-        let objects = found.borrow();
+        drop(listener);
+        let objects = found.take();
         if objects.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -173,6 +180,24 @@ impl MetadataClient {
         let metadata =
             registry.bind::<pw::metadata::Metadata, _>(object).map_err(io::Error::other)?;
         let defaults = Rc::new(RefCell::new(Ok(DesktopDefaults::default())));
+        let added = Rc::clone(&defaults);
+        let removed = Rc::clone(&defaults);
+        let selected = object.id;
+        let registry_listener = registry
+            .add_listener_local()
+            .global(move |global| {
+                if is_default_metadata(global) {
+                    *added.borrow_mut() =
+                        Err(io::Error::other("desktop default metadata became ambiguous"));
+                }
+            })
+            .global_remove(move |id| {
+                if id == selected {
+                    *removed.borrow_mut() =
+                        Err(io::Error::other("desktop default metadata disappeared"));
+                }
+            })
+            .register();
         let observed = Rc::clone(&defaults);
         let metadata_listener = metadata
             .add_listener_local()
@@ -189,23 +214,24 @@ impl MetadataClient {
                 0
             })
             .register();
-        roundtrip(&core, &loop_)?;
-        drop(objects);
-        drop(listener);
-        Ok(Self {
+        let client = Self {
+            _registry_listener: registry_listener,
+            _registry: registry,
             _metadata_listener: metadata_listener,
             metadata,
             defaults,
             core,
             _context: context,
             loop_,
-        })
-    }
-    fn roundtrip(&self) -> io::Result<()> {
-        roundtrip(&self.core, &self.loop_)
+        };
+        client.read()?;
+        Ok(client)
     }
     fn read(&self) -> io::Result<DesktopDefaults> {
-        self.roundtrip()?;
+        roundtrip(&self.core, &self.loop_)?;
+        self.snapshot()
+    }
+    fn snapshot(&self) -> io::Result<DesktopDefaults> {
         match &*self.defaults.borrow() {
             Ok(defaults) => Ok(defaults.clone()),
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
@@ -217,13 +243,10 @@ impl MetadataClient {
         source: Option<&str>,
         action: &str,
     ) -> io::Result<DesktopDefaults> {
-        self.roundtrip()?;
+        roundtrip(&self.core, &self.loop_)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let observed = match &*self.defaults.borrow() {
-                Ok(defaults) => defaults.clone(),
-                Err(error) => return Err(io::Error::new(error.kind(), error.to_string())),
-            };
+            let observed = self.snapshot()?;
             if observed.configured_sink.as_deref() == sink
                 && observed.configured_source.as_deref() == source
             {
@@ -342,8 +365,35 @@ pub fn audio_endpoints() -> io::Result<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn check_retired_defaults(stop_policy: impl FnOnce()) {
+        let client = MetadataClient::connect().expect("bind private policy");
+        client.set(0, Some(SYSTEM));
+        client.set(1, Some(MICROPHONE));
+        client
+            .wait_configured(Some(SYSTEM), Some(MICROPHONE), "selection")
+            .expect("private policy selected both endpoints");
+        stop_policy();
+        assert!(client.wait_configured(Some(SYSTEM), Some(MICROPHONE), "selection").is_err());
+        assert!(client.read().is_err());
+    }
+
+    pub(crate) fn check_ambiguous_defaults() {
+        let client = MetadataClient::connect().expect("bind private defaults");
+        assert_eq!(client.read().expect("automatic defaults"), DesktopDefaults::default());
+        let _duplicate = client
+            .core
+            .create_object::<pw::metadata::Metadata>(
+                "metadata",
+                &pw::properties::properties! { "metadata.name" => "default" },
+            )
+            .expect("publish competing defaults");
+        assert!(client.read().is_err());
+        assert!(client.wait_configured(None, None, "restoration").is_err());
+    }
+
     #[test]
     fn recovery_reselects_missing_defaults_and_preserves_explicit_user_choices() {
         let current = DesktopDefaults {

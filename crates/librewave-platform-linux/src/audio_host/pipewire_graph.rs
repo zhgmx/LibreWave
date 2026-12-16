@@ -2209,6 +2209,23 @@ context.modules = [
         }
 
         #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; private policy session without USB or ALSA"]
+        fn private_desktop_defaults_reject_a_retired_policy() {
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(256, 19);
+            let policy = server.start_wireplumber();
+            crate::desktop_defaults::tests::check_retired_defaults(|| drop(policy));
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; private policy session without USB or ALSA"]
+        fn private_desktop_defaults_reject_a_second_provider() {
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let _server = PrivatePipeWire::start_with_metadata(256, 20, true);
+            crate::desktop_defaults::tests::check_ambiguous_defaults();
+        }
+
+        #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; uses a private metadata server without USB, ALSA, or desktop services"]
         fn private_desktop_defaults_are_selected_and_restored() {
             use crate::desktop_defaults::{DesktopDefaultStore, PipeWireDesktopDefaults};
