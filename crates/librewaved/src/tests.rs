@@ -1712,10 +1712,27 @@ fn audio_and_controls_share_discovery_but_explicit_refresh_is_immediate() {
     assert_eq!(daemon.snapshot().devices.len(), 1);
 
     fs::remove_file(fixture.paths.usb_devices.join("1-8.3")).expect("disconnect fixture");
-    daemon.control_tick();
+    assert_eq!(daemon.control_tick(), None);
     assert_eq!(daemon.snapshot().devices.len(), 1, "same observation interval");
     daemon.handle(Command::Refresh, Origin::Client).expect("refresh");
     assert_eq!(daemon.snapshot().devices, []);
+}
+
+#[test]
+fn idle_deadline_follows_control_reads_inventory_and_failed_saves() {
+    let mut h = harness(DesiredState::default(), wave3_config(), vec![], vec![]);
+    let now = Instant::now();
+    let inventory = now + Duration::from_secs(30);
+    h.daemon.next_inventory = inventory;
+    h.daemon.observe_controls(now + Duration::from_secs(5));
+    assert_eq!(h.daemon.control_tick(), Some(now + Duration::from_millis(5500)));
+    h.daemon.next_inventory = now + Duration::from_secs(4);
+    assert_eq!(h.daemon.control_tick(), Some(now + Duration::from_secs(4)));
+    h.daemon.level_save_retry = Some(now + Duration::from_secs(2));
+    assert_eq!(h.daemon.control_tick(), Some(now + Duration::from_secs(2)));
+    h.daemon.preview_since = Some(now);
+    assert_eq!(h.daemon.control_tick(), None);
+    assert!(h.calls.borrow().is_empty());
 }
 
 #[test]

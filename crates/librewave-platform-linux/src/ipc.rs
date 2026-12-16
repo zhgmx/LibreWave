@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(5);
+const MAX_IDLE_WAIT: Duration = Duration::from_millis(100);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -291,6 +292,36 @@ impl SocketClock {
 /// Returns a socket bind or accept error.
 pub fn serve_with_tick<F, C, T, R, S>(
     socket_path: &Path,
+    handler: F,
+    mut control_tick: C,
+    maintenance_tick: T,
+    report_connection_error: R,
+    should_shutdown: S,
+) -> io::Result<()>
+where
+    F: FnMut(Command) -> Result<Response, IpcError>,
+    C: FnMut(),
+    T: FnMut(),
+    R: FnMut(io::Error),
+    S: FnMut() -> bool,
+{
+    serve_with_idle_deadline(
+        socket_path,
+        handler,
+        || {
+            control_tick();
+            None
+        },
+        maintenance_tick,
+        report_connection_error,
+        should_shutdown,
+    )
+}
+
+/// # Errors
+/// Returns a socket bind or accept error.
+pub fn serve_with_idle_deadline<F, C, T, R, S>(
+    socket_path: &Path,
     mut handler: F,
     mut control_tick: C,
     mut maintenance_tick: T,
@@ -299,7 +330,7 @@ pub fn serve_with_tick<F, C, T, R, S>(
 ) -> io::Result<()>
 where
     F: FnMut(Command) -> Result<Response, IpcError>,
-    C: FnMut(),
+    C: FnMut() -> Option<Instant>,
     T: FnMut(),
     R: FnMut(io::Error),
     S: FnMut() -> bool,
@@ -318,13 +349,15 @@ where
     let mut descriptors = Vec::with_capacity(MAX_CONNECTIONS + 1);
     while !should_shutdown() {
         let ran_control_tick = connections.is_empty();
-        if ran_control_tick {
-            control_tick();
+        let idle_deadline = if ran_control_tick {
+            control_tick()
         } else {
             maintenance_tick();
-        }
+            None
+        };
         descriptors.clear();
-        let mut timeout = TICK_INTERVAL;
+        let mut timeout = idle_deadline
+            .map_or(TICK_INTERVAL, |deadline| deadline.saturating_duration_since(Instant::now()));
         let now = clock.now();
         for connection in &connections {
             timeout = timeout.min(connection.transfer.deadline.saturating_duration_since(now));
@@ -368,7 +401,7 @@ where
         if !accepting || events.next() != Some(true) {
             continue;
         }
-        if !ran_control_tick {
+        if !ran_control_tick || idle_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             control_tick();
             if should_shutdown() {
                 break;
@@ -405,7 +438,7 @@ fn wait_ready(fds: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
     let count = libc::nfds_t::try_from(fds.len()).map_err(io::Error::other)?;
     let timeout = libc::timespec {
         tv_sec: 0,
-        tv_nsec: timeout.min(TICK_INTERVAL).subsec_nanos().cast_signed().into(),
+        tv_nsec: timeout.min(MAX_IDLE_WAIT).subsec_nanos().cast_signed().into(),
     };
     // SAFETY: the writable slice covers all descriptors and the timeout lives through the call.
     if unsafe { libc::ppoll(fds.as_mut_ptr(), count, &raw const timeout, std::ptr::null()) } < 0 {
@@ -502,7 +535,7 @@ impl Transfer {
 
     fn wait(&self, stream: &UnixStream) -> io::Result<()> {
         let fd = libc::pollfd { fd: stream.as_raw_fd(), events: self.events(), revents: 0 };
-        wait_ready(&mut [fd], remaining(self.deadline, Instant::now())?)
+        wait_ready(&mut [fd], remaining(self.deadline, Instant::now())?.min(TICK_INTERVAL))
     }
 }
 
@@ -636,10 +669,10 @@ mod tests {
         if let Some(path) = std::env::var_os(CHILD) {
             let signals = crate::shutdown::ShutdownSignals::install().expect("register signals");
             assert!(crate::shutdown::ShutdownSignals::install().is_err());
-            serve_with_tick(
+            serve_with_idle_deadline(
                 Path::new(&path),
                 |_| Ok(Response::Status { snapshot: librewave_core::Snapshot::empty() }),
-                || {},
+                || Some(Instant::now() + Duration::from_secs(1)),
                 || {},
                 |_| {},
                 || signals.requested(),
