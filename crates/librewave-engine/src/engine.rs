@@ -274,6 +274,7 @@ fn validate_inputs<'a>(
 
     let mut validated = [ValidatedInput::default(); MAX_SOURCES];
     let mut present = [false; MAX_SOURCES];
+    let mut verified_silence: Option<&[f32]> = None;
     for input in inputs {
         let Some(source_index) = config.source_index(input.source) else {
             return Err(ProcessError::UnknownInput(input.source));
@@ -288,16 +289,21 @@ fn validate_inputs<'a>(
                 actual: input.samples.len(),
             });
         }
-        let mut finite = true;
         let mut active = false;
-        for &sample in input.samples {
-            finite &= sample.is_finite();
-            active |= sample != 0.0;
-        }
-        if !finite {
-            let sample_index =
-                input.samples.iter().position(|v| !v.is_finite()).expect("non-finite input");
-            return Err(ProcessError::NonFiniteInput { source: input.source, sample_index });
+        if !verified_silence.is_some_and(|block| std::ptr::eq(block, input.samples)) {
+            let mut finite = true;
+            for &sample in input.samples {
+                finite &= sample.is_finite();
+                active |= sample != 0.0;
+            }
+            if !finite {
+                let sample_index =
+                    input.samples.iter().position(|v| !v.is_finite()).expect("non-finite input");
+                return Err(ProcessError::NonFiniteInput { source: input.source, sample_index });
+            }
+            if !active {
+                verified_silence = Some(input.samples);
+            }
         }
         present[source_index] = true;
         validated[source_index] = ValidatedInput { samples: input.samples, active };
