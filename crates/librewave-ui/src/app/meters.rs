@@ -1,9 +1,9 @@
 use super::{
     Shell,
     controls::tip,
-    theme::{DANGER, FAINT, LINE},
+    theme::{DANGER, LINE},
 };
-use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, px, rgb};
+use gpui::{Bounds, Context, Div, Stateful, canvas, div, fill, point, prelude::*, px, rgb, size};
 use librewave_core::{Command, MeterFrame, MeterSnapshot, MixerRuntimeState, StereoLevels};
 use librewave_ipc::Response;
 use librewave_platform_linux::ipc::{Client, ClientError};
@@ -64,7 +64,12 @@ impl Shell {
         } else {
             (None, None)
         };
-        let changed = self.meters != next || self.meter_error != error;
+        let changed = self.meter_error != error
+            || match (&self.meters, &next) {
+                (Some(old), Some(new)) => !same_peaks(old, new),
+                (None, None) => false,
+                _ => true,
+            };
         self.meter_error = error;
         self.meters_received = next.as_ref().map(|_| std::time::Instant::now());
         self.meters = next;
@@ -83,35 +88,59 @@ impl Shell {
     }
 }
 
+const FULL_SCALE: u32 = 1_000_000;
+const METER_FLOOR: u32 = FULL_SCALE / 1000;
+
+fn displayed_peaks(levels: StereoLevels) -> [u32; 2] {
+    [levels.peak_left, levels.peak_right].map(|p| p.clamp(METER_FLOOR, FULL_SCALE + 1))
+}
+
+fn same_peaks(old: &MeterFrame, new: &MeterFrame) -> bool {
+    let source_peaks = |s: &librewave_core::SourceLevels| (s.source, displayed_peaks(s.levels));
+    let mix_peaks = |frame: &MeterFrame| {
+        let [_microphone, monitor, stream] = frame.outputs;
+        [monitor, stream].map(displayed_peaks)
+    };
+    mix_peaks(old) == mix_peaks(new)
+        && old.sources.iter().map(source_peaks).eq(new.sources.iter().map(source_peaks))
+}
+
 pub(super) fn bar(
     key: &str,
     levels: Option<StereoLevels>,
     color: u32,
     error: Option<&str>,
 ) -> Stateful<Div> {
-    let mut view = div().w_full().flex().flex_col().gap(px(3.));
-    for peak in [levels.map(|v| v.peak_left), levels.map(|v| v.peak_right)] {
-        let track = div().w_full().h(px(3.)).rounded_full().bg(rgb(LINE));
-        view = view.child(if let Some(peak) = peak {
-            track.child(
-                div()
-                    .h_full()
-                    .w(gpui::relative(fraction(peak)))
-                    .rounded_full()
-                    .bg(rgb(if peak > 1_000_000 { DANGER } else { color })),
+    let hint = match levels {
+        Some(_) => "Stereo peak level, −60 to 0 dBFS",
+        None => error.unwrap_or("Meter unavailable"),
+    };
+    let peaks = levels.map_or([0; 2], displayed_peaks);
+    div()
+        .id(format!("meter-{key}"))
+        .w_full()
+        .h(px(9.))
+        .flex_shrink_0()
+        .when(levels.is_none(), |view| view.opacity(0.4))
+        .tooltip(tip(hint.to_owned()))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |area, (), window, _| {
+                    for (peak, y) in peaks.into_iter().zip([area.top(), area.top() + px(6.)]) {
+                        let mut track =
+                            Bounds::new(point(area.left(), y), size(area.size.width, px(3.)));
+                        window.paint_quad(fill(track, rgb(LINE)).corner_radii(px(1.5)));
+                        if peak > METER_FLOOR {
+                            track.size.width *= fraction(peak);
+                            let ink = if peak > FULL_SCALE { DANGER } else { color };
+                            window.paint_quad(fill(track, rgb(ink)).corner_radii(px(1.5)));
+                        }
+                    }
+                },
             )
-        } else {
-            track
-        });
-    }
-    view.id(SharedString::from(format!("meter-{key}")))
-        .when(levels.is_none(), |v| v.opacity(0.4).text_color(rgb(FAINT)))
-        .tooltip(tip((if levels.is_some() {
-            "Stereo peak level, −60 to 0 dBFS"
-        } else {
-            error.unwrap_or("Meter unavailable")
-        })
-        .to_owned()))
+            .size_full(),
+        )
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -119,7 +148,7 @@ fn fraction(peak: u32) -> f32 {
     if peak == 0 {
         return 0.;
     }
-    ((20. * (f64::from(peak) / 1_000_000.).log10() + 60.) / 60.).clamp(0., 1.) as f32
+    ((20. * (f64::from(peak) / f64::from(FULL_SCALE)).log10() + 60.) / 60.).clamp(0., 1.) as f32
 }
 
 #[cfg(test)]
@@ -132,6 +161,52 @@ mod tests {
         assert!((fraction(1_000_000) - 1.).abs() < f32::EPSILON);
         assert!((fraction(10_000) - 1. / 3.).abs() < 0.0001);
         assert!((fraction(u32::MAX) - 1.).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn fresh_blocks_only_redraw_on_visible_peak_or_availability_changes() {
+        let mut snapshot = librewave_core::Snapshot::empty();
+        snapshot.mixer.runtime = MixerRuntimeState::Active;
+        let mut shell = super::super::tests::shell_with(snapshot);
+        let mut frame = MeterFrame {
+            sequence: 1,
+            sources: vec![librewave_core::SourceLevels {
+                source: librewave_core::SYSTEM_SOURCE_ID,
+                levels: StereoLevels::default(),
+            }],
+            outputs: [StereoLevels::default(); 3],
+        };
+        let live = |frame: &MeterFrame| {
+            Ok(Response::Meters { meters: MeterSnapshot::Live { frame: frame.clone() } })
+        };
+        assert!(shell.apply_meter_result(0, live(&frame)));
+        let now = std::time::Instant::now();
+        shell.meters_received = now.checked_sub(std::time::Duration::from_millis(300));
+        frame.sequence += 1;
+        frame.sources[0].levels.peak_left = 500;
+        frame.sources[0].levels.rms_left = 12;
+        frame.outputs[0].peak_left = 25_000;
+        frame.outputs[1].peak_right = 50;
+        frame.outputs[1].rms_right = 12;
+        assert!(!shell.apply_meter_result(0, live(&frame)));
+        assert!(!shell.expire_meters(now + std::time::Duration::from_millis(100)));
+        frame.sources[0].levels.peak_right = 12_000;
+        assert!(shell.apply_meter_result(0, live(&frame)));
+        frame.sources[0].source = librewave_core::MICROPHONE_SOURCE_ID;
+        assert!(shell.apply_meter_result(0, live(&frame)));
+        frame.outputs[1].peak_left = 1_000_000;
+        assert!(shell.apply_meter_result(0, live(&frame)));
+        frame.outputs[1].peak_left += 1;
+        assert!(shell.apply_meter_result(0, live(&frame)), "clip color changed");
+        frame.outputs[1].peak_left += 10_000;
+        assert!(!shell.apply_meter_result(0, live(&frame)));
+        frame.outputs[2].peak_right = 50_000;
+        assert!(shell.apply_meter_result(0, live(&frame)));
+        assert!(
+            shell.apply_meter_result(0, Ok(Response::Meters { meters: MeterSnapshot::Waiting }))
+        );
+        assert!(shell.meters.is_none());
+        assert!(shell.apply_meter_result(0, live(&frame)));
     }
 
     #[test]
