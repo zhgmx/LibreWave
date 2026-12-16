@@ -1,4 +1,6 @@
-use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+use rubato::audioadapter::Adapter;
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::audioadapter_buffers::dummy::Dummy;
 use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters};
 use std::fmt;
 
@@ -613,8 +615,7 @@ enum RateMatcherLifecycle {
 pub struct RateMatcher {
     config: RateMatcherConfig,
     resampler: Async<f32>,
-    input_planar: Vec<Vec<f32>>,
-    output_planar: Vec<Vec<f32>>,
+    output_scratch: Vec<f32>,
     lifecycle: RateMatcherLifecycle,
 }
 
@@ -632,17 +633,9 @@ impl RateMatcher {
             FixedAsync::Output,
         )
         .map_err(|_| RateMatchError::Faulted(RateMatchFault::DependencyRejected))?;
-        let input_capacity = resampler.input_frames_max();
         let output_capacity = resampler.output_frames_max();
-        let input_planar = (0..config.channels).map(|_| vec![0.0; input_capacity]).collect();
-        let output_planar = (0..config.channels).map(|_| vec![0.0; output_capacity]).collect();
-        Ok(Self {
-            config,
-            resampler,
-            input_planar,
-            output_planar,
-            lifecycle: RateMatcherLifecycle::Unwarmed,
-        })
+        let output_scratch = vec![0.0; output_capacity * config.channels];
+        Ok(Self { config, resampler, output_scratch, lifecycle: RateMatcherLifecycle::Unwarmed })
     }
 
     #[must_use]
@@ -695,38 +688,8 @@ impl RateMatcher {
     pub fn warm(&mut self) -> Result<(), RateMatchError> {
         self.clear_lifecycle();
         let input_frames = self.resampler.input_frames_next();
-        for channel in 0..self.config.channels {
-            self.input_planar[channel][..input_frames].fill(0.0);
-        }
-        let Ok(input_adapter) =
-            SequentialSliceOfVecs::new(&self.input_planar, self.config.channels, input_frames)
-        else {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        };
-        let Ok(mut output_adapter) = SequentialSliceOfVecs::new_mut(
-            &mut self.output_planar,
-            self.config.channels,
-            self.config.max_output_frames,
-        ) else {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        };
-        let Ok((actual_input_frames, actual_output_frames)) =
-            self.resampler.process_into_buffer(&input_adapter, &mut output_adapter, None)
-        else {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        };
-        if actual_input_frames != input_frames
-            || actual_output_frames != self.config.max_output_frames
-        {
-            return Err(self.poison(RateMatchFault::UnexpectedFrameCount));
-        }
-        for channel in 0..self.config.channels {
-            for frame in 0..actual_output_frames {
-                if !self.output_planar[channel][frame].is_finite() {
-                    return Err(self.poison(RateMatchFault::NonFiniteOutput { channel, frame }));
-                }
-            }
-        }
+        let silence = Dummy::new(0.0_f32, self.config.channels, input_frames);
+        self.resample(&silence, self.config.max_output_frames)?;
         self.resampler.reset();
         self.lifecycle = RateMatcherLifecycle::Ready;
         Ok(())
@@ -817,60 +780,53 @@ impl RateMatcher {
                 actual_samples: input.len(),
             });
         }
-        for frame in 0..input_frames {
-            let base = frame * self.config.channels;
-            for channel in 0..self.config.channels {
-                let sample = input[base + channel];
-                if !sample.is_finite() {
-                    self.mark_needs_reset();
-                    return Err(RateMatchError::NonFiniteInput { frame, channel });
-                }
-                self.input_planar[channel][frame] = sample;
-            }
+        if let Some(index) = input.iter().position(|sample| !sample.is_finite()) {
+            self.mark_needs_reset();
+            return Err(RateMatchError::NonFiniteInput {
+                frame: index / self.config.channels,
+                channel: index % self.config.channels,
+            });
         }
-        let Ok(input_adapter) =
-            SequentialSliceOfVecs::new(&self.input_planar, self.config.channels, input_frames)
+        let Ok(input_adapter) = InterleavedSlice::new(input, self.config.channels, input_frames)
         else {
             return Err(self.poison(RateMatchFault::DependencyRejected));
         };
-        let Ok(mut output_adapter) = SequentialSliceOfVecs::new_mut(
-            &mut self.output_planar,
-            self.config.channels,
-            output_frames,
-        ) else {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        };
-        let Ok((actual_input_frames, actual_output_frames)) =
-            self.resampler.process_into_buffer(&input_adapter, &mut output_adapter, None)
-        else {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        };
-        if actual_input_frames != input_frames || actual_output_frames != output_frames {
-            return Err(self.poison(RateMatchFault::UnexpectedFrameCount));
-        }
-        // Validate the complete planar block before touching caller-owned
-        // output. This bounded second pass prevents a dependency-generated
-        // non-finite sample from leaving a partially written public block.
-        for channel in 0..self.config.channels {
-            for frame in 0..output_frames {
-                let sample = self.output_planar[channel][frame];
-                if !sample.is_finite() {
-                    return Err(self.poison(RateMatchFault::NonFiniteOutput { channel, frame }));
-                }
-            }
-        }
-        for frame in 0..output_frames {
-            let base = frame * self.config.channels;
-            for channel in 0..self.config.channels {
-                output[base + channel] = self.output_planar[channel][frame];
-            }
-        }
+        output.copy_from_slice(self.resample(&input_adapter, output_frames)?);
         self.lifecycle = RateMatcherLifecycle::Ready;
         Ok(RateMatchReport {
-            input_frames: actual_input_frames,
-            output_frames: actual_output_frames,
+            input_frames,
+            output_frames,
             relative_ratio: self.resampler.resample_ratio(),
         })
+    }
+
+    fn resample(
+        &mut self,
+        input: &dyn Adapter<f32>,
+        output_frames: usize,
+    ) -> Result<&[f32], RateMatchError> {
+        let channels = self.config.channels;
+        let Ok(mut output) =
+            InterleavedSlice::new_mut(&mut self.output_scratch, channels, output_frames)
+        else {
+            return Err(self.poison(RateMatchFault::DependencyRejected));
+        };
+        let Ok(counts) = self.resampler.process_into_buffer(input, &mut output, None) else {
+            return Err(self.poison(RateMatchFault::DependencyRejected));
+        };
+        if counts != (input.frames(), output_frames) {
+            return Err(self.poison(RateMatchFault::UnexpectedFrameCount));
+        }
+        let count = output_frames * channels;
+        for channel in 0..channels {
+            let samples = &self.output_scratch[channel..count];
+            if let Some(frame) =
+                samples.iter().step_by(channels).position(|sample| !sample.is_finite())
+            {
+                return Err(self.poison(RateMatchFault::NonFiniteOutput { channel, frame }));
+            }
+        }
+        Ok(&self.output_scratch[..count])
     }
 
     fn clear_lifecycle(&mut self) {

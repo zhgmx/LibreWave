@@ -980,6 +980,30 @@ fn rate_matcher_supports_mono_capture_and_stereo_playback_shapes() {
 }
 
 #[test]
+fn stereo_resampling_preserves_distinct_levels_without_allocating() {
+    let mut matcher = RateMatcher::new(rate_match_config(2)).expect("stereo matcher");
+    matcher.warm().expect("warmup");
+    let input = vec![[0.25_f32, -0.125]; matcher.maximum_input_frames()];
+    let mut output = [[0.0_f32; 2]; 257];
+    let ((), allocations) = count_allocator_operations(|| {
+        for ratio in [1.0, 1.01, 0.99] {
+            let cycle = matcher
+                .prepare(output.len(), ratio, output.as_flattened_mut())
+                .expect("prepare odd block");
+            let frames = cycle.input_frames();
+            cycle.process(input[..frames].as_flattened()).expect("stereo block");
+            if ratio != 1.0 {
+                for [left, right] in output {
+                    assert!((left - 0.25).abs() < 0.00001);
+                    assert!((right + 0.125).abs() < 0.00001);
+                }
+            }
+        }
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
 fn rate_matcher_supports_the_full_configured_quantum_range() {
     let mut matcher = match RateMatcher::new(rate_match_config(1)) {
         Ok(matcher) => matcher,
@@ -1050,7 +1074,7 @@ fn non_finite_rate_match_input_is_terminal_after_prepare() {
     let mut input = vec![0.125_f32; cycle.input_frames() * 2];
     input[1] = f32::NAN;
     let error = cycle.process(&input).expect_err("non-finite input must be rejected");
-    assert!(matches!(error, RateMatchError::NonFiniteInput { .. }));
+    assert_eq!(error, RateMatchError::NonFiniteInput { frame: 0, channel: 1 });
     assert!(error.is_terminal());
     assert!(matcher.needs_reset());
     assert!(output.iter().all(|sample| *sample == 3.0));
