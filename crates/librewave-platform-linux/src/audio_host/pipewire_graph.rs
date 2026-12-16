@@ -1808,7 +1808,7 @@ mod tests {
             let driver = graph.node_ids().expect("graph nodes")[0];
             let mut peers = Vec::new();
             for i in 0..applications::MAX_STREAMS {
-                let mut properties = peer_properties("private.peer");
+                let mut properties = producer_properties("private.peer");
                 properties.insert("node.name", format!("private.peer.{i}"));
                 properties.insert("media.class", "Stream/Output/Audio");
                 properties.insert("application.id", application);
@@ -2100,7 +2100,7 @@ context.modules = [
 "
         }
 
-        fn peer_properties(name: &'static str) -> pw::properties::PropertiesBox {
+        fn producer_properties(name: &'static str) -> pw::properties::PropertiesBox {
             pw::properties::properties! {
                 *pw::keys::NODE_NAME => name,
                 *pw::keys::MEDIA_TYPE => "Audio",
@@ -2272,7 +2272,7 @@ context.modules = [
             let mut producer = TestPeer::new(
                 &graph.inner.core,
                 "Volume producer",
-                peer_properties("librewave.integration.producer"),
+                producer_properties("librewave.integration.producer"),
                 TestPeerMode::Producer,
                 system,
                 quantum,
@@ -2441,7 +2441,7 @@ context.modules = [
             let mut producer = TestPeer::new(
                 &graph.inner.core,
                 "Integration producer",
-                peer_properties("librewave.integration.producer"),
+                producer_properties("librewave.integration.producer"),
                 TestPeerMode::Producer,
                 driver,
                 quantum,
@@ -2453,7 +2453,13 @@ context.modules = [
             let mut consumer = TestPeer::new(
                 &graph.inner.core,
                 "Integration consumer",
-                peer_properties("librewave.integration.consumer"),
+                pw::properties::properties! {
+                    *pw::keys::NODE_NAME => "librewave.integration.consumer",
+                    "node.sync-group" => "librewave.graph",
+                    *pw::keys::MEDIA_TYPE => "Audio",
+                    *pw::keys::MEDIA_CATEGORY => "Capture",
+                    *pw::keys::MEDIA_ROLE => "Test"
+                },
                 TestPeerMode::Consumer,
                 driver,
                 quantum,
