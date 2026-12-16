@@ -30,6 +30,10 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             {
                 return;
             }
+            if state.check_stream_limit().is_err() {
+                self.checked_assignments_at = Some(state.router.revision);
+                return;
+            }
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
             let writes = state.router.reconcile(rules, &streams, &sinks, Instant::now());
             self.checked_assignments_at =
@@ -65,13 +69,11 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                         .as_ref()
                         .is_some_and(|p| p.get("media.class") == Some("Stream/Output/Audio"))
             })
-            .take(applications::MAX_STREAMS)
+            .filter(|o| !self.application_nodes.contains_key(&o.id))
+            .take(applications::MAX_STREAMS.saturating_sub(self.application_nodes.len()))
             .map(|o| o.id)
             .collect();
         for id in objects {
-            if self.application_nodes.contains_key(&id) {
-                continue;
-            }
             let node = {
                 let state = self.inner.registry_state.borrow();
                 self.inner.registry.bind::<pw::node::Node, _>(&state.objects[&id])
@@ -293,12 +295,8 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     ) -> Result<(), String> {
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
+            state.check_stream_limit()?;
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
-            if state.node_classes.values().filter(|class| *class == "Stream/Output/Audio").count()
-                > applications::MAX_STREAMS
-            {
-                return Err("The application stream observation limit was reached.".into());
-            }
             state.router.begin(revision, application, source, &streams, &sinks, Instant::now())?
         };
         self.write_targets(writes);
@@ -310,6 +308,19 @@ fn stream_client(state: &RegistryState, node: u32) -> Option<u32> {
 }
 
 impl RegistryState {
+    pub(super) fn check_stream_limit(&self) -> Result<(), &'static str> {
+        if self
+            .node_classes
+            .values()
+            .filter(|class| *class == "Stream/Output/Audio")
+            .nth(applications::MAX_STREAMS)
+            .is_some()
+        {
+            return Err("The application stream observation limit was reached.");
+        }
+        Ok(())
+    }
+
     pub(super) fn application_view(
         &self,
         endpoints: &[EndpointPlan],

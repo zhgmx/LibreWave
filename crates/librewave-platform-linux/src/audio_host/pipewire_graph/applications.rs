@@ -80,8 +80,12 @@ impl Router {
         !self.remembered.is_empty()
     }
 
+    pub fn verifying_move(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn move_in_progress(&self) -> bool {
-        self.pending.is_some() || self.rollback.is_some()
+        self.verifying_move() || self.rollback.is_some()
     }
 
     pub fn reconcile(

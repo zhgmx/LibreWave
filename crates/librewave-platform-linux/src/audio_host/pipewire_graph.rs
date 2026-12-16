@@ -648,7 +648,13 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 return;
             }
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
-            state.router.advance(&streams, &sinks, Instant::now())
+            if state.router.verifying_move()
+                && let Err(reason) = state.check_stream_limit()
+            {
+                state.router.cancel(&streams, reason)
+            } else {
+                state.router.advance(&streams, &sinks, Instant::now())
+            }
         };
         self.write_targets(writes);
     }
@@ -1696,6 +1702,75 @@ mod tests {
                 });
                 assert_eq!(allocations, 0, "idle routing allocated");
             }
+            drop(player);
+            graph.teardown().expect("release graph");
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; uses a private policy session"]
+        fn private_assignment_waits_until_the_whole_group_can_be_observed() {
+            use librewave_core::{ApplicationAssignment, ApplicationSnapshot, SourceId};
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 34);
+            let _policy = server.start_wireplumber();
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            let input = SourceId::new(3);
+            endpoints.push(EndpointId::Input { source: input });
+            let plans = endpoint_plans(&endpoints).expect("input plans");
+            let mut graph = application_graph(&plans);
+            let player = application_player(&server, Some("librewave.system"));
+            let (_, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            let rules = [ApplicationAssignment { application, source: input }];
+            let driver = graph.node_ids().expect("graph nodes")[0];
+            let mut peers = Vec::new();
+            for i in 0..applications::MAX_STREAMS {
+                let mut properties = peer_properties("private.peer");
+                properties.insert("node.name", format!("private.peer.{i}"));
+                properties.insert("media.class", "Stream/Output/Audio");
+                properties.insert("application.id", "org.librewave.PersistencePlayer");
+                properties.insert("node.autoconnect", "false");
+                let mut peer = TestPeer::new(
+                    &graph.inner.core,
+                    "private peer",
+                    properties,
+                    TestPeerMode::Producer,
+                    driver,
+                    graph.inner.quantum,
+                )
+                .expect("create stream");
+                peer.add_port(0, true, "test_system_FL", "FL").expect("left");
+                peer.add_port(1, true, "test_system_FR", "FR").expect("right");
+                peer.connect_inactive().expect("connect stream");
+                peers.push(peer);
+            }
+            let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+            let revision = loop {
+                graph.iterate(LOOP_ITERATION);
+                if let ApplicationSnapshot::Ready {
+                    generation,
+                    applications,
+                    unidentified_streams: 1,
+                    ..
+                } = graph.applications()
+                    && let [group] = applications.as_slice()
+                    && group.id == application
+                    && group.streams == applications::MAX_STREAMS
+                {
+                    break generation.revision;
+                }
+                assert!(Instant::now() < deadline, "stream group did not reach the limit");
+            };
+            let error = graph
+                .route_application(revision, application, input)
+                .expect_err("partial manual move");
+            assert!(error.contains("limit"));
+            graph.reconcile_assignments(&rules);
+            assert!(matches!(graph.applications(), ApplicationSnapshot::Ready { route: None, .. }));
+            assert_eq!(graph.application_nodes.len(), applications::MAX_STREAMS);
+            drop(peers);
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            graph.reconcile_assignments(&rules);
+            wait_application(&mut graph, Some(input));
             drop(player);
             graph.teardown().expect("release graph");
         }
