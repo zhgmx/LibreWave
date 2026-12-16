@@ -1698,7 +1698,9 @@ impl GraphClockProcessor {
         self.last_observation = Some(clock);
         self.fixed_quantum = Some(quantum_frames);
         self.finish_boundary(state, quantum_frames, playback_fill, candidate_ratio.is_some());
-        let _ = self.meter_publisher.try_publish(engine_report.meters());
+        if delivery == GraphBoundaryDelivery::Delivered {
+            let _ = self.meter_publisher.try_publish(engine_report.meters());
+        }
         Ok(GraphProcessReport {
             start_frame: graph_start_frame,
             end_frame: graph_end_frame,

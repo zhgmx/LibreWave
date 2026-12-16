@@ -2461,7 +2461,7 @@ fn additional_software_input_reaches_independent_mixes_and_meters() {
     let left = vec![0.5; frames];
     let right = vec![0.25; frames];
     let mut output = OutputStorage::new();
-    while parts.meters.try_take().is_some() {}
+    assert!(parts.meters.try_take().is_none(), "discarded startup audio has no live meters");
     let report = parts
         .graph
         .process(
