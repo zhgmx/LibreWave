@@ -5,7 +5,8 @@ use super::pcm::{
 #[cfg(test)]
 use librewave_core::SYSTEM_SOURCE_ID;
 use librewave_core::{
-    EndpointId, MICROPHONE_SOURCE_ID, MixerProfile, MixerProfileError, SourceControls,
+    EndpointId, MICROPHONE_SOURCE_ID, MixerProfile, MixerProfileError, OutputControls,
+    SourceControls,
 };
 use librewave_engine::{
     ClockAttemptEpoch, ClockObservation, ClockRateEstimator, ClockRateEstimatorConfig,
@@ -644,7 +645,15 @@ impl ClockBridgeControl {
         profile: &MixerProfile,
     ) -> Result<librewave_engine::PreparedControls, BridgeControlError> {
         let controls = profile_controls(profile).map_err(BridgeControlError::Profile)?;
-        self.stager.try_prepare(&controls, profile.outputs).map_err(BridgeControlError::Stage)
+        self.try_prepare_controls(&controls, profile.outputs)
+    }
+
+    pub(super) fn try_prepare_controls(
+        &mut self,
+        controls: &[SourceControls],
+        outputs: OutputControls,
+    ) -> Result<librewave_engine::PreparedControls, BridgeControlError> {
+        self.stager.try_prepare(controls, outputs).map_err(BridgeControlError::Stage)
     }
 
     pub fn begin_teardown(&mut self) {
@@ -686,13 +695,22 @@ impl ClockBridgeParts {
     /// # Errors
     /// Returns an error for invalid physical geometry, profile or bridge
     /// policy, a matcher failure, or a failed bounded allocation.
-    #[allow(clippy::too_many_lines)]
     pub fn new(
         physical: Wave3PhysicalIoConfig,
         profile: &MixerProfile,
         config: ClockBridgeConfig,
     ) -> Result<Self, BridgeBuildError> {
-        profile.validate().map_err(BridgeBuildError::Profile)?;
+        let controls = profile_controls(profile).map_err(BridgeBuildError::Profile)?;
+        Self::with_controls(physical, &controls, profile.outputs, &config)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn with_controls(
+        physical: Wave3PhysicalIoConfig,
+        controls: &[SourceControls],
+        outputs: OutputControls,
+        config: &ClockBridgeConfig,
+    ) -> Result<Self, BridgeBuildError> {
         let capture_period = usize::try_from(physical.capture().period_frames())
             .map_err(|_| BridgeBuildError::PhysicalGeometry)?;
         let playback_period = usize::try_from(physical.playback().period_frames())
@@ -801,16 +819,14 @@ impl ClockBridgeParts {
             observation::copy_slot::<CaptureClockObservation>();
         let (graph_observation_publisher, graph_observation_reader) =
             observation::copy_slot::<GraphClockObservation>();
-        let source_ids: Vec<_> =
-            profile.sources.iter().map(|source| source.controls.source()).collect();
+        let source_ids: Vec<_> = controls.iter().map(|source| source.source()).collect();
         let mixer_config = MixerConfig::try_new(
             config.maximum_graph_quantum_frames,
-            profile.microphone_source,
+            MICROPHONE_SOURCE_ID,
             &source_ids,
         )
         .map_err(|_| BridgeBuildError::EngineConfig)?;
-        let controls = profile_controls(profile).map_err(BridgeBuildError::Profile)?;
-        let (engine, stager) = MixerEngine::new(mixer_config, &controls, profile.outputs)
+        let (engine, stager) = MixerEngine::new(mixer_config, controls, outputs)
             .map_err(|_| BridgeBuildError::ControlMapping)?;
         let (meter_publisher, meters) = MeterPublisher::channel();
         let shared = Arc::new(SharedAttempt {
