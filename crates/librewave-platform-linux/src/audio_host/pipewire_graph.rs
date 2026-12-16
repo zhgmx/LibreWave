@@ -1324,7 +1324,7 @@ mod tests {
                 validate_endpoint_count(&graph.inner.registry_state.borrow(), 4)
                     .expect("canceled endpoint removed");
                 graph.prepare_inputs(&plans, &updated).expect("prepare again");
-                graph.commit_inputs().expect("commit add");
+                graph.commit_inputs(|| {}).expect("commit add");
                 run_cycles(&mut graph, 4);
                 assert_eq!(graph.node_ids().expect("nodes after add"), original);
                 validate_endpoint_count(&graph.inner.registry_state.borrow(), 5)
@@ -1334,7 +1334,7 @@ mod tests {
                 graph
                     .prepare_inputs(&endpoint_plans(DELIBERATE_ENDPOINTS).expect("plans"), &layout)
                     .expect("prepare remove");
-                graph.commit_inputs().expect("commit remove");
+                graph.commit_inputs(|| {}).expect("commit remove");
                 run_cycles(&mut graph, 4);
                 assert_eq!(graph.node_ids().expect("nodes after remove"), original);
                 assert!(!graph.diagnostics().failed);
@@ -1346,6 +1346,65 @@ mod tests {
                 .output()
                 .expect("inspect cleanup");
             assert!(!String::from_utf8_lossy(&nodes.stdout).contains("librewave."));
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and private PipeWire"]
+        fn private_replacing_occupied_inputs_keeps_the_live_graph() {
+            use crate::audio_host::attempt::profile_plans;
+            use librewave_core::InputName;
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let _server = PrivatePipeWire::start(128, 29);
+            let name = InputName::try_new("Private").expect("name");
+            let mut profile = MixerProfile::default();
+            for _ in 0..10 {
+                profile = profile.with_input(name).expect("fill all slots");
+            }
+            let layout = InputLayout::new(&profile);
+            let previous = profile_plans(&profile).expect("initial endpoints");
+            let mut graph = InactiveGraph::construct_with_layout(
+                REMOTE,
+                &previous,
+                NonZeroU32::new(128).expect("quantum"),
+                AdapterPortMode::SelfConfigured,
+                LayoutProbe { sources: 11, cycles: Arc::new(AtomicU64::new(0)) },
+                Some(layout.clone()),
+            )
+            .expect("full graph")
+            .activate()
+            .expect("activate");
+            let original = graph.node_ids().expect("original nodes");
+            let defaults = profile.reset(&[]).expect("default mixer layout");
+            let updated = layout.updated(&defaults);
+            let next = profile_plans(&defaults).expect("replacement endpoints");
+            graph.prepare_inputs(&next, &updated).expect("stage replacement");
+            graph.cancel_inputs().expect("cancel");
+            expected_adapter_ports(&graph.inner.registry_state.borrow(), &previous)
+                .expect("old ports intact");
+            graph.prepare_inputs(&next, &updated).expect("prepare again");
+            let activation = Arc::clone(&graph.inner.activation);
+            graph
+                .commit_inputs(|| {
+                    assert_eq!(activation.applied.load(Ordering::Acquire) & u64::from(u32::MAX), 1);
+                })
+                .expect("replace");
+            run_cycles(&mut graph, 8);
+            assert!(!graph.diagnostics().failed);
+            assert_eq!(graph.node_ids().expect("original endpoints"), original);
+            let state = graph.inner.registry_state.borrow();
+            validate_endpoint_count(&state, 8).expect("only replacement inputs");
+            expected_adapter_ports(&state, &next).expect("new ports");
+            let filter = state.node_id(FILTER_NODE_NAME).expect("filter");
+            for slot in 3..=6 {
+                for channel in ["FL", "FR"] {
+                    let port = state
+                        .port_id(filter, "in", &format!("input_{slot}_{channel}"))
+                        .expect("port");
+                    assert_eq!(state.link_inputs.values().filter(|&&id| id == port).count(), 1);
+                }
+            }
+            drop(state);
+            graph.teardown().expect("teardown");
         }
 
         struct PrivatePipeWire {

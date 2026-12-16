@@ -57,7 +57,10 @@ trait GraphRuntime {
     ) -> Result<(), LinuxAudioError> {
         Err(attempt_error("inputs", "graph cannot prepare input edits"))
     }
-    fn commit_inputs(&mut self) -> Result<(), LinuxAudioError> {
+    fn commit_inputs(
+        &mut self,
+        _controls: librewave_engine::PreparedControls,
+    ) -> Result<(), LinuxAudioError> {
         Err(attempt_error("inputs", "graph cannot commit input edits"))
     }
     fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
@@ -145,8 +148,11 @@ impl GraphRuntime for RealGraphRuntime {
     ) -> Result<(), LinuxAudioError> {
         self.0.prepare_inputs(plans, layout).map_err(|e| attempt_error("prepare inputs", e))
     }
-    fn commit_inputs(&mut self) -> Result<(), LinuxAudioError> {
-        self.0.commit_inputs().map_err(|e| attempt_error("commit inputs", e))
+    fn commit_inputs(
+        &mut self,
+        controls: librewave_engine::PreparedControls,
+    ) -> Result<(), LinuxAudioError> {
+        self.0.commit_inputs(|| controls.commit()).map_err(|e| attempt_error("commit inputs", e))
     }
     fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
         self.0.cancel_inputs().map_err(|e| attempt_error("cancel inputs", e))
@@ -603,15 +609,14 @@ impl ComposedAudioHost {
             .prepared_profile
             .take()
             .ok_or_else(|| attempt_error("profile", "no prepared update"))?;
-        pending.controls.commit();
         if pending.input_edit {
             self.graph
                 .as_mut()
                 .ok_or_else(|| attempt_error("profile", "graph is absent"))?
-                .commit_inputs()?;
-        }
-        if pending.input_edit {
+                .commit_inputs(pending.controls)?;
             let _ = self.meters.as_mut().and_then(MeterReader::try_take);
+        } else {
+            pending.controls.commit();
         }
         self.layout = pending.layout;
         self.profile = pending.profile;
@@ -619,7 +624,7 @@ impl ComposedAudioHost {
     }
 }
 
-fn profile_plans(profile: &MixerProfile) -> Result<Vec<EndpointPlan>, LinuxAudioError> {
+pub(super) fn profile_plans(profile: &MixerProfile) -> Result<Vec<EndpointPlan>, LinuxAudioError> {
     let mut plans = endpoint_plans(&profile_endpoints(profile))?;
     for plan in &mut plans {
         if let EndpointId::Input { source } = plan.endpoint {

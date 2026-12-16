@@ -16,6 +16,8 @@ pub(super) struct PreparedInputs {
     links: HashMap<SourceId, Vec<pw::link::Link>>,
     nodes: HashMap<SourceId, pw::node::Node>,
     playback_ports: Vec<[u32; 2]>,
+    retained_mask: u32,
+    replacement_links: Vec<(SourceId, u32, u32)>,
 }
 
 impl<P: GraphProcessor> ActiveGraph<P> {
@@ -28,16 +30,10 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             return Err(GraphError::InvalidEndpointContract);
         }
         validate_endpoints(endpoints)?;
-        let old = self.inner.input_layout.as_ref().ok_or(GraphError::InvalidEndpointContract)?;
-        for (source, slot) in layout.pairs() {
-            if old.slot(source).is_none()
-                && old.pairs().iter().any(|(_, occupied)| *occupied == slot)
-            {
-                return Err(GraphError::InvalidEndpointContract);
-            }
-        }
         let mut prepared = PreparedInputs {
             endpoints: endpoints.to_vec(),
+            retained_mask: 0,
+            replacement_links: Vec::new(),
             layout: layout.clone(),
             nodes: HashMap::new(),
             links: HashMap::new(),
@@ -88,6 +84,8 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         }
         let state = self.inner.registry_state.borrow();
         let filter = state.node_id(FILTER_NODE_NAME)?;
+        let old = self.inner.input_layout.as_ref().ok_or(GraphError::InvalidEndpointContract)?;
+        let old_mask = old.active_mask();
         for plan in &prepared.endpoints {
             let source = match plan.endpoint {
                 EndpointId::System => librewave_core::SYSTEM_SOURCE_ID,
@@ -101,16 +99,25 @@ impl<P: GraphProcessor> ActiveGraph<P> {
                 state.port_id(node, "in", "playback_FL")?,
                 state.port_id(node, "in", "playback_FR")?,
             ];
-            if prepared.nodes.contains_key(&source) {
-                let mut links = Vec::new();
-                for channel in ["FL", "FR"] {
-                    links.push(create_link(
+            if let Some(previous) = old.slot(source) {
+                if previous != slot {
+                    return Err(GraphError::InvalidEndpointContract);
+                }
+                prepared.retained_mask |= 1 << index;
+                continue;
+            }
+            for channel in ["FL", "FR"] {
+                let output = state.port_id(node, "out", &format!("monitor_{channel}"))?;
+                let input = state.port_id(filter, "in", &format!("input_{slot}_{channel}"))?;
+                if old_mask & (1 << index) != 0 {
+                    prepared.replacement_links.push((source, output, input));
+                } else {
+                    prepared.links.entry(source).or_default().push(create_link(
                         &self.inner.core,
-                        state.port_id(node, "out", &format!("monitor_{channel}"))?,
-                        state.port_id(filter, "in", &format!("input_{slot}_{channel}"))?,
+                        output,
+                        input,
                     )?);
                 }
-                prepared.links.insert(source, links);
             }
         }
         drop(state);
@@ -153,23 +160,33 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         Ok(())
     }
 
-    pub(in crate::audio_host) fn commit_inputs(&mut self) -> Result<(), GraphError> {
+    pub(in crate::audio_host) fn commit_inputs(
+        &mut self,
+        publish_controls: impl FnOnce(),
+    ) -> Result<(), GraphError> {
         let Some(prepared) = self.prepared_inputs.take() else {
             return Err(GraphError::InvalidEndpointContract);
         };
         let next_mask = prepared.layout.active_mask();
-        let old_mask = self
-            .inner
-            .input_layout
-            .as_ref()
-            .ok_or(GraphError::InvalidEndpointContract)?
-            .active_mask();
-        self.activate_inputs(old_mask & next_mask)?;
+        self.activate_inputs(prepared.retained_mask)?;
+        self.inner.additional_links.retain(|source, _| prepared.layout.slot(*source).is_some());
+        if !prepared.replacement_links.is_empty() {
+            roundtrip(&self.inner.main_loop, &self.inner.core)?;
+            for (source, output, input) in prepared.replacement_links {
+                self.inner.additional_links.entry(source).or_default().push(create_link(
+                    &self.inner.core,
+                    output,
+                    input,
+                )?);
+            }
+            roundtrip(&self.inner.main_loop, &self.inner.core)?;
+            roundtrip(&self.inner.main_loop, &self.inner.core)?;
+        }
+        publish_controls();
         self.inner.registry_state.borrow_mut().set_input_playback_ports(prepared.playback_ports);
         self.inner.additional_nodes.extend(prepared.nodes);
         self.inner.additional_links.extend(prepared.links);
         self.activate_inputs(next_mask)?;
-        self.inner.additional_links.retain(|source, _| prepared.layout.slot(*source).is_some());
         self.inner.additional_nodes.retain(|source, _| prepared.layout.slot(*source).is_some());
         self.inner.endpoints = prepared.endpoints;
         self.inner.input_layout = Some(prepared.layout);
