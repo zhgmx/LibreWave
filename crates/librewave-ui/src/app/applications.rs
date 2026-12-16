@@ -138,12 +138,13 @@ impl Choice {
 pub(super) struct ChannelMenu {
     pub(super) source: SourceId,
     pub(super) focus: FocusHandle,
-    pub(super) search: Entity<TextField>,
+    search: Entity<TextField>,
     name: Option<Entity<TextField>>,
     restore: Option<FocusHandle>,
     scroll: UniformListScrollHandle,
     selected: Option<ChoiceId>,
     result_focus: FocusHandle,
+    results: FocusHandle,
     _focus_lost: gpui::Subscription,
 }
 
@@ -151,6 +152,7 @@ pub(super) struct ChannelMenu {
 struct PickerShortcuts {
     search: Entity<TextField>,
     name: Option<Entity<TextField>>,
+    results: FocusHandle,
 }
 
 impl gpui::RenderOnce for PickerShortcuts {
@@ -164,14 +166,26 @@ impl gpui::RenderOnce for PickerShortcuts {
             }
         } else if self.name.is_some_and(|field| field.read(cx).focus.is_focused(window)) {
             "Enter  Rename input     Esc  Close"
-        } else {
+        } else if self.results.contains_focused(window, cx) {
             "↑ ↓  Navigate     Enter  Activate     Esc  Close"
+        } else {
+            "Enter  Activate     Esc  Close"
         };
         caption(hint)
     }
 }
 
 impl ChannelMenu {
+    pub(super) fn wrap_tab(&self, reverse: bool, window: &mut Window, cx: &mut Context<Shell>) {
+        if reverse {
+            self.results.focus(window, cx);
+            window.focus_prev(cx);
+        } else {
+            self.focus.focus(window, cx);
+            window.focus_next(cx);
+        }
+    }
+
     fn navigate(
         &mut self,
         rows: &[AppRow],
@@ -181,7 +195,7 @@ impl ChannelMenu {
         cx: &mut Context<Shell>,
     ) {
         let search = self.search.read(cx).focus.clone();
-        if (from.is_none() && !search.is_focused(window) && !self.focus.is_focused(window))
+        if (from.is_none() && !search.is_focused(window) && !self.results.is_focused(window))
             || event.keystroke.modifiers != gpui::Modifiers::none()
         {
             return;
@@ -270,10 +284,11 @@ impl Shell {
             scroll: UniformListScrollHandle::new(),
             selected: None,
             result_focus: cx.focus_handle().tab_stop(true),
+            results: cx.focus_handle().tab_index(isize::MAX),
             _focus_lost: cx.on_focus_lost(window, |this, window, cx| {
                 if let Some(menu) = &mut this.channel {
                     menu.selected = None;
-                    menu.focus.focus(window, cx);
+                    menu.results.focus(window, cx);
                 }
             }),
         });
@@ -488,6 +503,7 @@ impl Shell {
                     div().px(px(SPACE_LG)).child(PickerShortcuts {
                         search: channel.search.clone(),
                         name: channel.name.clone(),
+                        results: channel.results.clone(),
                     })
                 }),
             ))
@@ -667,6 +683,7 @@ impl Shell {
             }),
         )
         .track_scroll(&channel.scroll)
+        .track_focus(&channel.results)
         .w_full()
         .h(px(LIST_HEIGHT))
         .flex_shrink_0()
@@ -978,6 +995,28 @@ fn note(text: &str) -> Div {
 mod tests {
     use super::*;
     use crate::app::tests::shell_with;
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn tab_wrap_reaches_both_ends_of_a_software_channel(cx: &mut gpui::TestAppContext) {
+        let mut snapshot = Snapshot::empty();
+        snapshot.mixer.profile = snapshot
+            .mixer
+            .profile
+            .with_input(InputName::try_new("Music").expect("name"))
+            .expect("input");
+        let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
+        let edit = cx.debug_bounds("edit-input-3").expect("edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("tab tab tab tab");
+        cx.update(|window, cx| {
+            let menu = view.read(cx).channel.as_ref().expect("open menu");
+            assert!(menu.name.as_ref().expect("name").read(cx).focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("shift-tab enter");
+        assert!(cx.debug_bounds("confirmation").is_some());
+        view.read_with(cx, |shell, _| assert_eq!(shell.request_epoch, 0));
+    }
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
