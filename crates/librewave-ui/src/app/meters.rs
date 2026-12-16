@@ -258,3 +258,80 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "gpui-tests"))]
+#[test]
+#[ignore = "manual release benchmark of GPUI update and draw time"]
+fn mixer_frame_cost() {
+    use super::{
+        applications::Installed,
+        tests::{shell_with, snapshot_with_controls},
+    };
+    use librewave_core::{DeviceWriteAccess, SYSTEM_SOURCE_ID, SourceLevels};
+    use librewave_platform_linux::desktop_entries::{InstalledApplication, MAX_ENTRIES};
+    use std::time::Instant;
+
+    let mut cx = gpui::HeadlessAppContext::with_asset_source(
+        gpui_platform::current_platform(true).text_system(),
+        std::sync::Arc::new(crate::assets::Assets),
+    );
+    cx.text_system().add_fonts(crate::assets::fonts()).expect("fonts");
+    let mut snapshot = snapshot_with_controls(DeviceWriteAccess::Ready);
+    snapshot.mixer.runtime = MixerRuntimeState::Active;
+    let window = cx
+        .open_window(gpui::size(px(1280.), px(840.)), |_, cx| cx.new(|_| shell_with(snapshot)))
+        .expect("test window");
+    let mut sequence = 0;
+    for count in [0, 250, 1000, MAX_ENTRIES] {
+        if count > 0 {
+            window
+                .update(&mut cx, |shell, window, cx| {
+                    shell.installed_applications = Installed::Ready(
+                        (0..count)
+                            .map(|i| InstalledApplication {
+                                id: format!("org.example.Player{i}"),
+                                name: format!("Music player {i}"),
+                                executable: None,
+                                icon: None,
+                                categories: Vec::new(),
+                            })
+                            .collect(),
+                    );
+                    if shell.channel.is_none() {
+                        shell.open_channel(SYSTEM_SOURCE_ID, window, cx);
+                    }
+                    cx.notify();
+                })
+                .expect("open picker");
+        }
+        for moving in [true, false] {
+            let mut samples = Vec::new();
+            for i in 0..105 {
+                sequence += 1;
+                let peak = if moving && i % 2 == 0 { 100_000 } else { 10_000 };
+                let levels =
+                    StereoLevels { peak_left: peak, peak_right: peak, ..Default::default() };
+                let frame = MeterFrame {
+                    sequence,
+                    sources: vec![SourceLevels { source: SYSTEM_SOURCE_ID, levels }],
+                    outputs: [levels; 3],
+                };
+                let response = Response::Meters { meters: MeterSnapshot::Live { frame } };
+                let start = Instant::now();
+                window
+                    .update(&mut cx, |shell, _, cx| {
+                        if shell.apply_meter_result(0, Ok(response)) {
+                            cx.notify();
+                        }
+                    })
+                    .expect("update mixer");
+                cx.run_until_parked();
+                if i >= 5 {
+                    samples.push(start.elapsed());
+                }
+            }
+            samples.sort_unstable();
+            println!("apps={count} moving={moving} median={:?} p95={:?}", samples[49], samples[94]);
+        }
+    }
+}
