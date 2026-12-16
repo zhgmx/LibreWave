@@ -2,6 +2,7 @@ use super::controls::{
     Tone, action_button, caption, dot, icon, icon_button, identified, labeled_icon_button,
 };
 use super::mixer::{MIXER_MIN_HEIGHT, mixer_min_width};
+use super::panels::Panel;
 use super::stage::{INSET, STAGE_WIDTH};
 use super::theme::{
     BACKGROUND, BODY, BODY_LINE, DANGER, FAINT, HEADING, HEADING_LINE, ICON, INK, MONITOR, MUTED,
@@ -14,8 +15,6 @@ use librewave_core::MixerRuntimeState;
 impl Shell {
     pub(super) fn frame(&self, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> Div {
         let compact = f32::from(viewport.width) < STAGE_WIDTH + mixer_min_width() + 2. * INSET;
-        let height = f32::from(viewport.height);
-        let stage = self.stage(compact, height, cx);
         let body = if compact {
             div()
                 .id("canvas")
@@ -23,14 +22,20 @@ impl Shell {
                 .min_h_0()
                 .overflow_y_scroll()
                 .restrict_scroll_to_axis()
-                .child(div().flex().flex_col().child(stage).child(self.work_area(true, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(self.stage(true, viewport.height.into(), cx))
+                        .child(self.work_area(true, cx)),
+                )
                 .into_any_element()
         } else {
             div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(stage)
+                .child(Panel::DeviceStage.view(cx))
                 .child(
                     div()
                         .id("canvas")

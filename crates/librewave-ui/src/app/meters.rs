@@ -8,6 +8,10 @@ use librewave_core::{Command, MeterFrame, MeterSnapshot, MixerRuntimeState, Ster
 use librewave_ipc::Response;
 use librewave_platform_linux::ipc::{Client, ClientError};
 
+pub(super) struct MetersChanged;
+
+impl gpui::EventEmitter<MetersChanged> for Shell {}
+
 impl Shell {
     pub(super) fn audio_active(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| s.mixer.runtime == MixerRuntimeState::Active)
@@ -18,7 +22,7 @@ impl Shell {
             return;
         }
         if self.expire_meters(std::time::Instant::now()) {
-            cx.notify();
+            cx.emit(MetersChanged);
         }
         if self.pending || self.meter_request_epoch.is_some() || !self.audio_active() {
             return;
@@ -31,13 +35,20 @@ impl Shell {
                 .background_executor()
                 .spawn(async move { Client::new(socket).request(Command::GetMeters) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.apply_meter_result(epoch, result) {
-                    cx.notify();
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.receive_meters(epoch, result, cx));
         })
         .detach();
+    }
+
+    fn receive_meters(
+        &mut self,
+        epoch: u64,
+        result: Result<Response, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.apply_meter_result(epoch, result) {
+            cx.emit(MetersChanged);
+        }
     }
 
     fn apply_meter_result(&mut self, epoch: u64, result: Result<Response, ClientError>) -> bool {
@@ -209,6 +220,105 @@ mod tests {
         assert!(shell.apply_meter_result(0, live(&frame)));
     }
 
+    #[cfg(feature = "gpui-tests")]
+    fn live_picker(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<Shell>, &mut gpui::VisualTestContext) {
+        use super::super::tests::{shell_with, snapshot_with_controls};
+        use librewave_core::{DeviceWriteAccess, SYSTEM_SOURCE_ID};
+
+        let mut snapshot = snapshot_with_controls(DeviceWriteAccess::Ready);
+        snapshot.mixer.runtime = MixerRuntimeState::Active;
+        let (shell, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_channel(SYSTEM_SOURCE_ID, window, cx);
+                cx.notify();
+            });
+        });
+        (shell, cx)
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    fn monitor_peak(
+        shell: &gpui::Entity<Shell>,
+        cx: &mut gpui::VisualTestContext,
+        sequence: u64,
+        peak: u32,
+    ) {
+        use librewave_core::{SYSTEM_SOURCE_ID, SourceLevels};
+
+        let mut frame = MeterFrame {
+            sequence,
+            sources: vec![SourceLevels {
+                source: SYSTEM_SOURCE_ID,
+                levels: StereoLevels::default(),
+            }],
+            outputs: [StereoLevels::default(); 3],
+        };
+        frame.outputs[1].peak_left = peak;
+        let result = Ok(Response::Meters { meters: MeterSnapshot::Live { frame } });
+        shell.update(cx, |shell, cx| shell.receive_meters(0, result, cx));
+        cx.run_until_parked();
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn moving_peaks_repaint_while_the_picker_accepts_input(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = live_picker(cx);
+        let row = cx.debug_bounds("app-installed-0").expect("application");
+        for (sequence, peak, clipped) in
+            [(1, 1_100_000, true), (2, 1_000_000, false), (3, 1_100_000, true)]
+        {
+            monitor_peak(&shell, cx, sequence, peak);
+            let clips = cx.update(|window, _| {
+                window.painted_quads().into_iter().any(|quad| {
+                    quad.background == gpui::Background::from(rgb(DANGER))
+                        && quad.bounds.size.height == px(3.).scale(window.scale_factor())
+                })
+            });
+            assert_eq!(clips, clipped);
+            assert_eq!(cx.debug_bounds("app-installed-0"), Some(row));
+        }
+        cx.simulate_input("z");
+        assert!(cx.debug_bounds("app-installed-0").is_none());
+        cx.simulate_keystrokes("backspace down enter");
+        shell.read_with(cx, |shell, _| assert_eq!(shell.request_epoch, 1));
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn screen_reader_actions_survive_meter_updates(cx: &mut gpui::TestAppContext) {
+        let (shell, cx) = live_picker(cx);
+        let track = cx.debug_bounds("fader-1-monitor").expect("input fader");
+        cx.simulate_accessibility_activation();
+        for (sequence, peak) in [(1, 20_000), (2, 100_000)] {
+            monitor_peak(&shell, cx, sequence, peak);
+            assert_eq!(cx.debug_bounds("fader-1-monitor"), Some(track));
+            let json =
+                cx.update(|window, _| window.debug_a11y_tree_json().expect("accessibility tree"));
+            let tree: serde_json::Value = serde_json::from_str(&json).expect("tree JSON");
+            let nodes = tree["nodes"].as_object().expect("nodes");
+            for label in ["Microphone gain", "Microphone Monitor level", "System Stream level"] {
+                let slider = nodes
+                    .values()
+                    .map(|node| &node["aria"])
+                    .find(|aria| aria["label"] == label)
+                    .expect("slider");
+                assert_eq!(slider["role"], "Slider");
+                let actions = slider["on_action"].as_array().expect("slider actions");
+                for action in ["Increment", "Decrement"] {
+                    assert!(actions.iter().any(|value| value == action), "{action} on {label}");
+                }
+            }
+            assert!(nodes.values().any(|node| {
+                let aria = &node["aria"];
+                aria["role"] == "Button"
+                    && aria["label"].as_str().is_some_and(|label| label.ends_with("Test Player"))
+            }));
+        }
+    }
+
     #[test]
     fn late_meter_result_cannot_repopulate_a_stopped_session_or_change_fader_intent() {
         let mut snapshot = librewave_core::Snapshot::empty();
@@ -319,11 +429,7 @@ fn mixer_frame_cost() {
                 let response = Response::Meters { meters: MeterSnapshot::Live { frame } };
                 let start = Instant::now();
                 window
-                    .update(&mut cx, |shell, _, cx| {
-                        if shell.apply_meter_result(0, Ok(response)) {
-                            cx.notify();
-                        }
-                    })
+                    .update(&mut cx, |shell, _, cx| shell.receive_meters(0, Ok(response), cx))
                     .expect("update mixer");
                 cx.run_until_parked();
                 if i >= 5 {
