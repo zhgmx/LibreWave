@@ -73,7 +73,7 @@ The capture worker owns one capture PCM and one `CaptureIngress`. It allocates i
 
 The playback worker owns one playback PCM, one `PlaybackEgress`, and its submitter. It can stay parked while the PCM is prepared. ALSA timestamp mode uses `CLOCK_MONOTONIC`, and playback uses the software boundary as its start threshold. Both settings must read back exactly. The submitter accepts one complete packed stereo period, including bounded partial writes, before the worker calls `snd_pcm_start` explicitly.
 
-A finite ALSA wait that reports no readiness is a cancellation and no-progress point, not a worker fault. `EAGAIN` and `EINTR` use bounded retry counts with cancellation checks. `EPIPE`, `ESTRPIPE`, disconnect, invalid state, invalid geometry, timestamp regression, overflow, and other fatal errors end the attempt. The worker does not call ALSA recovery. The supervisor tears down the full attempt and restarts it from capture.
+A finite ALSA wait that reports no readiness is a cancellation and no-progress point, not a worker fault. `EAGAIN` and `EINTR` use bounded retry counts with cancellation checks. `EPIPE`, `ESTRPIPE`, disconnect, invalid state, invalid geometry, timestamp regression, overflow, and other fatal errors end the attempt. The worker does not call ALSA recovery. The supervisor stops both workers and restarts from capture. It keeps the desktop endpoints if the PipeWire graph is still usable.
 
 Worker shutdown requests cancellation and then joins the thread. The returned thread state holds the sole PCM owner. On the control thread, that owner calls `snd_pcm_drop` through the safe wrapper and reports the result. The wrapper is then destroyed on the same thread, and its RAII implementation releases the ALSA handle. `alsa` 0.12.1 does not report the result of the underlying `snd_pcm_close` call. The callback-reachable graph path does not own or release ALSA resources.
 
@@ -119,7 +119,7 @@ Real desktop routing and restart acceptance are not done.
 
 ## PipeWire graph
 
-`ComposedAudioHost` owns the graph during one audio attempt.
+`ComposedAudioHost` owns the graph across physical audio attempts.
 
 The System `Audio/Sink` node is the PipeWire driver. Its permanent monitor links keep the graph active when no application renders to System. Microphone, Monitor Mix, and Stream Mix are `Audio/Source` nodes. A separate filter node owns the mixer callback and its planar F32 ports. That node has no `Audio/Sink` or `Audio/Source` media class. With no software inputs, the graph has five nodes, eight ports, and eight permanent links. The client creates all nodes and permanent links while the filter is inactive, validates the observed graph, and activates the filter once. It does not create a hidden driver, timer, server configuration, lingering object, or helper endpoint.
 
@@ -198,7 +198,7 @@ Tests choose FIFO capacities, guard values, estimator spans, controller gains, a
 
 ## Attempt supervision and policy
 
-`ComposedAudioHost` composes both workers, the bridge, and the PipeWire callback. Its control-side startup gates have an eight-second deadline. After activation, capture, playback, and graph progress each have a one-second watchdog. IPC frame transfers have absolute deadlines. The daemon keeps its supervision ticks running between nonblocking reads and writes, including while a client sends an incomplete frame. Read-only service probes run off the owner thread. A stopped worker, bridge fault, callback fault, missing physical-node hiding rule, changed device, or changed host-service invocation tears down the attempt. A cleanup failure blocks a replacement. The daemon retries a clean failure after two seconds. The default test suite opens no live ALSA or desktop PipeWire object.
+`ComposedAudioHost` composes both workers, the bridge, and the PipeWire callback. Its control-side startup gates have an eight-second deadline. After activation, capture, playback, and graph progress each have a one-second watchdog. IPC frame transfers have absolute deadlines. The daemon keeps its supervision ticks running between nonblocking reads and writes, including while a client sends an incomplete frame. Read-only service probes run off the owner thread. A stopped worker, bridge fault, callback fault, missing physical-node hiding rule, changed device, or changed host-service invocation tears down the attempt. A cleanup failure blocks a replacement. When the PipeWire filter is still streaming, the daemon can keep its nodes and links through a worker fault, a bridge fault, a position discontinuity, or device removal. The callback clears the output buffers while the hardware is unavailable. The daemon waits for the previous processor to finish before it replaces it. It repeats device admission and starts capture before playback. The first retry can start immediately. Failed startup attempts and full graph rebuilds use a two-second retry delay. Stop releases the graph even during recovery. The default test suite opens no live ALSA or desktop PipeWire object.
 
 The daemon uses one named conservative policy:
 
@@ -209,7 +209,7 @@ The daemon uses one named conservative policy:
 | Graph quantum | 256 frames, fixed |
 | Bridge FIFO capacity, target, startup guard | 16,384, 8,192, and 4,096 frames |
 | Rate ratio range | 0.98 through 1.02 |
-| Capture rate estimate minimum | 8,192 frames and 160 ms |
+| Capture rate estimate minimum | 8,192 frames and 160 ms for the first estimate, then at least 640 ms |
 | Playback rate estimate minimum | 32,768 frames and 640 ms |
 | ALSA wait and transient retries | 10 ms, four retries |
 
@@ -305,7 +305,7 @@ The final mapping must also match the observed Wave Link behavior on Windows and
 
 Do not claim support for these cases until they are verified.
 
-When a device is removed, ALSA reports `ENODEV` for the open streams. Teardown treats such a stream as released. The LibreWave endpoints disappear until audio recovers, and some applications pause playback when their output disappears. They stay paused after recovery until the user resumes them. `EPIPE` and `ESTRPIPE` are terminal attempt faults. Recovery releases the failed attempt and uses the full capture-first startup sequence.
+When a device is removed, ALSA reports `ENODEV` for the open streams. Teardown treats such a stream as released. If the graph remains available, applications can stay connected but receive silence until the new attempt is ready. A PipeWire server restart removes the nodes. Applications may pause or change devices in that case. `EPIPE` and `ESTRPIPE` are terminal attempt faults. Recovery releases the failed attempt and uses the full capture-first startup sequence.
 
 A confirmed PipeWire core disconnect releases the local graph without waiting for a reply from the disconnected server. Teardown still destroys the local filter and waits for callback quiescence. A timeout without a confirmed disconnect is a cleanup failure and blocks a replacement attempt.
 

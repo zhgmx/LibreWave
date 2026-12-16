@@ -155,6 +155,10 @@ pub struct ClockBridgeConfig {
 }
 
 impl ClockBridgeConfig {
+    pub(super) const fn with_epoch(self, attempt_epoch: ClockAttemptEpoch) -> Self {
+        Self { attempt_epoch, ..self }
+    }
+
     #[must_use]
     pub const fn attempt_epoch(self) -> ClockAttemptEpoch {
         self.attempt_epoch

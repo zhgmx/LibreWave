@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 #[derive(Default)]
 pub(crate) struct Control {
+    live_graph: Cell<bool>,
     application_revision: Cell<u64>,
     prepare_error: Cell<bool>,
     application_moves: Cell<usize>,
@@ -87,6 +88,24 @@ impl AudioHost for FakeHost {
     }
 }
 impl SupervisedAudioHost for FakeHost {
+    fn retain_endpoints(&mut self) -> bool {
+        self.0.live_graph.get()
+    }
+    fn endpoints_live(&mut self) -> bool {
+        self.0.live_graph.get()
+    }
+    fn prepare_retry(
+        &mut self,
+        _: ClockAttemptEpoch,
+        _: &MixerProfile,
+    ) -> Result<(), LinuxAudioError> {
+        self.0.events.borrow_mut().push("retry");
+        Ok(())
+    }
+    fn release_endpoints(&mut self) -> Result<(), LinuxAudioError> {
+        self.0.live_graph.set(false);
+        Ok(())
+    }
     fn applications(&self) -> librewave_core::ApplicationSnapshot {
         librewave_core::ApplicationSnapshot::Ready {
             generation: librewave_core::ApplicationGeneration {
@@ -429,4 +448,29 @@ fn profile_persistence_commits_only_after_save_and_cancels_on_failure() {
         );
         assert_eq!(control.creates.get(), 1);
     }
+}
+
+#[test]
+fn physical_recovery_reuses_graph_through_failed_admission_and_stop() {
+    let (mut audio, control) = supervisor();
+    let device = candidate();
+    tick(&mut audio, Some(&device), true);
+    control.live_graph.set(true);
+    control.progress_error.set(true);
+    *control.admission_error.borrow_mut() =
+        Some(LinuxAudioError::DeviceAdmission(AdmissionError::PermissionDenied));
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(reason(&audio), MixerInactiveReason::DeviceAccessDenied);
+    assert!(audio.parked.is_some());
+    control.progress_error.set(false);
+    audio.retry_at = Instant::now();
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    assert_eq!(control.creates.get(), 1);
+    assert_eq!(audio.next_epoch, 4);
+    tick(&mut audio, None, true);
+    assert!(audio.parked.is_some());
+    audio.stop().expect("stop during recovery");
+    assert!(!control.live_graph.get());
+    assert!(!audio.needs_tick());
 }

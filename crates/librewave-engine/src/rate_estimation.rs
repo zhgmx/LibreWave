@@ -182,6 +182,7 @@ pub struct ClockRateEstimatorConfig {
     output: ClockDeltaBounds,
     maximum_observation_skew_nanoseconds: u64,
     ratio_bounds: RateMatchRatioBounds,
+    running_minimum_ns: u64,
 }
 
 impl ClockRateEstimatorConfig {
@@ -192,7 +193,20 @@ impl ClockRateEstimatorConfig {
         maximum_observation_skew_nanoseconds: u64,
         ratio_bounds: RateMatchRatioBounds,
     ) -> Self {
-        Self { input, output, maximum_observation_skew_nanoseconds, ratio_bounds }
+        Self {
+            input,
+            output,
+            maximum_observation_skew_nanoseconds,
+            ratio_bounds,
+            running_minimum_ns: 0,
+        }
+    }
+
+    /// Accumulate longer measurements after the first valid rate is available.
+    #[must_use]
+    pub const fn with_running_minimum(mut self, nanoseconds: u64) -> Self {
+        self.running_minimum_ns = nanoseconds;
+        self
     }
 
     #[must_use]
@@ -408,7 +422,10 @@ impl ClockRateEstimator {
             checked_delta(ClockRateSide::Input, anchor.input, input, self.config.input)?;
         let output_delta =
             checked_delta(ClockRateSide::Output, anchor.output, output, self.config.output)?;
-        let enough_evidence = input_delta.frames >= self.config.input.minimum_frames
+        let running_minimum = if self.ratio.is_some() { self.config.running_minimum_ns } else { 0 };
+        let enough_evidence = input_delta.nanoseconds >= running_minimum
+            && output_delta.nanoseconds >= running_minimum
+            && input_delta.frames >= self.config.input.minimum_frames
             && input_delta.nanoseconds >= self.config.input.minimum_nanoseconds
             && output_delta.frames >= self.config.output.minimum_frames
             && output_delta.nanoseconds >= self.config.output.minimum_nanoseconds;

@@ -629,6 +629,28 @@ impl<P: GraphProcessor> InactiveGraph<P> {
 }
 
 impl<P: GraphProcessor> ActiveGraph<P> {
+    pub(super) fn usable(&self) -> bool {
+        let d = self.diagnostics();
+        !self.inner.peer_disconnected.get()
+            && self.prepared_inputs.is_none()
+            && d.filter_state == FILTER_STATE_STREAMING
+            && d.faults.iter().flatten().all(|f| {
+                matches!(f.fault, ProcessFault::Processor | ProcessFault::PositionDiscontinuity)
+            })
+            && self.node_ids().is_ok()
+    }
+
+    pub(super) fn park(&mut self) -> Result<(), GraphError> {
+        if !self.inner.filter.park() {
+            return Err(GraphError::CallbackDidNotQuiesce);
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume(&mut self, processor: P) -> Result<(), GraphError> {
+        self.inner.filter.resume(processor).map_err(GraphError::PipeWire)
+    }
+
     pub(super) fn iterate(&mut self, timeout: Duration) {
         self.inner.main_loop.loop_().iterate(Timeout::Finite(timeout));
         self.observe_applications();
@@ -1058,6 +1080,7 @@ mod tests {
 
         #[derive(Default)]
         struct ProcessorProof {
+            fail_next: std::sync::atomic::AtomicBool,
             idle: AtomicU64,
             priming: AtomicU64,
             active: AtomicU64,
@@ -1108,6 +1131,9 @@ mod tests {
 
         impl GraphProcessor for EngineProcessor {
             fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault> {
+                if self.proof.fail_next.swap(false, Ordering::Relaxed) {
+                    return Err(ProcessFault::Processor);
+                }
                 let frames = block.timing.quantum as usize;
                 let samples = frames * 2;
                 for index in 0..frames {
@@ -2244,6 +2270,28 @@ context.modules = [
                 consumer_diagnostics.cycles
             );
             assert_driver_stable(&graph, &plans);
+
+            if quantum.get() == 256 {
+                let ids = graph.node_ids().expect("original nodes");
+                let links = graph.inner.registry_state.borrow().link_inputs.clone();
+                proof.fail_next.store(true, Ordering::Relaxed);
+                run_cycles(&mut graph, 4);
+                assert!(graph.diagnostics().failed && graph.usable());
+                graph.park().expect("park with connected clients");
+                let before = consumer.diagnostics().cycles;
+                for _ in 0..10 {
+                    graph.iterate(Duration::from_millis(5));
+                }
+                assert!(consumer.diagnostics().cycles > before);
+                graph
+                    .resume(EngineProcessor::new(1024, Arc::clone(&proof)))
+                    .expect("replace processor");
+                let active = consumer.diagnostics().active_system_cycles;
+                run_cycles(&mut graph, 32);
+                assert!(consumer.diagnostics().active_system_cycles > active);
+                assert_eq!(graph.node_ids().expect("resumed nodes"), ids);
+                assert_eq!(graph.inner.registry_state.borrow().link_inputs, links);
+            }
 
             for link in peer_links.drain(2..) {
                 drop(link);

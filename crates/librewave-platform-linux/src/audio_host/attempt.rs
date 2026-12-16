@@ -47,12 +47,20 @@ fn wave3_capture_rate_estimator(
     // Playback must begin before its 16,384-frame startup FIFO fills.
     let delta = ClockDeltaBounds::try_new(8_192, 1_000_000_000, 160_000_000, 60_000_000_000)
         .map_err(|error| attempt_error("policy", error))?;
-    Ok(ClockRateEstimatorConfig::new(delta, delta, 2_000_000_000, bounds))
+    // Once playback consumes the FIFO, measure over the same 640 ms as
+    // playback. An 11 ms packet delay alone then contributes less than 2%.
+    Ok(ClockRateEstimatorConfig::new(delta, delta, 2_000_000_000, bounds)
+        .with_running_minimum(640_000_000))
 }
 
 use super::input_layout::InputLayout;
 
 trait GraphRuntime {
+    fn park(&mut self) -> Result<(), LinuxAudioError>;
+    fn resume(&mut self, processor: ClockBridgeGraphProcessor) -> Result<(), LinuxAudioError>;
+    fn usable(&self) -> bool;
+    #[cfg(test)]
+    fn ids(&self) -> [u32; 5];
     fn prepare_inputs(
         &mut self,
         _plans: &[EndpointPlan],
@@ -128,6 +136,19 @@ impl GraphFactory for RealGraphFactory {
 }
 
 impl GraphRuntime for RealGraphRuntime {
+    fn park(&mut self) -> Result<(), LinuxAudioError> {
+        self.0.park().map_err(|e| attempt_error("park graph", e))
+    }
+    fn resume(&mut self, processor: ClockBridgeGraphProcessor) -> Result<(), LinuxAudioError> {
+        self.0.resume(processor).map_err(|e| attempt_error("resume graph", e))
+    }
+    fn usable(&self) -> bool {
+        self.0.usable()
+    }
+    #[cfg(test)]
+    fn ids(&self) -> [u32; 5] {
+        self.0.node_ids().expect("published nodes")
+    }
     fn prepare_inputs(
         &mut self,
         plans: &[EndpointPlan],
@@ -289,9 +310,51 @@ pub struct ComposedAudioHost {
     last_graph: Option<Instant>,
     graph_cycles: u64,
     cleanup_failed: bool,
+    retain_graph: bool,
 }
 
 impl ComposedAudioHost {
+    /// Keep a healthy desktop connection through physical recovery.
+    pub fn retain_endpoints(&mut self) -> bool {
+        self.retain_graph = self.graph.as_ref().is_some_and(|graph| graph.usable())
+            && self.prepared_profile.is_none()
+            && !self.cleanup_failed;
+        self.retain_graph
+    }
+
+    /// Service the retained connection between attempts.
+    pub fn endpoints_live(&mut self) -> bool {
+        if let Some(graph) = self.graph.as_mut() {
+            graph.iterate(Duration::ZERO);
+            return self.retain_graph && graph.usable();
+        }
+        false
+    }
+
+    /// Prepare fresh clocks while preserving the live DSP slot mapping.
+    /// # Errors
+    /// Returns an error for invalid policy or a changed endpoint layout.
+    pub fn prepare_retry(
+        &mut self,
+        epoch: ClockAttemptEpoch,
+        profile: &MixerProfile,
+    ) -> Result<(), LinuxAudioError> {
+        if !self.retain_graph || self.layout.updated(profile) != self.layout {
+            return Err(attempt_error("retry", "endpoint layout changed"));
+        }
+        self.policy.bridge = self.policy.bridge.with_epoch(epoch);
+        self.profile.clone_from(profile);
+        Ok(())
+    }
+
+    /// Release retained endpoints on Stop or loss of the graph.
+    /// # Errors
+    /// Reports any unconfirmed cleanup.
+    pub fn release_endpoints(&mut self) -> Result<(), LinuxAudioError> {
+        self.retain_graph = false;
+        self.teardown()
+    }
+
     /// Reads active playback applications on the owned graph connection.
     #[must_use]
     pub fn applications(&self) -> librewave_core::ApplicationSnapshot {
@@ -381,6 +444,7 @@ impl ComposedAudioHost {
             last_graph: None,
             graph_cycles: 0,
             cleanup_failed: false,
+            retain_graph: false,
         }
     }
 
@@ -751,13 +815,17 @@ impl AudioHost for ComposedAudioHost {
         self.graph_fault_reader = Some(fault_reader);
         let processor = ClockBridgeGraphProcessor::new(self.policy.bridge.attempt_epoch(), graph)
             .report_faults(fault_reporter);
-        self.graph = Some(self.graph_factory.activate(
-            &self.policy.remote_name,
-            &plans,
-            self.policy.quantum,
-            processor,
-            &self.layout,
-        )?);
+        if let Some(graph) = self.graph.as_mut() {
+            graph.resume(processor)?;
+        } else {
+            self.graph = Some(self.graph_factory.activate(
+                &self.policy.remote_name,
+                &plans,
+                self.policy.quantum,
+                processor,
+                &self.layout,
+            )?);
+        }
         self.wait_for_graph_state("monitor mix queue", |state| {
             state == BridgeState::PlaybackFilterDelay
         })?;
@@ -821,6 +889,7 @@ impl AudioHost for ComposedAudioHost {
             .as_ref()
             .ok_or_else(|| attempt_error("graph activation", "graph is absent"))?
             .cycles();
+        self.retain_graph = false;
         Ok(())
     }
 
@@ -852,11 +921,11 @@ impl AudioHost for ComposedAudioHost {
         }
         let mut first = None;
         if let Some(graph) = self.graph.as_mut()
-            && let Err(error) = graph.teardown()
+            && let Err(error) = if self.retain_graph { graph.park() } else { graph.teardown() }
         {
             first.get_or_insert(attempt_error("graph teardown", error));
         }
-        if first.is_none() {
+        if first.is_none() && !self.retain_graph {
             self.graph = None;
         }
         if let Some(worker) = self.playback.take() {
@@ -1244,10 +1313,22 @@ pub(in crate::audio_host) mod tests {
         for _ in 0..8 {
             host.poll().expect("recovered composition progress");
         }
-        let calls = calls.lock().expect("calls");
-        assert_eq!(calls.iter().filter(|call| **call == "start capture").count(), 2);
-        assert_eq!(calls.iter().filter(|call| **call == "start playback").count(), 2);
-        drop(calls);
+        let recorded = calls.lock().expect("calls");
+        assert_eq!(recorded.iter().filter(|call| **call == "start capture").count(), 2);
+        assert_eq!(recorded.iter().filter(|call| **call == "start playback").count(), 2);
+        drop(recorded);
+        let ids = host.graph.as_ref().expect("graph").ids();
+        for epoch in [24, 25] {
+            assert!(host.retain_endpoints());
+            lifecycle.teardown(&mut host).expect("park");
+            assert!(host.endpoints_live());
+            assert_eq!(host.graph.as_ref().expect("parked").ids(), ids);
+            host.prepare_retry(ClockAttemptEpoch::try_new(epoch).expect("epoch"), &removed)
+                .expect("retry");
+            lifecycle.start(&mut host, Some(&candidate()), &mut admit(&calls)).expect("resume");
+            host.poll().expect("progress");
+            assert_eq!(host.graph.as_ref().expect("resumed").ids(), ids);
+        }
         lifecycle.handle_device_disconnect(&mut host).expect("device removal teardown");
         assert_eq!(
             host.resource_state().published_endpoints,
@@ -1303,6 +1384,25 @@ pub(in crate::audio_host) mod tests {
             .preview(observation(8_192, 170_666_667), observation(8_192, 170_666_667))
             .expect("running-clock evidence");
         assert_eq!(step.estimate(), ClockRateEstimate::Measured { ratio: 1.0, updated: true });
+
+        step.commit();
+        let delayed = measured
+            .preview(
+                observation(8192 + 9216, 170_666_667 + 203_007_957),
+                observation(8192 + 9728, 170_666_667 + 202_666_654),
+            )
+            .expect("one delayed USB observation");
+        assert_eq!(delayed.estimate(), ClockRateEstimate::Measured { ratio: 1.0, updated: false });
+        delayed.commit();
+        let recovered = measured
+            .preview(observation(40960, 853_333_334), observation(40960, 853_333_334))
+            .expect("caught up");
+        assert_eq!(recovered.estimate(), ClockRateEstimate::Measured { ratio: 1.0, updated: true });
+        recovered.commit();
+        assert!(matches!(
+            measured.preview(observation(73728, 1_570_000_000), observation(73728, 1_536_000_001)),
+            Err(ClockRateEstimatorError::RatioOutsideBounds { .. })
+        ));
 
         let mut sustained = ClockRateEstimator::new(
             wave3_capture_rate_estimator(bounds).expect("Wave:3 capture estimator policy"),

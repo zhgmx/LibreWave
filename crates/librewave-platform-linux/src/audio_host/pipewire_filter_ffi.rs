@@ -385,6 +385,7 @@ struct CallbackState<P> {
     link_words: Arc<[AtomicU64; MAX_SOFTWARE_INPUTS]>,
     source_ids: Vec<librewave_core::SourceId>,
     active_inputs: Arc<InputActivation>,
+    parked: AtomicBool,
     failed: AtomicBool,
     callbacks_in_flight: AtomicU32,
     process_cycles: AtomicU64,
@@ -486,6 +487,7 @@ impl<P: GraphProcessor> FilterHandle<P> {
             link_words,
             active_inputs,
             source_ids,
+            parked: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             callbacks_in_flight: AtomicU32::new(0),
             process_cycles: AtomicU64::new(0),
@@ -568,6 +570,44 @@ impl<P: GraphProcessor> FilterHandle<P> {
         )
     }
 
+    pub(super) fn park(&self) -> bool {
+        self.callbacks.parked.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while self.callbacks_in_flight() != 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    pub(super) fn resume(&mut self, processor: P) -> Result<(), String> {
+        let callbacks = &self.callbacks;
+        if !callbacks.parked.load(Ordering::SeqCst)
+            || callbacks.filter_state.load(Ordering::Acquire) != FILTER_STATE_STREAMING
+            || !self.park()
+        {
+            return Err("filter is not parked and streaming".into());
+        }
+        // SAFETY: park and the in-flight check are sequentially consistent with
+        // callback entry. All prior users have left, and parked callbacks only
+        // access the native buffers. State events run on this control thread.
+        let realtime = unsafe { &mut *callbacks.realtime.get() };
+        realtime.processor = processor;
+        realtime.validator.previous_position = None;
+        for slot in &callbacks.faults.slots {
+            slot.fault.store(0, Ordering::Relaxed);
+        }
+        callbacks.faults.next.store(0, Ordering::Relaxed);
+        callbacks.faults.dropped.store(0, Ordering::Relaxed);
+        callbacks.process_cycles.store(0, Ordering::Relaxed);
+        callbacks.startup_incomplete_cycles.store(0, Ordering::Relaxed);
+        callbacks.failed.store(false, Ordering::Release);
+        callbacks.parked.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
     pub(super) fn diagnostics(&self) -> FilterDiagnostics {
         let (faults, dropped_faults) = self.callbacks.faults.snapshot();
         FilterDiagnostics {
@@ -588,7 +628,7 @@ impl<P: GraphProcessor> FilterHandle<P> {
     }
 
     pub(super) fn callbacks_in_flight(&self) -> u32 {
-        self.callbacks.callbacks_in_flight.load(Ordering::Acquire)
+        self.callbacks.callbacks_in_flight.load(Ordering::SeqCst)
     }
 
     pub(super) fn disconnect(&mut self) -> Result<(), String> {
@@ -675,6 +715,26 @@ fn filter_state_fault(
     None
 }
 
+// SAFETY: every non-null port must cover the native quantum.
+unsafe fn silence_cycle(
+    ports: &[*mut f32],
+    outputs: usize,
+    frames: usize,
+) -> Result<(), BufferRangeError> {
+    let mut mapped = [std::ptr::null_mut(); PORT_COUNT];
+    let mut count = 0;
+    for p in ports.iter().copied().filter(|p| !p.is_null()) {
+        mapped[count] = p;
+        count += 1;
+    }
+    validate_buffer_ranges(&mapped[..count], frames)?;
+    for p in ports[outputs..].iter().copied().filter(|p| !p.is_null()) {
+        // SAFETY: each mapped output spans the native quantum and is disjoint.
+        unsafe { slice::from_raw_parts_mut(p, frames) }.fill(0.0);
+    }
+    Ok(())
+}
+
 unsafe extern "C" fn process_callback<P: GraphProcessor>(
     data: *mut c_void,
     driver_id: u32,
@@ -689,39 +749,51 @@ unsafe extern "C" fn process_callback<P: GraphProcessor>(
     // SAFETY: the bridge provides its pinned CallbackState for the complete
     // native filter lifetime.
     let callbacks = unsafe { &*data.cast::<CallbackState<P>>() };
-    callbacks.callbacks_in_flight.fetch_add(1, Ordering::AcqRel);
-    let faulted = if callbacks.failed.load(Ordering::Acquire) {
-        true
-    } else {
-        catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: PipeWire invokes one process callback at a time for this
-            // filter. No control-thread code accesses realtime while active.
-            let realtime = unsafe { &mut *callbacks.realtime.get() };
-            process_cycle(
-                callbacks,
-                realtime,
-                driver_id,
-                rate_num,
-                rate_denom,
-                position,
-                monotonic_nsec,
-                quantum,
-                buffers,
-                missing_mask,
-            )
-        }))
-        .unwrap_or_else(|_| {
-            callbacks.record(FaultRecord {
-                fault: ProcessFault::Panic,
-                driver_id,
-                position,
-                expected_position: 0,
-                quantum,
-                missing_mask,
-            });
-            true
-        })
-    };
+    callbacks.callbacks_in_flight.fetch_add(1, Ordering::SeqCst);
+    let faulted =
+        if callbacks.parked.load(Ordering::SeqCst) || callbacks.failed.load(Ordering::Acquire) {
+            // SAFETY: the shim supplies one pointer per port for this callback.
+            let outputs = callbacks.source_ids.len() * 2;
+            buffers.is_null()
+                || quantum == 0
+                || unsafe {
+                    silence_cycle(
+                        slice::from_raw_parts(buffers, outputs + 6),
+                        outputs,
+                        quantum as usize,
+                    )
+                    .is_err()
+                }
+        } else {
+            catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: PipeWire invokes one process callback at a time for this
+                // filter. No control-thread code accesses realtime while active.
+                let realtime = unsafe { &mut *callbacks.realtime.get() };
+                process_cycle(
+                    callbacks,
+                    realtime,
+                    driver_id,
+                    rate_num,
+                    rate_denom,
+                    position,
+                    monotonic_nsec,
+                    quantum,
+                    buffers,
+                    missing_mask,
+                )
+            }))
+            .unwrap_or_else(|_| {
+                callbacks.record(FaultRecord {
+                    fault: ProcessFault::Panic,
+                    driver_id,
+                    position,
+                    expected_position: 0,
+                    quantum,
+                    missing_mask,
+                });
+                true
+            })
+        };
     callbacks.callbacks_in_flight.fetch_sub(1, Ordering::Release);
     c_int::from(faulted)
 }
@@ -808,20 +880,9 @@ fn process_cycle<P: GraphProcessor>(
         }
         // SAFETY: construction gives the shim and callback the same bounded port count.
         let pointers = unsafe { slice::from_raw_parts(buffers, port_count) };
-        let mut mapped = [std::ptr::null_mut(); PORT_COUNT];
-        let mut count = 0;
-        for pointer in pointers.iter().copied().filter(|pointer| !pointer.is_null()) {
-            mapped[count] = pointer;
-            count += 1;
-        }
-        if let Err(error) = validate_buffer_ranges(&mapped[..count], quantum as usize) {
+        // SAFETY: each mapped port is valid for the checked native quantum.
+        if let Err(error) = unsafe { silence_cycle(pointers, output_start, quantum as usize) } {
             return fail(buffer_range_fault(error), 0);
-        }
-        for pointer in pointers[output_start..].iter().copied().filter(|pointer| !pointer.is_null())
-        {
-            // SAFETY: PipeWire mapped this output for `quantum` frames and
-            // the non-null, aligned ranges were checked for overlap above.
-            unsafe { slice::from_raw_parts_mut(pointer, quantum as usize) }.fill(0.0);
         }
         return false;
     }
@@ -1345,6 +1406,7 @@ mod tests {
             link_words: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             active_inputs: Arc::new(InputActivation::new((1 << source_ids.len()) - 1)),
             source_ids,
+            parked: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             callbacks_in_flight: AtomicU32::new(0),
             process_cycles: AtomicU64::new(0),
@@ -1356,6 +1418,33 @@ mod tests {
             has_streamed: AtomicBool::new(true),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn parked_callback_clears_all_outputs_without_consuming_the_previous_processor() {
+        let processed = Arc::new(AtomicU32::new(0));
+        let callbacks = startup_callbacks(&processed, vec![librewave_core::SYSTEM_SOURCE_ID]);
+        callbacks.parked.store(true, Ordering::SeqCst);
+        let mut samples = [[0.25f32; 4]; 8];
+        let mut pointers = samples.each_mut().map(|s| s.as_mut_ptr());
+        // SAFETY: eight disjoint four-frame buffers and a live callback state.
+        let result = unsafe {
+            process_callback::<StartupProcessor>(
+                std::ptr::from_ref(&callbacks).cast_mut().cast(),
+                25,
+                1,
+                48000,
+                512,
+                0,
+                4,
+                pointers.as_mut_ptr(),
+                0,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(processed.load(Ordering::Relaxed), 0);
+        assert!(samples[..2].iter().flatten().all(|s| s.to_bits() == 0.25f32.to_bits()));
+        assert!(samples[2..].iter().flatten().all(|s| s.to_bits() == 0));
     }
 
     #[test]

@@ -31,6 +31,14 @@ pub(super) trait SupervisedAudioHost: AudioHost<Error = LinuxAudioError> {
     ) -> Result<(), String> {
         Err("Application routing is unavailable on this audio host.".into())
     }
+    fn retain_endpoints(&mut self) -> bool;
+    fn endpoints_live(&mut self) -> bool;
+    fn prepare_retry(
+        &mut self,
+        epoch: ClockAttemptEpoch,
+        profile: &MixerProfile,
+    ) -> Result<(), LinuxAudioError>;
+    fn release_endpoints(&mut self) -> Result<(), LinuxAudioError>;
     fn poll(&mut self) -> Result<(), LinuxAudioError>;
     fn prepare_profile(&mut self, profile: &MixerProfile) -> Result<(), LinuxAudioError>;
     fn commit_profile(&mut self) -> Result<(), LinuxAudioError>;
@@ -39,6 +47,22 @@ pub(super) trait SupervisedAudioHost: AudioHost<Error = LinuxAudioError> {
 }
 
 impl SupervisedAudioHost for ComposedAudioHost {
+    fn retain_endpoints(&mut self) -> bool {
+        Self::retain_endpoints(self)
+    }
+    fn endpoints_live(&mut self) -> bool {
+        Self::endpoints_live(self)
+    }
+    fn prepare_retry(
+        &mut self,
+        epoch: ClockAttemptEpoch,
+        profile: &MixerProfile,
+    ) -> Result<(), LinuxAudioError> {
+        Self::prepare_retry(self, epoch, profile)
+    }
+    fn release_endpoints(&mut self) -> Result<(), LinuxAudioError> {
+        Self::release_endpoints(self)
+    }
     fn applications(&self) -> librewave_core::ApplicationSnapshot {
         Self::applications(self)
     }
@@ -91,6 +115,7 @@ pub(super) struct ReconcileContext<'a> {
 /// Lives on the daemon thread. No graph or ALSA handle crosses into IPC clients.
 pub(super) struct AudioSupervisor<H = ComposedAudioHost> {
     attempt: Option<RunningAttempt<H>>,
+    parked: Option<H>,
     factory: Box<HostFactory<H>>,
     enabled: bool,
     reason: MixerInactiveReason,
@@ -153,6 +178,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         let now = Instant::now();
         Self {
             attempt: None,
+            parked: None,
             factory: Box::new(factory),
             enabled: true,
             reason: MixerInactiveReason::Starting,
@@ -181,13 +207,13 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
 
     /// Stopped owners need no inventory or hardware work after cleanup.
     pub(super) fn needs_tick(&self) -> bool {
-        self.enabled || self.attempt.is_some()
+        self.enabled || self.attempt.is_some() || self.parked.is_some()
     }
 
     /// Repeated start keeps the current owner, clock epoch, and retry deadline.
     pub(super) fn enable(&mut self) -> Result<(), ()> {
         if !self.enabled {
-            if self.attempt.is_some() {
+            if self.attempt.is_some() || self.parked.is_some() {
                 return Err(());
             }
             self.enabled = true;
@@ -197,10 +223,24 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         Ok(())
     }
 
+    fn release_parked(&mut self) -> Result<(), ()> {
+        if let Some(host) = self.parked.as_mut()
+            && let Err(error) = host.release_endpoints()
+        {
+            eprintln!("librewaved: retained graph cleanup pending: {error}");
+            self.reason = MixerInactiveReason::CleanupPending;
+            self.retry_at = Instant::now() + RETRY_INTERVAL;
+            return Err(());
+        }
+        self.parked = None;
+        Ok(())
+    }
+
     /// Cancel recovery before cleanup. A failed cleanup retains the sole owner.
     pub(super) fn stop(&mut self) -> Result<(), ()> {
         self.meter_frame = None;
         self.enabled = false;
+        self.release_parked()?;
         if let Some(attempt) = self.attempt.as_mut()
             && let Err(error) = attempt.lifecycle.teardown(&mut attempt.host)
         {
@@ -229,13 +269,20 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         } = context;
         let now = Instant::now();
         if !self.enabled {
-            if self.attempt.is_some() && now >= self.retry_at {
+            if (self.attempt.is_some() || self.parked.is_some()) && now >= self.retry_at {
                 let _ = self.stop();
             }
             return;
         }
         let services_ready = matches!(pipewire, ServiceState::Available)
             && matches!(wireplumber, ServiceState::Available);
+        if let Some(host) = self.parked.as_mut()
+            && (!host.endpoints_live()
+                || services_restarted(self.invocations.as_ref(), invocations))
+            && self.release_parked().is_err()
+        {
+            return;
+        }
         if self
             .attempt
             .as_ref()
@@ -247,8 +294,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         if let Some(attempt) = self.attempt.as_mut() {
             let same_candidate = candidate == Some(&attempt.candidate);
             let ready = attempt.lifecycle.state() == LifecycleState::Ready;
-            let same_invocation =
-                self.invocations.as_ref().is_none_or(|previous| previous == invocations);
+            let same_invocation = !services_restarted(self.invocations.as_ref(), invocations);
             let progress = if ready && same_candidate && services_ready && same_invocation {
                 attempt.host.poll()
             } else {
@@ -268,15 +314,21 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             if let Err(error) = progress.and(physical_hidden) {
                 eprintln!("librewaved: audio attempt lost: {error:?}");
                 self.reason = host_failure_reason(&error);
+                let retain = ready && same_invocation && attempt.host.retain_endpoints();
                 if let Err(error) = attempt.lifecycle.teardown(&mut attempt.host) {
                     eprintln!("librewaved: audio cleanup pending: {error:?}");
                     self.reason = MixerInactiveReason::CleanupPending;
                     self.retry_at = now + RETRY_INTERVAL;
                     return;
                 }
-                self.attempt = None;
-                self.invocations = None;
-                self.retry_at = now + RETRY_INTERVAL;
+                if retain {
+                    self.parked = self.attempt.take().map(|attempt| attempt.host);
+                    self.retry_at = now;
+                } else {
+                    self.attempt = None;
+                    self.invocations = None;
+                    self.retry_at = now + RETRY_INTERVAL;
+                }
             }
         }
         if !services_ready {
@@ -310,13 +362,25 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             return;
         };
         self.next_epoch = next_epoch;
-        let host = match (self.factory)(epoch, profile) {
-            Ok(host) => host,
-            Err(error) => {
-                eprintln!("librewaved: audio policy invalid: {error}");
-                self.reason = host_failure_reason(&error);
-                self.retry_at = now + RETRY_INTERVAL;
+        let host = if let Some(mut host) = self.parked.take() {
+            if let Err(error) = host.prepare_retry(epoch, profile) {
+                eprintln!("librewaved: cannot reuse endpoints: {error}");
+                self.parked = Some(host);
+                if self.release_parked().is_ok() {
+                    self.retry_at = now + RETRY_INTERVAL;
+                }
                 return;
+            }
+            host
+        } else {
+            match (self.factory)(epoch, profile) {
+                Ok(host) => host,
+                Err(error) => {
+                    eprintln!("librewaved: audio policy invalid: {error}");
+                    self.reason = host_failure_reason(&error);
+                    self.retry_at = now + RETRY_INTERVAL;
+                    return;
+                }
             }
         };
         let mut attempt =
@@ -338,6 +402,8 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                 self.retry_at = Instant::now() + RETRY_INTERVAL;
                 if self.reason == MixerInactiveReason::CleanupPending {
                     self.attempt = Some(attempt);
+                } else if attempt.host.endpoints_live() {
+                    self.parked = Some(attempt.host);
                 }
             }
         }
@@ -376,6 +442,14 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
         }
         Ok(())
     }
+}
+
+fn services_restarted(old: Option<&HostServiceInvocations>, new: &HostServiceInvocations) -> bool {
+    old.is_some_and(|old| {
+        [(&old.pipewire, &new.pipewire), (&old.wireplumber, &new.wireplumber)]
+            .iter()
+            .any(|(a, b)| a.is_some() && b.is_some() && a != b)
+    })
 }
 
 fn host_failure_reason(error: &LinuxAudioError) -> MixerInactiveReason {
