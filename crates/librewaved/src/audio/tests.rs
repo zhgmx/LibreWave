@@ -425,11 +425,55 @@ fn service_identities_learned_after_startup_detect_restarts() {
         observe_services(&mut audio, &device, pipewire, wireplumber);
         assert_eq!(reason(&audio), MixerInactiveReason::AudioAttemptFailed);
         assert!(control.events.borrow().contains(&"cleanup"));
-        audio.retry_at = Instant::now();
         observe_services(&mut audio, &device, pipewire, wireplumber);
         assert_eq!(audio.runtime(), MixerRuntimeState::Active);
         assert_eq!(control.creates.get(), 2);
     }
+}
+
+#[test]
+fn a_new_service_after_graph_loss_allows_one_early_retry() {
+    let device = candidate();
+    let (mut audio, control) = supervisor();
+    observe_services(&mut audio, &device, Some("pw1"), Some("wp1"));
+    control.progress_error.set(true);
+    observe_services(&mut audio, &device, Some("pw1"), Some("wp1"));
+    control.progress_error.set(false);
+    assert_eq!(reason(&audio), MixerInactiveReason::AudioAttemptFailed);
+    observe_services(&mut audio, &device, None, None);
+    observe_services(&mut audio, &device, Some("pw1"), Some("wp1"));
+    assert_eq!(control.creates.get(), 1);
+
+    let replacement = HostServiceInvocations {
+        pipewire: Some("pw2".to_owned()),
+        wireplumber: Some("wp2".to_owned()),
+    };
+    let context = ReconcileContext {
+        candidate: Some(&device),
+        pipewire: &ServiceState::Available,
+        wireplumber: &ServiceState::Available,
+        invocations: &replacement,
+        allow_start: true,
+    };
+    reconcile(&mut audio, ReconcileContext { allow_start: false, ..context });
+    reconcile(
+        &mut audio,
+        ReconcileContext {
+            wireplumber: &ServiceState::Unavailable {
+                reason: librewave_core::ServiceFailureReason::ProbeFailed,
+            },
+            ..context
+        },
+    );
+    assert_eq!(control.creates.get(), 1);
+
+    *control.admission_error.borrow_mut() =
+        Some(LinuxAudioError::DeviceAdmission(AdmissionError::PermissionDenied));
+    reconcile(&mut audio, context);
+    assert_eq!(control.creates.get(), 2);
+    assert_eq!(reason(&audio), MixerInactiveReason::DeviceAccessDenied);
+    reconcile(&mut audio, context);
+    assert_eq!(control.creates.get(), 2, "failed admission has its own backoff");
 }
 
 #[test]
