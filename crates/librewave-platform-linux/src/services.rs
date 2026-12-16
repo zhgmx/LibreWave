@@ -59,9 +59,12 @@ impl ServiceProbe {
         if self.job.is_some() {
             return Ok(());
         }
-        self.start(|cancel| HostServiceObservation {
-            services: probe_services_with(&cancel),
-            invocations: probe_invocations_with(&cancel),
+        self.start(|cancel| {
+            let (services, wireplumber) = probe_services_with(&cancel);
+            HostServiceObservation {
+                services,
+                invocations: probe_invocations_with(&cancel, wireplumber),
+            }
         })
     }
 
@@ -106,41 +109,68 @@ pub fn failed_observation() -> HostServiceObservation {
     }
 }
 
+const WIREPLUMBER: &str = "wireplumber.service";
+
+struct UnitObservation {
+    availability: ServiceAvailability,
+    invocation: Option<String>,
+}
+
 pub(super) fn probe_services() -> HostAudioServices {
-    probe_services_with(&AtomicBool::new(false))
+    probe_services_with(&AtomicBool::new(false)).0
 }
 
 pub(super) fn probe_invocations() -> HostServiceInvocations {
-    probe_invocations_with(&AtomicBool::new(false))
+    let cancel = AtomicBool::new(false);
+    probe_invocations_with(&cancel, probe_unit(WIREPLUMBER, &cancel).invocation)
 }
 
-fn probe_services_with(cancel: &AtomicBool) -> HostAudioServices {
-    HostAudioServices { pipewire: probe_pipewire(cancel), wireplumber: probe_wireplumber(cancel) }
+fn probe_services_with(cancel: &AtomicBool) -> (HostAudioServices, Option<String>) {
+    let pipewire = probe_pipewire(cancel);
+    let wireplumber = probe_unit(WIREPLUMBER, cancel);
+    (HostAudioServices { pipewire, wireplumber: wireplumber.availability }, wireplumber.invocation)
 }
 
-fn probe_invocations_with(cancel: &AtomicBool) -> HostServiceInvocations {
+fn probe_invocations_with(
+    cancel: &AtomicBool,
+    wireplumber: Option<String>,
+) -> HostServiceInvocations {
     HostServiceInvocations {
-        pipewire: probe_invocation("pipewire.service", cancel),
-        wireplumber: probe_invocation("wireplumber.service", cancel),
+        pipewire: probe_unit("pipewire.service", cancel).invocation,
+        wireplumber,
     }
 }
 
-fn probe_invocation(unit: &str, cancel: &AtomicBool) -> Option<String> {
-    let output = command::run(
+fn probe_unit(unit: &str, cancel: &AtomicBool) -> UnitObservation {
+    let availability = match command::run(
         Command::new("systemctl").args([
             "--user",
             "show",
-            "--property=InvocationID",
-            "--value",
+            "--property=ActiveState,InvocationID",
             unit,
         ]),
         cancel,
-    )
-    .ok()?;
-    if !output.status.success() {
-        return None;
+    ) {
+        Ok(output) if output.status.success() => return unit_properties(&output.stdout),
+        Ok(output) => classify_probe(false, &output.stdout, &output.stderr),
+        Err(error) => classify_spawn_error(&error),
+    };
+    UnitObservation { availability, invocation: None }
+}
+
+fn unit_properties(stdout: &[u8]) -> UnitObservation {
+    fn unique_property<'a>(stdout: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+        let mut values =
+            stdout.split(|byte| *byte == b'\n').filter_map(|line| line.strip_prefix(key));
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
     }
-    parse_invocation(&output.stdout)
+
+    let state = unique_property(stdout, b"ActiveState=").unwrap_or_default();
+    UnitObservation {
+        availability: classify_probe(state == b"active", state, b""),
+        invocation: unique_property(stdout, b"InvocationID=").and_then(parse_invocation),
+    }
 }
 
 fn parse_invocation(bytes: &[u8]) -> Option<String> {
@@ -153,26 +183,6 @@ fn probe_pipewire(cancel: &AtomicBool) -> ServiceAvailability {
     match command::run(Command::new("pw-cli").args(["info", "0"]), cancel) {
         Ok(output) => classify_probe(output.status.success(), &output.stdout, &output.stderr),
         Err(error) => classify_spawn_error(&error),
-    }
-}
-
-fn probe_wireplumber(cancel: &AtomicBool) -> ServiceAvailability {
-    match command::run(
-        Command::new("systemctl").args(["--user", "is-active", "wireplumber.service"]),
-        cancel,
-    ) {
-        Ok(output) => {
-            classify_wireplumber_probe(output.status.success(), &output.stdout, &output.stderr)
-        }
-        Err(error) => classify_spawn_error(&error),
-    }
-}
-
-fn classify_wireplumber_probe(success: bool, stdout: &[u8], stderr: &[u8]) -> ServiceAvailability {
-    if success && String::from_utf8_lossy(stdout).trim() == "active" {
-        ServiceAvailability::Available
-    } else {
-        classify_probe(false, stdout, stderr)
     }
 }
 
@@ -282,10 +292,37 @@ mod tests {
             classify_probe(false, b"", FIXTURE_PIPEWIRE_FAILURE.as_bytes()),
             ServiceAvailability::Unavailable(ServiceFailure::NotRunning)
         );
-        assert_eq!(
-            classify_wireplumber_probe(true, FIXTURE_WIREPLUMBER_ACTIVE.as_bytes(), b""),
-            ServiceAvailability::Available
+        let unit = unit_properties(FIXTURE_WIREPLUMBER_ACTIVE.as_bytes());
+        assert_eq!(unit.availability, ServiceAvailability::Available);
+        assert_eq!(unit.invocation.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn service_state_and_restart_identity_are_independent() {
+        let inactive = unit_properties(
+            b"InvocationID=0123456789abcdef0123456789ABCDEF\nActiveState=inactive\n",
         );
+        assert_eq!(
+            inactive.availability,
+            ServiceAvailability::Unavailable(ServiceFailure::NotRunning)
+        );
+        assert_eq!(inactive.invocation.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        for output in
+            [b"ActiveState=active\n".as_slice(), b"ActiveState=active\nInvocationID=bad\n"]
+        {
+            let unit = unit_properties(output);
+            assert_eq!(unit.availability, ServiceAvailability::Available);
+            assert_eq!(unit.invocation, None);
+        }
+        for output in
+            [b"InvocationID=active\n".as_slice(), b"ActiveState=active\nActiveState=inactive\n"]
+        {
+            let unit = unit_properties(output);
+            assert_eq!(
+                unit.availability,
+                ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed)
+            );
+        }
     }
 
     #[test]
