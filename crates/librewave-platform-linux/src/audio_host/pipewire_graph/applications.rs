@@ -146,8 +146,10 @@ pub(super) struct Router {
 }
 
 impl Router {
-    pub fn has_remembered_assignments(&self) -> bool {
-        !self.remembered.is_empty()
+    pub fn retain_assignments(&mut self, rules: &[librewave_core::ApplicationAssignment]) {
+        self.remembered.retain(|app, saved| {
+            rules.iter().any(|rule| rule.application == *app && rule.source == saved.source)
+        });
     }
 
     pub fn move_in_progress(&self) -> bool {
@@ -180,10 +182,7 @@ impl Router {
         sinks: &[(SourceId, u32, u64)],
         now: Instant,
     ) -> Vec<Write> {
-        self.remembered.retain(|app, _| {
-            rules.iter().any(|r| r.application == *app)
-                && streams.iter().any(|s| s.identity == *app)
-        });
+        self.remembered.retain(|app, _| streams.iter().any(|s| s.identity == *app));
         if self.move_in_progress() || self.movement() != ApplicationMovement::Allowed {
             return Vec::new();
         }

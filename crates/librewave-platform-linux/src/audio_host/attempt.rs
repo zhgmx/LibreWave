@@ -67,7 +67,7 @@ trait GraphRuntime {
     fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
         Ok(())
     }
-    fn assignments_changed(&mut self);
+    fn assignments_changed(&mut self, rules: &[librewave_core::ApplicationAssignment]);
     fn reconcile_assignments(&mut self, rules: &[librewave_core::ApplicationAssignment]);
     fn applications(&self) -> librewave_core::ApplicationSnapshot {
         librewave_core::ApplicationSnapshot::Unavailable {
@@ -159,8 +159,8 @@ impl GraphRuntime for RealGraphRuntime {
     fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
         self.0.cancel_inputs().map_err(|e| attempt_error("cancel inputs", e))
     }
-    fn assignments_changed(&mut self) {
-        self.0.assignments_changed();
+    fn assignments_changed(&mut self, rules: &[librewave_core::ApplicationAssignment]) {
+        self.0.assignments_changed(rules);
     }
     fn reconcile_assignments(&mut self, rules: &[librewave_core::ApplicationAssignment]) {
         self.0.reconcile_assignments(rules);
@@ -644,7 +644,7 @@ impl ComposedAudioHost {
         if self.profile.assignments != profile.assignments
             && let Some(graph) = self.graph.as_mut()
         {
-            graph.assignments_changed();
+            graph.assignments_changed(&profile.assignments);
         }
         self.profile = profile;
     }

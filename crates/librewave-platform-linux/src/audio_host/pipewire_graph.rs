@@ -1672,7 +1672,7 @@ mod tests {
             let (_, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
             for target in [input, SYSTEM_SOURCE_ID] {
                 let rules = [ApplicationAssignment { application, source: target }];
-                graph.assignments_changed();
+                graph.assignments_changed(&rules);
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     graph.reconcile_assignments(&rules);
@@ -1714,28 +1714,7 @@ mod tests {
             let player = application_player(&server, Some("librewave.system"));
             let (_, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
             let rules = [ApplicationAssignment { application, source: input }];
-            let driver = graph.node_ids().expect("graph nodes")[0];
-            let mut peers = Vec::new();
-            for i in 0..applications::MAX_STREAMS {
-                let mut properties = peer_properties("private.peer");
-                properties.insert("node.name", format!("private.peer.{i}"));
-                properties.insert("media.class", "Stream/Output/Audio");
-                properties.insert("application.id", "org.librewave.PersistencePlayer");
-                properties.insert("node.autoconnect", "false");
-                let mut peer = TestPeer::new(
-                    &graph.inner.core,
-                    "private peer",
-                    properties,
-                    TestPeerMode::Producer,
-                    driver,
-                    graph.inner.quantum,
-                )
-                .expect("create stream");
-                peer.add_port(0, true, "test_system_FL", "FL").expect("left");
-                peer.add_port(1, true, "test_system_FR", "FR").expect("right");
-                peer.connect_inactive().expect("connect stream");
-                peers.push(peer);
-            }
+            let mut peers = extra_streams(&graph, "org.librewave.PersistencePlayer");
             let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
             let revision = loop {
                 graph.iterate(LOOP_ITERATION);
@@ -1787,9 +1766,68 @@ mod tests {
             drop(peers);
             wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
             graph.reconcile_assignments(&rules);
+            let (revision, _) = wait_application(&mut graph, Some(input));
+            graph.route_application(revision, application, SYSTEM_SOURCE_ID).expect("manual move");
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+
+            let others = extra_streams(&graph, "org.librewave.Other");
+            let wait_for_stream_count = |graph: &mut ActiveGraph<LayoutProbe>, count| {
+                let deadline = Instant::now() + ROUNDTRIP_TIMEOUT;
+                loop {
+                    graph.iterate(LOOP_ITERATION);
+                    if graph
+                        .inner
+                        .registry_state
+                        .borrow()
+                        .node_classes
+                        .values()
+                        .filter(|class| *class == "Stream/Output/Audio")
+                        .count()
+                        == count
+                    {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "expected {count} playback streams");
+                }
+            };
+            wait_for_stream_count(&mut graph, applications::MAX_STREAMS + 1);
+            graph.assignments_changed(&[]);
+            graph.reconcile_assignments(&[]);
+            graph.assignments_changed(&rules);
+            graph.reconcile_assignments(&rules);
+            drop(others);
+            wait_for_stream_count(&mut graph, 1);
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            graph.reconcile_assignments(&rules);
             wait_application(&mut graph, Some(input));
             drop(player);
             graph.teardown().expect("release graph");
+        }
+
+        fn extra_streams(graph: &ActiveGraph<LayoutProbe>, application: &str) -> Vec<TestPeer> {
+            let driver = graph.node_ids().expect("graph nodes")[0];
+            let mut peers = Vec::new();
+            for i in 0..applications::MAX_STREAMS {
+                let mut properties = peer_properties("private.peer");
+                properties.insert("node.name", format!("private.peer.{i}"));
+                properties.insert("media.class", "Stream/Output/Audio");
+                properties.insert("application.id", application);
+                properties.insert("node.autoconnect", "false");
+                let mut peer = TestPeer::new(
+                    &graph.inner.core,
+                    "private peer",
+                    properties,
+                    TestPeerMode::Producer,
+                    driver,
+                    graph.inner.quantum,
+                )
+                .expect("create stream");
+                peer.add_port(0, true, "test_system_FL", "FL").expect("left");
+                peer.add_port(1, true, "test_system_FR", "FR").expect("right");
+                peer.connect_inactive().expect("connect stream");
+                peers.push(peer);
+            }
+            peers
         }
 
         fn application_graph(plans: &[EndpointPlan]) -> ActiveGraph<LayoutProbe> {

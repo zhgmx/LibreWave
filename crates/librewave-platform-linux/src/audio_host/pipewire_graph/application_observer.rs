@@ -15,7 +15,11 @@ pub(super) struct MetadataBinding {
 }
 
 impl<P: GraphProcessor> ActiveGraph<P> {
-    pub(in crate::audio_host) fn assignments_changed(&mut self) {
+    pub(in crate::audio_host) fn assignments_changed(
+        &mut self,
+        rules: &[librewave_core::ApplicationAssignment],
+    ) {
+        self.inner.registry_state.borrow_mut().router.retain_assignments(rules);
         self.checked_assignments_at = None;
     }
 
@@ -25,9 +29,7 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     ) {
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
-            if self.checked_assignments_at == Some(state.router.revision)
-                || (rules.is_empty() && !state.router.has_remembered_assignments())
-            {
+            if rules.is_empty() || self.checked_assignments_at == Some(state.router.revision) {
                 return;
             }
             if state.stream_observation().check().is_err() {
