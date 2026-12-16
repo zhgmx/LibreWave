@@ -834,7 +834,13 @@ fn process_cycle<P: GraphProcessor>(
         return fail(ProcessFault::MissingBuffer, 0);
     }
     let activation = callbacks.active_inputs.requested.load(Ordering::Acquire);
-    let active = activation | 1;
+    let applied = callbacks.active_inputs.applied.load(Ordering::Relaxed);
+    let starting = activation & !applied;
+    let awaiting_buffers = applied != 0
+        && activation != applied
+        && (1..input_count)
+            .any(|input| starting & (1 << input) != 0 && missing_mask & (0b11 << (input * 2)) != 0);
+    let active = if awaiting_buffers { activation & applied } else { activation } | 1;
     let mut mapped = [std::ptr::null_mut(); PORT_COUNT];
     // SAFETY: construction gives the C shim and callback the same bounded
     // port count. The caller retains this pointer array for the callback.
@@ -948,7 +954,9 @@ fn process_cycle<P: GraphProcessor>(
     if let Err(fault) = realtime.processor.process(block) {
         return fail(fault, 0);
     }
-    callbacks.active_inputs.applied.store(activation, Ordering::Release);
+    if !awaiting_buffers && activation != applied {
+        callbacks.active_inputs.applied.store(activation, Ordering::Release);
+    }
     callbacks.process_cycles.fetch_add(1, Ordering::Relaxed);
     false
 }
@@ -1451,24 +1459,27 @@ mod tests {
         pointers[5] = std::ptr::null_mut();
         // SAFETY: the test owns this callback and its declared buffer layout.
         let realtime = unsafe { &mut *callbacks.realtime.get() };
+        let mut process = |cycle, pointers: &mut [*mut f32; 12], missing| {
+            process_cycle(
+                &callbacks,
+                realtime,
+                25,
+                1,
+                48_000,
+                cycle * 4,
+                cycle + 1,
+                4,
+                pointers.as_mut_ptr(),
+                missing,
+            )
+        };
         let (faulted, allocations) = crate::audio_host::worker::tests::count_allocations(|| {
             for cycle in 0..1024 {
                 callbacks.active_inputs.requested.store(
                     ((cycle + 1) << 32) | if cycle % 2 == 0 { 0b011 } else { 0b001 },
                     Ordering::Release,
                 );
-                if process_cycle(
-                    &callbacks,
-                    realtime,
-                    25,
-                    1,
-                    48_000,
-                    cycle * 4,
-                    cycle + 1,
-                    4,
-                    pointers.as_mut_ptr(),
-                    0b11_0000,
-                ) {
+                if process(cycle, &mut pointers, 0b11_0000) {
                     return true;
                 }
                 let expected: f32 = if cycle % 2 == 0 { 0.375 } else { 0.125 };
@@ -1487,20 +1498,31 @@ mod tests {
         assert_eq!(processed.load(Ordering::Relaxed), 1024);
         let applied = callbacks.active_inputs.applied.load(Ordering::Acquire);
         assert_eq!(applied, (1024 << 32) | 0b001);
-        callbacks.active_inputs.requested.store((1025 << 32) | 0b111, Ordering::Release);
-        assert!(process_cycle(
-            &callbacks,
-            realtime,
-            25,
-            1,
-            48_000,
-            4096,
-            1025,
-            4,
-            pointers.as_mut_ptr(),
-            0b11_0000
-        ));
+        let request = (1025 << 32) | 0b111;
+        callbacks.active_inputs.requested.store(request, Ordering::Release);
+        let (faulted, allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+            process(1024, &mut pointers, 0b11_0000)
+        });
+        assert!(!faulted);
+        assert_eq!(allocations, 0);
         assert_eq!(callbacks.active_inputs.applied.load(Ordering::Acquire), applied);
+        assert!(samples[8..10].iter().flatten().all(|s| s.to_bits() == 0.125_f32.to_bits()));
+
+        samples[4].fill(0.5);
+        samples[5].fill(0.5);
+        pointers[4] = samples[4].as_mut_ptr();
+        assert!(!process(1025, &mut pointers, 0b10_0000));
+        assert_eq!(callbacks.active_inputs.applied.load(Ordering::Acquire), applied);
+        assert!(samples[8..10].iter().flatten().all(|s| s.to_bits() == 0.125_f32.to_bits()));
+
+        pointers[5] = samples[5].as_mut_ptr();
+        assert!(!process(1026, &mut pointers, 0));
+        assert_eq!(callbacks.active_inputs.applied.load(Ordering::Acquire), request);
+        assert!(samples[8..10].iter().flatten().all(|s| s.to_bits() == 0.875_f32.to_bits()));
+        pointers[4] = std::ptr::null_mut();
+        pointers[5] = std::ptr::null_mut();
+        assert!(process(1027, &mut pointers, 0b11_0000));
+        assert_eq!(callbacks.active_inputs.applied.load(Ordering::Acquire), request);
         assert_eq!(
             callbacks.faults.snapshot().0[0].expect("active buffer fault").fault,
             ProcessFault::MissingBuffer
