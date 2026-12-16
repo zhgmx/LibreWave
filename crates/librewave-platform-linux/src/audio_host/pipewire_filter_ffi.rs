@@ -744,52 +744,54 @@ unsafe extern "C" fn process_callback<P: GraphProcessor>(
     // native filter lifetime.
     let callbacks = unsafe { &*data.cast::<CallbackState<P>>() };
     callbacks.callbacks_in_flight.fetch_add(1, Ordering::SeqCst);
-    let faulted =
-        if callbacks.parked.load(Ordering::SeqCst) || callbacks.failed.load(Ordering::Acquire) {
-            let outputs = callbacks.source_ids.len() * 2;
-            buffers.is_null()
-                || quantum == 0
-                // SAFETY: the shim supplies one pointer per port for this callback.
-                || unsafe {
-                    silence_cycle(
-                        slice::from_raw_parts(buffers, outputs + 6),
-                        outputs,
-                        quantum as usize,
-                    )
-                    .is_err()
-                }
+    let muted = callbacks.parked.load(Ordering::SeqCst) || callbacks.failed.load(Ordering::Acquire);
+    let faulted = !muted
+        && catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: PipeWire invokes one process callback at a time for this
+            // filter. No control-thread code accesses realtime while active.
+            let realtime = unsafe { &mut *callbacks.realtime.get() };
+            process_cycle(
+                callbacks,
+                realtime,
+                driver_id,
+                rate_num,
+                rate_denom,
+                position,
+                monotonic_nsec,
+                quantum,
+                buffers,
+                missing_mask,
+            )
+        }))
+        .unwrap_or_else(|_| {
+            callbacks.record(FaultRecord {
+                fault: ProcessFault::Panic,
+                driver_id,
+                position,
+                expected_position: 0,
+                quantum,
+                missing_mask,
+            });
+            true
+        });
+    let silence_failed = (muted || faulted) && {
+        let outputs = callbacks.source_ids.len() * 2;
+        if buffers.is_null() || quantum == 0 {
+            true
         } else {
-            catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: PipeWire invokes one process callback at a time for this
-                // filter. No control-thread code accesses realtime while active.
-                let realtime = unsafe { &mut *callbacks.realtime.get() };
-                process_cycle(
-                    callbacks,
-                    realtime,
-                    driver_id,
-                    rate_num,
-                    rate_denom,
-                    position,
-                    monotonic_nsec,
-                    quantum,
-                    buffers,
-                    missing_mask,
+            // SAFETY: the shim maps all ports with the same native quantum for this callback.
+            unsafe {
+                silence_cycle(
+                    slice::from_raw_parts(buffers, outputs + 6),
+                    outputs,
+                    quantum as usize,
                 )
-            }))
-            .unwrap_or_else(|_| {
-                callbacks.record(FaultRecord {
-                    fault: ProcessFault::Panic,
-                    driver_id,
-                    position,
-                    expected_position: 0,
-                    quantum,
-                    missing_mask,
-                });
-                true
-            })
-        };
+                .is_err()
+            }
+        }
+    };
     callbacks.callbacks_in_flight.fetch_sub(1, Ordering::Release);
-    c_int::from(faulted)
+    c_int::from(faulted || silence_failed)
 }
 
 #[allow(
@@ -1438,6 +1440,40 @@ mod tests {
         assert_eq!(result, 0);
         assert_eq!(processed.load(Ordering::Relaxed), 0);
         assert!(samples[..2].iter().flatten().all(|s| s.to_bits() == 0.25f32.to_bits()));
+        assert!(samples[2..].iter().flatten().all(|s| s.to_bits() == 0));
+    }
+
+    #[test]
+    fn the_first_failed_callback_silences_mapped_outputs_and_keeps_the_fault() {
+        let processed = Arc::new(AtomicU32::new(0));
+        let callbacks = startup_callbacks(&processed, vec![librewave_core::SYSTEM_SOURCE_ID]);
+        let mut samples = [[0.25_f32; 4]; 8];
+        let mut pointers = samples.each_mut().map(|s| s.as_mut_ptr());
+        let (result, allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+            // SAFETY: the callback state and eight disjoint four-frame buffers outlive this call.
+            unsafe {
+                process_callback::<StartupProcessor>(
+                    std::ptr::from_ref(&callbacks).cast_mut().cast(),
+                    26,
+                    1,
+                    48_000,
+                    512,
+                    0,
+                    4,
+                    pointers.as_mut_ptr(),
+                    0,
+                )
+            }
+        });
+        assert_eq!(result, 1);
+        assert_eq!(allocations, 0);
+        assert!(callbacks.failed.load(Ordering::Acquire));
+        assert_eq!(
+            callbacks.faults.snapshot().0[0].expect("fault").fault,
+            ProcessFault::DriverChanged
+        );
+        assert_eq!(processed.load(Ordering::Relaxed), 0);
+        assert!(samples[..2].iter().flatten().all(|s| s.to_bits() == 0.25_f32.to_bits()));
         assert!(samples[2..].iter().flatten().all(|s| s.to_bits() == 0));
     }
 

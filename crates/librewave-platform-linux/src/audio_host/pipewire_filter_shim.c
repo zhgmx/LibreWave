@@ -89,6 +89,7 @@ static void on_state_changed(void *data, enum pw_filter_state old_state,
 static void on_process(void *data, struct spa_io_position *position)
 {
     struct lw_pw_filter *bridge = data;
+    const uint32_t duration = position->clock.duration;
     float *buffers[28];
     uint32_t missing_mask = 0;
     uint32_t index;
@@ -96,7 +97,7 @@ static void on_process(void *data, struct spa_io_position *position)
 
     for (index = 0; index < bridge->port_count; index++) {
         buffers[index] = pw_filter_get_dsp_buffer(
-                bridge->ports[index], position->clock.duration);
+                bridge->ports[index], duration);
         if (buffers[index] == NULL)
             missing_mask |= (1u << index);
     }
@@ -106,7 +107,7 @@ static void on_process(void *data, struct spa_io_position *position)
             position->clock.rate.denom,
             position->clock.position,
             position->clock.nsec,
-            position->clock.duration,
+            duration,
             buffers,
             missing_mask);
     if (faulted != 0)
