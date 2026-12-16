@@ -629,6 +629,9 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         self.observe_applications();
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
+            if !state.router.move_in_progress() {
+                return;
+            }
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
             state.router.advance(&streams, &sinks, Instant::now())
         };

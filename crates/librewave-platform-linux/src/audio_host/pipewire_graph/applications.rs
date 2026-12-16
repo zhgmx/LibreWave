@@ -76,6 +76,14 @@ pub(super) struct Router {
 }
 
 impl Router {
+    pub fn has_remembered_assignments(&self) -> bool {
+        !self.remembered.is_empty()
+    }
+
+    pub fn move_in_progress(&self) -> bool {
+        self.pending.is_some() || self.rollback.is_some()
+    }
+
     pub fn reconcile(
         &mut self,
         rules: &[librewave_core::ApplicationAssignment],
@@ -87,10 +95,7 @@ impl Router {
             rules.iter().any(|r| r.application == *app)
                 && streams.iter().any(|s| s.identity == *app)
         });
-        if self.pending.is_some()
-            || self.rollback.is_some()
-            || self.movement() != ApplicationMovement::Allowed
-        {
+        if self.move_in_progress() || self.movement() != ApplicationMovement::Allowed {
             return Vec::new();
         }
         for rule in rules {
@@ -183,7 +188,7 @@ impl Router {
         if revision != self.revision {
             return Err("Application observations changed; refresh the application list.".into());
         }
-        if self.pending.is_some() || self.rollback.is_some() {
+        if self.move_in_progress() {
             return Err("Another application move is pending.".into());
         }
         if self.movement() != ApplicationMovement::Allowed {

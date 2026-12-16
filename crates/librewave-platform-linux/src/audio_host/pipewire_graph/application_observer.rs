@@ -21,6 +21,9 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     ) {
         let writes = {
             let mut state = self.inner.registry_state.borrow_mut();
+            if rules.is_empty() && !state.router.has_remembered_assignments() {
+                return;
+            }
             let (streams, _, sinks) = state.application_view(&self.inner.endpoints);
             state.router.reconcile(rules, &streams, &sinks, Instant::now())
         };
@@ -319,43 +322,17 @@ impl RegistryState {
                 unidentified += 1;
                 continue;
             }
-            let ports = self
-                .ports
-                .iter()
-                .filter(|p| {
-                    p.node_id == object.id
-                        && p.direction == "out"
-                        && p.format_dsp.as_deref() == Some("32 bit float mono audio")
-                })
-                .map(|p| p.id)
-                .collect();
-            let links = self
-                .objects
-                .values()
-                .filter(|o| o.type_ == ObjectType::Link)
-                .filter_map(|o| {
-                    let p = o.props.as_ref()?;
-                    if p.get("link.output.node").and_then(|v| v.parse::<u32>().ok())
-                        != Some(object.id)
-                    {
-                        return None;
-                    }
-                    Some((
-                        p.get("link.output.port")?.parse().ok()?,
-                        p.get("link.input.node")?.parse().ok()?,
-                    ))
-                })
-                .collect();
             streams.push(Stream {
                 node: object.id,
                 serial,
                 identity,
                 name,
                 blocked: !matches!(properties.get("node.dont-move"), None | Some("false")),
-                ports,
-                links,
+                ports: Vec::new(),
+                links: Vec::new(),
             });
         }
+        self.populate_stream_links(&mut streams);
         let sinks = endpoints
             .iter()
             .filter_map(|p| {
@@ -378,5 +355,108 @@ impl RegistryState {
             })
             .collect();
         (streams, unidentified, sinks)
+    }
+
+    fn populate_stream_links(&self, streams: &mut [Stream]) {
+        if streams.is_empty() {
+            return;
+        }
+        let mut by_node: std::collections::HashMap<_, _> =
+            streams.iter_mut().map(|stream| (stream.node, stream)).collect();
+        for port in &self.ports {
+            if port.direction == "out"
+                && port.format_dsp.as_deref() == Some("32 bit float mono audio")
+                && let Some(stream) = by_node.get_mut(&port.node_id)
+            {
+                stream.ports.push(port.id);
+            }
+        }
+        for link in self.objects.values().filter(|o| o.type_ == ObjectType::Link) {
+            let Some(properties) = link.props.as_ref() else { continue };
+            let number = |key| properties.get(key)?.parse::<u32>().ok();
+            if let Some(node) = number("link.output.node")
+                && let Some(stream) = by_node.get_mut(&node)
+                && let Some(port) = number("link.output.port")
+                && let Some(target) = number("link.input.node")
+            {
+                stream.links.push((port, target));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pw::{permissions::PermissionFlags, properties::properties, registry::GlobalObject};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    fn observe(
+        state: &mut RegistryState,
+        id: u32,
+        type_: ObjectType,
+        props: &pw::properties::PropertiesBox,
+    ) {
+        state.observe(&GlobalObject {
+            id,
+            permissions: PermissionFlags::all(),
+            type_,
+            version: 3,
+            props: Some(props.as_ref()),
+        });
+    }
+
+    #[test]
+    fn stream_groups_keep_their_own_ports_and_link_targets() {
+        let count = u32::try_from(applications::MAX_STREAMS).expect("stream bound");
+        let mut state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        for node in 1..=count {
+            let properties = properties! {
+                "media.class" => "Stream/Output/Audio",
+                "application.id" => format!("app{node}"),
+                "object.serial" => node.to_string(),
+            };
+            observe(&mut state, node, ObjectType::Node, &properties);
+            state.node_properties.insert(node, properties);
+            for channel in 0..2 {
+                let port = node * 2 + channel + 1000;
+                observe(
+                    &mut state,
+                    port,
+                    ObjectType::Port,
+                    &properties! {
+                        "node.id" => node.to_string(),
+                        "port.direction" => "out",
+                        "port.name" => format!("output{channel}"),
+                        "format.dsp" => "32 bit float mono audio",
+                    },
+                );
+                observe(
+                    &mut state,
+                    port + 5000,
+                    ObjectType::Link,
+                    &properties! {
+                        "link.output.node" => node.to_string(),
+                        "link.output.port" => port.to_string(),
+                        "link.input.node" => (500 + node).to_string(),
+                        "link.input.port" => (10000 + port).to_string(),
+                    },
+                );
+            }
+        }
+        state.remove(1002 + 5000);
+        let (streams, unknown, _) = state.application_view(&[]);
+        assert_eq!(unknown, 0);
+        assert_eq!(streams.len(), count as usize);
+        for stream in streams {
+            let left = stream.node * 2 + 1000;
+            assert_eq!(stream.ports, [left, left + 1]);
+            assert_eq!(stream.links.len(), if stream.node == 1 { 1 } else { 2 });
+            assert!(stream.links.contains(&(left + 1, 500 + stream.node)));
+            if stream.node != 1 {
+                assert!(stream.links.contains(&(left, 500 + stream.node)));
+            }
+        }
     }
 }
