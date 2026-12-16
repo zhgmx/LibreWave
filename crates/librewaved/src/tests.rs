@@ -1757,7 +1757,7 @@ fn idle_deadline_follows_control_reads_inventory_and_failed_saves() {
     assert_eq!(h.daemon.control_tick(), Some(now + Duration::from_secs(4)));
     h.daemon.level_save_retry = Some(now + Duration::from_secs(2));
     assert_eq!(h.daemon.control_tick(), Some(now + Duration::from_secs(2)));
-    h.daemon.preview_since = Some(now);
+    h.daemon.preview = Some(Preview::PlayingSince(now));
     assert_eq!(h.daemon.control_tick(), None);
     assert!(h.calls.borrow().is_empty());
 }
@@ -2329,7 +2329,7 @@ fn previews_change_no_saved_state_and_a_commit_ends_them() {
     }
     assert_eq!(daemon.snapshot(), &before);
     assert_eq!(*saves.borrow(), 0);
-    assert!(daemon.preview_since.is_some());
+    assert!(daemon.preview.is_some());
     let stale = daemon
         .handle(
             Command::PreviewMixer { expected_generation: MixerGeneration(7), level },
@@ -2348,7 +2348,7 @@ fn previews_change_no_saved_state_and_a_commit_ends_them() {
             librewave_core::Origin::Client,
         )
         .expect("commit");
-    assert!(daemon.preview_since.is_none());
+    assert!(daemon.preview.is_none());
     assert_eq!(*saves.borrow(), 1);
     assert_eq!(retained.borrow().generation, MixerGeneration(1));
 }
@@ -2366,12 +2366,45 @@ fn a_preview_without_a_follow_up_expires() {
             librewave_core::Origin::Client,
         )
         .expect("preview");
-    let since = daemon.preview_since.expect("preview runs");
+    let Some(Preview::PlayingSince(since)) = daemon.preview else {
+        panic!("preview runs");
+    };
     daemon.expire_preview(since + PREVIEW_TIMEOUT.saturating_sub(Duration::from_millis(1)));
-    assert!(daemon.preview_since.is_some(), "a renewed drag keeps its preview");
+    assert!(daemon.preview.is_some(), "a renewed drag keeps its preview");
     daemon.expire_preview(since + PREVIEW_TIMEOUT);
-    assert!(daemon.preview_since.is_none(), "the saved level returns");
+    assert!(daemon.preview.is_none(), "the saved level returns");
     assert_eq!(*saves.borrow(), 0);
+}
+
+#[test]
+fn a_busy_engine_retries_the_saved_level_without_restarting_audio() {
+    let (mut audio, control) = crate::audio::tests::running_supervisor();
+    let saved = MixerProfile::default();
+    let quieter =
+        librewave_core::MixerLevel::Output { target: MixTarget::Monitor, fader: FaderGain::MIN }
+            .apply(&saved)
+            .expect("valid preview");
+    apply_to_engine(Some(&mut audio), &quieter).expect("start preview");
+    let mut preview = Some(Preview::PlayingSince(Instant::now()));
+    control.events.borrow_mut().clear();
+    control.prepare_error.set(true);
+    let now = Instant::now();
+    let error = restore_preview(&mut preview, Some(&mut audio), &saved).expect_err("busy");
+    assert_eq!(error.kind, IpcErrorKind::AudioNotReady);
+    assert_eq!(control.last_prepared_profile.borrow().as_ref(), Some(&quieter));
+    let retry = preview.expect("restore remains pending");
+    assert!(!retry.due(now + Duration::from_millis(5)));
+    assert!(retry.due(Instant::now() + Duration::from_millis(250)));
+
+    control.prepare_error.set(false);
+    restore_preview(&mut preview, Some(&mut audio), &saved).expect("retry");
+    assert!(preview.is_none());
+    assert_eq!(control.last_prepared_profile.borrow().as_ref(), Some(&saved));
+    assert_eq!(
+        &*control.events.borrow(),
+        &["prepare profile", "prepare profile", "commit profile"]
+    );
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
 }
 
 #[test]
@@ -2388,7 +2421,7 @@ fn a_no_op_or_unsaved_commit_ends_the_preview() {
                 librewave_core::Origin::Client,
             )
             .expect("preview");
-        assert!(daemon.preview_since.is_some());
+        assert!(daemon.preview.is_some());
     };
     let saved_route = |daemon: &Daemon| {
         daemon.snapshot().mixer.profile.source(SourceId::new(2)).expect("System").controls.monitor()
@@ -2407,7 +2440,7 @@ fn a_no_op_or_unsaved_commit_ends_the_preview() {
             librewave_core::Origin::Client,
         )
         .expect("unchanged commit");
-    assert!(daemon.preview_since.is_none(), "the saved level replaces the preview");
+    assert!(daemon.preview.is_none(), "the saved level replaces the preview");
     assert_eq!(*saves.borrow(), 0);
 
     let (mut daemon, _, _) = mixer_daemon(vec![SaveAction::Before]);
@@ -2423,7 +2456,7 @@ fn a_no_op_or_unsaved_commit_ends_the_preview() {
             librewave_core::Origin::Client,
         )
         .expect_err("unsaved commit");
-    assert!(daemon.preview_since.is_none());
+    assert!(daemon.preview.is_none());
 }
 
 #[test]
