@@ -344,6 +344,47 @@ fn missing_device_or_service_does_not_construct_an_audio_host() {
 }
 
 #[test]
+fn inconclusive_service_probes_do_not_interrupt_a_healthy_attempt() {
+    use librewave_core::ServiceFailureReason::{NotRunning, ProbeFailed};
+
+    let device = candidate();
+    let (mut audio, control) = supervisor();
+    let observe = |audio: &mut AudioSupervisor<FakeHost>, pipewire, wireplumber| {
+        audio.tick(ReconcileContext {
+            candidate: Some(&device),
+            pipewire: &pipewire,
+            wireplumber: &wireplumber,
+            invocations: &HostServiceInvocations::default(),
+            profile: &MixerProfile::default(),
+            allow_start: true,
+            admission: &mut |_| Ok(()),
+        });
+    };
+    let unknown = ServiceState::Unavailable { reason: ProbeFailed };
+    observe(&mut audio, unknown.clone(), ServiceState::Available);
+    assert_eq!(control.creates.get(), 0, "startup needs positive evidence");
+
+    tick(&mut audio, Some(&device), true);
+    observe(&mut audio, unknown.clone(), ServiceState::Available);
+    observe(&mut audio, ServiceState::Available, unknown.clone());
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    assert!(!control.events.borrow().contains(&"cleanup"));
+    assert_eq!(control.creates.get(), 1);
+
+    observe(&mut audio, unknown.clone(), ServiceState::Unavailable { reason: NotRunning });
+    assert_eq!(reason(&audio), MixerInactiveReason::HostServicesUnavailable);
+    assert!(control.events.borrow().contains(&"cleanup"));
+
+    audio.retry_at = Instant::now();
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    control.progress_error.set(true);
+    observe(&mut audio, unknown, ServiceState::Available);
+    assert!(audio.attempt.is_none(), "worker failure still requires teardown");
+}
+
+#[test]
 fn software_meter_values_expire_and_cannot_survive_stop_or_restart() {
     use librewave_core::{MICROPHONE_SOURCE_ID, MeterSnapshot, SYSTEM_SOURCE_ID};
     use librewave_engine::{InputBuffer, MixerConfig, MixerEngine, OutputBuffer};
