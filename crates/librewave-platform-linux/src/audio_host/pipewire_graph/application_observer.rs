@@ -711,6 +711,30 @@ mod tests {
     }
 
     #[test]
+    fn each_playback_channel_stays_live_until_its_last_link_closes() {
+        use std::sync::atomic::Ordering;
+        let mut state = playing_stream();
+        state.set_input_playback_ports(vec![[21, 22]]);
+        let channels =
+            |state: &RegistryState| state.input_link_words[0].load(Ordering::Acquire) & 0b11;
+        for (id, port) in [(11, "21"), (12, "22"), (13, "21")] {
+            observe(&mut state, id, ObjectType::Link, &properties! { "link.input.port" => port });
+        }
+        state.publish_single_channels();
+        assert_eq!(channels(&state), 0b11);
+        state.remove(11);
+        state.publish_single_channels();
+        assert_eq!(channels(&state), 0b11);
+        state.remove(13);
+        assert_eq!(channels(&state), 0b11);
+        state.publish_single_channels();
+        assert_eq!(channels(&state), 0b10);
+        state.remove(12);
+        state.publish_single_channels();
+        assert_eq!(channels(&state), 0);
+    }
+
+    #[test]
     fn stream_groups_keep_their_own_ports_and_link_targets() {
         let count = u32::try_from(applications::MAX_STREAMS).expect("stream bound");
         let mut state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
