@@ -52,7 +52,10 @@ impl Daemon {
                 device.admission,
                 DeviceAdmissionSnapshot::NotInspected
                     | DeviceAdmissionSnapshot::Failed {
-                        error: AdmissionError::PermissionDenied | AdmissionError::Disconnected
+                        error: AdmissionError::PermissionDenied
+                            | AdmissionError::Disconnected
+                            | AdmissionError::InterfaceBusy
+                            | AdmissionError::TimedOut
                     }
             )
         })

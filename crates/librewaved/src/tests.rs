@@ -2112,11 +2112,15 @@ fn automatic_observation_keeps_pending_writes_locked() {
 }
 
 #[test]
-fn automatic_observation_fails_closed_and_backs_off_disconnects() {
-    for error in [
-        AdmissionError::MalformedResponse,
-        AdmissionError::Disconnected,
-        AdmissionError::PermissionDenied,
+fn automatic_observation_fails_closed_and_backs_off_transient_errors() {
+    for (error, retryable) in [
+        (AdmissionError::MalformedResponse, false),
+        (AdmissionError::DescriptorMismatch, false),
+        (AdmissionError::UnsupportedApi { api: librewave_core::ApiVersion::new(99, 0) }, false),
+        (AdmissionError::Disconnected, true),
+        (AdmissionError::PermissionDenied, true),
+        (AdmissionError::InterfaceBusy, true),
+        (AdmissionError::TimedOut, true),
     ] {
         let mut h = harness(DesiredState::default(), wave3_config(), vec![], vec![]);
         h.daemon.observe_controls(Instant::now());
@@ -2134,10 +2138,9 @@ fn automatic_observation_fails_closed_and_backs_off_disconnects() {
             .observe_controls(retry.checked_sub(Duration::from_millis(1)).expect("retry deadline"));
         assert_eq!(*h.connections.borrow(), 1);
         h.daemon.observe_controls(retry);
-        assert_eq!(
-            *h.connections.borrow(),
-            if error == AdmissionError::MalformedResponse { 1 } else { 2 }
-        );
+        assert_eq!(*h.connections.borrow(), if retryable { 2 } else { 1 }, "{error}");
+        assert_eq!(h.daemon.connections.contains_key(&DeviceId(1)), retryable);
+        assert_eq!(h.daemon.snapshot().devices[0].admission.config().is_some(), retryable);
         assert!(h.calls.borrow().is_empty());
     }
 }
