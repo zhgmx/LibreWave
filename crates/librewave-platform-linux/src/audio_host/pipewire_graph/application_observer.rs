@@ -328,12 +328,26 @@ impl RegistryState {
         self.router.advance(&streams, &sinks, now)
     }
 
-    fn stream_observation(&self) -> StreamObservation {
-        let mut streams = self
-            .node_classes
+    pub(super) fn application_object_changed(&mut self, id: u32, kind: &ObjectType) {
+        if *kind != ObjectType::Client
+            || self.stream_nodes().any(|node| stream_client(self, node) == Some(id))
+        {
+            self.router.changed();
+        }
+        if matches!(kind, ObjectType::Node | ObjectType::Client | ObjectType::Metadata) {
+            self.bindings_dirty = true;
+        }
+    }
+
+    fn stream_nodes(&self) -> impl Iterator<Item = u32> + Clone {
+        self.node_classes
             .iter()
             .filter(|(_, class)| *class == "Stream/Output/Audio")
-            .map(|(&node, _)| node);
+            .map(|(&node, _)| node)
+    }
+
+    fn stream_observation(&self) -> StreamObservation {
+        let mut streams = self.stream_nodes();
         if streams.clone().nth(applications::MAX_STREAMS).is_some() {
             return StreamObservation::OverLimit;
         }
@@ -498,6 +512,41 @@ mod tests {
             },
         );
         state
+    }
+
+    #[test]
+    fn losing_a_stream_owner_invalidates_the_selected_group() {
+        use librewave_core::SYSTEM_SOURCE_ID;
+        let plans = crate::audio_host::endpoint_plans(&[EndpointId::System]).expect("sink");
+        let mut state = playing_stream();
+        let stream = properties! {
+            "media.class" => "Stream/Output/Audio", "client.id" => "5", "object.serial" => "42",
+        };
+        observe(&mut state, 2, ObjectType::Node, &stream);
+        state.node_properties.insert(2, stream);
+        let owner = properties! { "application.id" => "org.test.Player" };
+        observe(&mut state, 5, ObjectType::Client, &owner);
+        state.client_properties.insert(5, owner);
+        let revision = state.router.revision;
+        let (streams, _, sinks) = state.application_view(&plans);
+        let selected = &Router::project(&streams, &sinks)[0];
+        assert_eq!(selected.streams, 2);
+
+        state.remove(5);
+        let (streams, unknown, sinks) = state.application_view(&plans);
+        assert_eq!(unknown, 1);
+        let now = Instant::now();
+        assert!(
+            state
+                .router
+                .begin(revision, selected.id, SYSTEM_SOURCE_ID, &streams, &sinks, now)
+                .is_err()
+        );
+        let current = state.router.revision;
+        state
+            .router
+            .begin(current, selected.id, SYSTEM_SOURCE_ID, &streams, &sinks, now)
+            .expect("the refreshed selection can move the remaining stream");
     }
 
     #[test]

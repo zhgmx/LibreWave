@@ -105,10 +105,7 @@ impl RegistryState {
 
 impl RegistryState {
     fn observe(&mut self, global: &pw::registry::GlobalObject<&pw::spa::utils::dict::DictRef>) {
-        self.router.changed();
-        if matches!(global.type_, ObjectType::Node | ObjectType::Client | ObjectType::Metadata) {
-            self.bindings_dirty = true;
-        }
+        self.application_object_changed(global.id, &global.type_);
         if global.type_ == ObjectType::Node {
             if let Some(properties) = global.props {
                 if let Some(name) = properties.get("node.name") {
@@ -147,13 +144,11 @@ impl RegistryState {
     }
 
     fn remove(&mut self, id: u32) {
-        self.router.changed();
+        let Some(object) = self.objects.remove(&id) else { return };
+        self.application_object_changed(id, &object.type_);
         self.node_properties.remove(&id);
         self.client_properties.remove(&id);
-        if let Some(object) = self.objects.remove(&id)
-            && matches!(object.type_, ObjectType::Node | ObjectType::Client | ObjectType::Metadata)
-        {
-            self.bindings_dirty = true;
+        if matches!(object.type_, ObjectType::Node | ObjectType::Client | ObjectType::Metadata) {
             self.removed_bindings.push(id);
             self.router.targets.remove(&id);
         }
@@ -1691,6 +1686,37 @@ mod tests {
                 });
                 assert_eq!(allocations, 0, "idle routing allocated");
             }
+            drop(player);
+            graph.teardown().expect("release graph");
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; private policy session"]
+        fn private_observer_does_not_interrupt_a_player_move() {
+            use librewave_core::SourceId;
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(128, 42);
+            let _policy = server.start_wireplumber();
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            let input = SourceId::new(3);
+            endpoints.push(EndpointId::Input { source: input });
+            let mut graph = application_graph(&endpoint_plans(&endpoints).expect("input plans"));
+            let player = application_player(&server, Some("librewave.system"));
+            wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            run_cycles(&mut graph, 8);
+            let (revision, application) = wait_application(&mut graph, Some(SYSTEM_SOURCE_ID));
+            assert!(
+                server
+                    .command("pw-cli")
+                    .args(["ls", "Node"])
+                    .stdout(Stdio::null())
+                    .status()
+                    .expect("inspect private nodes")
+                    .success()
+            );
+            roundtrip(&graph.inner.main_loop, &graph.inner.core).expect("observe client exit");
+            graph.route_application(revision, application, input).expect("move active player");
+            wait_application(&mut graph, Some(input));
             drop(player);
             graph.teardown().expect("release graph");
         }
