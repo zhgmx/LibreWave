@@ -18,6 +18,8 @@ After a reboot or reconnect, the first device read can restore saved hardware le
 2. Select the pencil on the input.
 3. Choose a playing or installed application. For an unlisted app, use the file picker to select its desktop entry or executable.
 
+Type to filter the list. Press `↓` to highlight a result, then `Enter` to select it. Pressing `Enter` in the search field saves the text as an app ID or executable name. Press `Esc` to close the picker.
+
 The rule applies to the whole application, including all browser tabs. The first sounds may play through the previous input. WirePlumber can block the move.
 
 Select an app under **Assigned here** to forget its rule. Current streams stay where they are. **Remove input** deletes its levels and moves its assigned apps to System.

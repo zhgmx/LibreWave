@@ -94,6 +94,13 @@ enum AppRow {
 }
 
 impl AppRow {
+    fn enabled_choice(&self) -> Option<&Choice> {
+        match self {
+            Self::Choice(choice) if choice.enabled => Some(choice),
+            _ => None,
+        }
+    }
+
     fn section(
         rows: &mut Vec<Self>,
         heading: &'static str,
@@ -153,25 +160,35 @@ struct PickerShortcuts {
     search: Entity<TextField>,
     name: Option<Entity<TextField>>,
     results: FocusHandle,
+    result_focus: FocusHandle,
+    can_browse: bool,
 }
 
 impl gpui::RenderOnce for PickerShortcuts {
     fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
         let search = self.search.read(cx);
         let hint = if search.focus.is_focused(window) {
-            if search.value().trim().is_empty() {
-                "↓  Browse applications     Esc  Close"
-            } else {
-                "↓  Browse results     Enter  Save typed rule     Esc  Close"
+            match (self.can_browse, search.value().trim().is_empty()) {
+                (true, true) => "↓  Browse applications     Esc  Close",
+                (true, false) => "↓  Browse results     Enter  Save typed rule     Esc  Close",
+                (false, true) => "Esc  Close",
+                (false, false) => "Enter  Save typed rule     Esc  Close",
             }
         } else if self.name.is_some_and(|field| field.read(cx).focus.is_focused(window)) {
             "Enter  Rename input     Esc  Close"
-        } else if self.results.contains_focused(window, cx) {
+        } else if self.results.is_focused(window) {
+            if self.can_browse {
+                "↑  Search     ↓  Select result     Esc  Close"
+            } else {
+                "↑  Search     Esc  Close"
+            }
+        } else if self.result_focus.is_focused(window) || self.results.contains_focused(window, cx)
+        {
             "↑ ↓  Navigate     Enter  Activate     Esc  Close"
         } else {
             "Enter  Activate     Esc  Close"
         };
-        caption(hint)
+        caption(hint).id("picker-shortcuts").role(gpui::Role::Label).aria_label(hint)
     }
 }
 
@@ -206,9 +223,8 @@ impl ChannelMenu {
             _ => return,
         };
         cx.stop_propagation();
-        let mut choices = rows.iter().enumerate().filter_map(|(index, row)| match row {
-            AppRow::Choice(choice) if choice.enabled => Some((index, choice.identity())),
-            _ => None,
+        let mut choices = rows.iter().enumerate().filter_map(|(index, row)| {
+            row.enabled_choice().map(|choice| (index, choice.identity()))
         });
         let current = from.and_then(|id| choices.clone().find(|(_, key)| *key == id));
         let next = if down {
@@ -289,6 +305,7 @@ impl Shell {
                 if let Some(menu) = &mut this.channel {
                     menu.selected = None;
                     menu.results.focus(window, cx);
+                    cx.defer_in(window, |_, window, _| window.refresh());
                 }
             }),
         });
@@ -473,6 +490,7 @@ impl Shell {
     ) -> AnyElement {
         let source = channel.source;
         let rows = Rc::new(self.application_rows(snapshot, channel, cx));
+        let can_browse = rows.iter().any(|row| row.enabled_choice().is_some());
         let keyboard_rows = rows.clone();
         let menu = div()
             .id("channel-menu")
@@ -504,6 +522,8 @@ impl Shell {
                         search: channel.search.clone(),
                         name: channel.name.clone(),
                         results: channel.results.clone(),
+                        result_focus: channel.result_focus.clone(),
+                        can_browse,
                     })
                 }),
             ))
@@ -1074,6 +1094,59 @@ mod tests {
             assert_eq!(view.request_epoch, 0);
             assert!(view.channel.is_none());
         });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn picker_shortcuts_follow_search_and_selection(cx: &mut gpui::TestAppContext) {
+        let mut snapshot = Snapshot::empty();
+        snapshot.mixer.runtime = librewave_core::MixerRuntimeState::Active;
+        let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
+        cx.update(|window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.open_channel(librewave_core::SYSTEM_SOURCE_ID, window, cx);
+                cx.notify();
+            });
+        });
+        cx.simulate_accessibility_activation();
+        let shortcuts = |cx: &mut gpui::VisualTestContext| {
+            let json =
+                cx.update(|window, _| window.debug_a11y_tree_json().expect("accessibility tree"));
+            let tree: serde_json::Value = serde_json::from_str(&json).expect("tree JSON");
+            tree["nodes"]
+                .as_object()
+                .expect("nodes")
+                .values()
+                .filter_map(|node| node["aria"]["label"].as_str())
+                .find(|text| text.contains("Esc  Close"))
+                .expect("shortcuts")
+                .to_owned()
+        };
+        cx.simulate_input("z");
+        let hint = shortcuts(cx);
+        assert!(hint.contains("Save typed rule"));
+        assert!(!hint.contains("Browse"));
+        cx.simulate_keystrokes("backspace down");
+        let hint = shortcuts(cx);
+        assert!(hint.contains("Navigate"));
+        assert!(hint.contains("Enter  Activate"));
+        view.update(cx, |view, cx| {
+            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
+            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
+            mixer.profile = mixer
+                .profile
+                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
+                .expect("assignment");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let hint = shortcuts(cx);
+        assert!(!hint.contains("Enter"));
+        assert!(hint.contains("Search"));
+        cx.simulate_keystrokes("down");
+        let hint = shortcuts(cx);
+        assert!(hint.contains("Navigate"));
+        assert!(hint.contains("Enter  Activate"));
     }
 
     #[cfg(feature = "gpui-tests")]
