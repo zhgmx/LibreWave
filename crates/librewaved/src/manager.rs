@@ -1414,7 +1414,7 @@ impl Daemon {
         let Some(owned) = self.connections.get(&id) else {
             return;
         };
-        if owned.locked.is_some() || owned.levels_due.is_some() {
+        if owned.locked.is_some() {
             return;
         }
         let Ok(DeviceSnapshot {
@@ -1429,7 +1429,10 @@ impl Daemon {
         else {
             return;
         };
-        let levels = DeviceLevels::read(owned.connection_id.clone(), &config);
+        let levels = owned
+            .levels_due
+            .clone()
+            .unwrap_or_else(|| DeviceLevels::read(owned.connection_id.clone(), &config));
         if self.levels.get(&owned.topology) == Some(&levels) {
             return;
         }
