@@ -147,6 +147,30 @@ pub(super) struct ChannelMenu {
     _focus_lost: gpui::Subscription,
 }
 
+#[derive(IntoElement)]
+struct PickerShortcuts {
+    search: Entity<TextField>,
+    name: Option<Entity<TextField>>,
+}
+
+impl gpui::RenderOnce for PickerShortcuts {
+    fn render(self, window: &mut Window, cx: &mut gpui::App) -> impl IntoElement {
+        let search = self.search.read(cx);
+        let hint = if search.focus.is_focused(window) {
+            if search.value().trim().is_empty() {
+                "↓  Browse applications     Esc  Close"
+            } else {
+                "↓  Browse results     Enter  Save typed rule     Esc  Close"
+            }
+        } else if self.name.is_some_and(|field| field.read(cx).focus.is_focused(window)) {
+            "Enter  Rename input     Esc  Close"
+        } else {
+            "↑ ↓  Navigate     Enter  Activate     Esc  Close"
+        };
+        caption(hint)
+    }
+}
+
 impl ChannelMenu {
     fn navigate(
         &mut self,
@@ -245,7 +269,7 @@ impl Shell {
             restore,
             scroll: UniformListScrollHandle::new(),
             selected: None,
-            result_focus: cx.focus_handle(),
+            result_focus: cx.focus_handle().tab_stop(true),
             _focus_lost: cx.on_focus_lost(window, |this, window, cx| {
                 if let Some(menu) = &mut this.channel {
                     menu.selected = None;
@@ -461,7 +485,10 @@ impl Shell {
             .child(Self::application_list(rows, snapshot.mixer.generation(), channel, cx))
             .child(div().h(px(NOTE_HEIGHT)).flex().items_center().child(
                 self.routing_note().unwrap_or_else(|| {
-                    caption("↑ ↓  Navigate     Enter  Select     Esc  Close").px(px(SPACE_LG))
+                    div().px(px(SPACE_LG)).child(PickerShortcuts {
+                        search: channel.search.clone(),
+                        name: channel.name.clone(),
+                    })
                 }),
             ))
             .children(self.removal_footer(snapshot, source, cx));
@@ -626,7 +653,7 @@ impl Shell {
                                         menu.navigate(&keyboard_rows, Some(id), event, window, cx);
                                     }
                                 }))
-                                .when(selected == Some(id), |row| {
+                                .when(choice.enabled && selected == Some(id), |row| {
                                     row.track_focus(&focus).focus(|style| {
                                         style.bg(rgb(RAISED)).border_color(rgb(FOCUS))
                                     })
@@ -1057,6 +1084,17 @@ mod tests {
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
         assert!(cx.debug_bounds("app-installed-0").is_some());
         assert!(cx.debug_bounds("app-installed-99").is_none());
+        cx.simulate_keystrokes("tab shift-tab");
+        cx.update(|window, cx| {
+            let menu = view.read(cx).channel.as_ref().expect("open menu");
+            assert!(menu.search.read(cx).focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("down tab shift-tab");
+        cx.update(|window, cx| {
+            let menu = view.read(cx).channel.as_ref().expect("open menu");
+            assert!(menu.result_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("up");
         cx.simulate_keystrokes("tab tab down down down down down down down down down");
         let row = cx.debug_bounds("app-installed-9").expect("tenth result revealed");
         let menu = cx.debug_bounds("channel-menu").expect("menu");
