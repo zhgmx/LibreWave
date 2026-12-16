@@ -50,6 +50,18 @@ impl<const CHANNELS: usize> Producer<CHANNELS> {
         Ok(self.shared.capacity_frames() - fill)
     }
 
+    pub(super) fn check_capacity(&self, frames: usize) -> Result<usize, RingPushError> {
+        let remaining = self.free_frames().map_err(RingPushError::Sequence)?;
+        if frames > remaining {
+            return Err(RingPushError::Overflow {
+                requested: frames,
+                remaining,
+                capacity: self.shared.capacity_frames(),
+            });
+        }
+        Ok(remaining)
+    }
+
     pub(super) fn prepare_push(
         &mut self,
         samples: &[f32],
@@ -61,14 +73,7 @@ impl<const CHANNELS: usize> Producer<CHANNELS> {
             return Err(RingPushError::NonFinite { sample_index });
         }
         let frames = samples.len() / CHANNELS;
-        let remaining = self.free_frames().map_err(RingPushError::Sequence)?;
-        if frames > remaining {
-            return Err(RingPushError::Overflow {
-                requested: frames,
-                remaining,
-                capacity: self.shared.capacity_frames(),
-            });
-        }
+        let remaining = self.check_capacity(frames)?;
         let frame_count = u64::try_from(frames)
             .map_err(|_| RingPushError::Sequence(RingSequenceError::Conversion))?;
         let next_write_sequence = self

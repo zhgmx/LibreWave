@@ -830,7 +830,12 @@ impl ClockBridgeParts {
             .maximum_graph_quantum_frames
             .checked_mul(WAVE3_PLAYBACK_CHANNELS)
             .ok_or(BridgeBuildError::Allocation)?;
-        let capture_input_samples = capture_matcher.maximum_input_frames();
+        let capture_input_samples = capture_matcher
+            .maximum_input_frames()
+            .checked_mul(2)
+            .ok_or(BridgeBuildError::Allocation)?;
+        let monitor_samples =
+            maximum_graph_samples.checked_mul(2).ok_or(BridgeBuildError::Allocation)?;
         let playback_input_samples = playback_matcher
             .maximum_input_frames()
             .checked_mul(WAVE3_PLAYBACK_CHANNELS)
@@ -860,7 +865,12 @@ impl ClockBridgeParts {
                 engine,
                 meter_publisher,
                 capture_input: allocate_zeroed(capture_input_samples)?,
-                capture_matched: allocate_zeroed(config.maximum_graph_quantum_frames)?,
+                capture_matched: allocate_zeroed(
+                    config
+                        .maximum_graph_quantum_frames
+                        .checked_mul(2)
+                        .ok_or(BridgeBuildError::Allocation)?,
+                )?,
                 microphone_input: allocate_zeroed(maximum_graph_samples)?,
                 software_sources: source_ids[1..].to_vec(),
                 software_input: {
@@ -871,7 +881,8 @@ impl ClockBridgeParts {
                     buffers
                 },
                 microphone_output: allocate_zeroed(maximum_graph_samples)?,
-                monitor_output: allocate_zeroed(maximum_graph_samples)?,
+                monitor_output: allocate_zeroed(monitor_samples)?,
+                silent_input: allocate_zeroed(maximum_graph_samples)?,
                 stream_output: allocate_zeroed(maximum_graph_samples)?,
                 maximum_quantum: config.maximum_graph_quantum_frames,
                 last_observation: None,
@@ -1260,6 +1271,7 @@ pub struct GraphClockProcessor {
     software_input: Vec<Vec<f32>>,
     microphone_output: Vec<f32>,
     monitor_output: Vec<f32>,
+    silent_input: Vec<f32>,
     stream_output: Vec<f32>,
     maximum_quantum: usize,
     last_observation: Option<ClockObservation>,
@@ -1463,117 +1475,124 @@ impl GraphClockProcessor {
         if inputs.len() != self.software_sources.len() {
             return fault(&self.shared, BridgeError::MissingSystemBuffer);
         }
+        for ((input, expected), buffer) in
+            inputs.iter().zip(&self.software_sources).zip(&mut self.software_input)
+        {
+            if input.source != *expected {
+                return fault(&self.shared, BridgeError::MissingSystemBuffer);
+            }
+            prepare_system_input(
+                &self.shared,
+                input.signal,
+                quantum_frames,
+                &mut buffer[..sample_count],
+            )?;
+        }
         validate_output_lengths(&outputs, quantum_frames)
             .map_err(|error| mark_fault(&self.shared, error))?;
-        let mut control_update_applied = false;
-        let (engine_report, capture_input_frames, playback_fill, measured) = loop {
-            for ((input, expected), buffer) in
-                inputs.iter().zip(&self.software_sources).zip(&mut self.software_input)
-            {
-                if input.source != *expected {
-                    return fault(&self.shared, BridgeError::MissingSystemBuffer);
-                }
-                prepare_system_input(
-                    &self.shared,
-                    if missed { GraphInputSignal::unconnected() } else { input.signal },
-                    quantum_frames,
-                    &mut buffer[..sample_count],
-                )?;
-            }
-            let fill = self.capture_consumer.available_frames().map_err(|error| {
-                mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WaveCapture))
+
+        let playback_samples = if missed {
+            self.playback_producer.check_capacity(2 * quantum_frames).map_err(|error| {
+                mark_fault(&self.shared, map_push(error, BridgeClockDomain::WavePlayback))
             })?;
-            let committed_ratio = self.capture_estimator.ratio();
-            let capture_observation_step =
-                if missed { None } else { self.capture_observation_reader.peek().ok() };
-            let mut candidate_ratio = committed_ratio;
-            let estimator_step = if let Some(observation_step) = capture_observation_step.as_ref() {
-                let step = self
-                    .capture_estimator
-                    .preview(observation_step.value().clock(), clock)
-                    .map_err(|error| {
-                        mark_fault(
-                            &self.shared,
-                            BridgeError::Estimator {
-                                domain: BridgeClockDomain::WaveCapture,
-                                error,
-                            },
-                        )
-                    })?;
-                candidate_ratio = step.ratio();
-                Some(step)
-            } else {
-                if state == BridgeState::Active {
-                    validate_estimator_freshness(&self.capture_estimator, clock).map_err(
-                        |error| {
-                            mark_fault(
-                                &self.shared,
-                                BridgeError::Estimator {
-                                    domain: BridgeClockDomain::WaveCapture,
-                                    error,
-                                },
-                            )
-                        },
-                    )?;
-                }
-                None
-            };
-            let nominal_state = matches!(
-                state,
-                BridgeState::CaptureFilterDelay | BridgeState::CaptureEstimatorPriming
-            );
-            let controller_step = if nominal_state {
-                None
-            } else {
-                let Some(measured_feed_forward) = candidate_ratio else {
-                    return fault(
+            sample_count * 2
+        } else {
+            sample_count
+        };
+        let fill = self.capture_consumer.available_frames().map_err(|error| {
+            mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WaveCapture))
+        })?;
+        let committed_ratio = self.capture_estimator.ratio();
+        let capture_observation_step = self.capture_observation_reader.peek().ok();
+        let mut candidate_ratio = committed_ratio;
+        let estimator_step = if let Some(observation_step) = capture_observation_step.as_ref() {
+            let step = self
+                .capture_estimator
+                .preview(observation_step.value().clock(), clock)
+                .map_err(|error| {
+                    mark_fault(
                         &self.shared,
-                        BridgeError::ObservationUnavailable {
-                            domain: BridgeClockDomain::WaveCapture,
-                        },
-                    );
-                };
-                Some(self.capture_controller.preview(fill, measured_feed_forward).map_err(
-                    |error| {
-                        mark_fault(
-                            &self.shared,
-                            BridgeError::Controller {
-                                domain: BridgeClockDomain::WaveCapture,
-                                error,
-                            },
-                        )
-                    },
-                )?)
+                        BridgeError::Estimator { domain: BridgeClockDomain::WaveCapture, error },
+                    )
+                })?;
+            candidate_ratio = step.ratio();
+            Some(step)
+        } else {
+            if state == BridgeState::Active {
+                validate_estimator_freshness(&self.capture_estimator, clock).map_err(|error| {
+                    mark_fault(
+                        &self.shared,
+                        BridgeError::Estimator { domain: BridgeClockDomain::WaveCapture, error },
+                    )
+                })?;
+            }
+            None
+        };
+        let nominal_state =
+            matches!(state, BridgeState::CaptureFilterDelay | BridgeState::CaptureEstimatorPriming);
+        let controller_step = if nominal_state {
+            None
+        } else {
+            let Some(measured_feed_forward) = candidate_ratio else {
+                return fault(
+                    &self.shared,
+                    BridgeError::ObservationUnavailable { domain: BridgeClockDomain::WaveCapture },
+                );
             };
-            let ratio = controller_step
-                .as_ref()
-                .map_or(1.0, librewave_engine::RateMatchControllerStep::ratio);
+            Some(self.capture_controller.preview(fill, measured_feed_forward).map_err(|error| {
+                mark_fault(
+                    &self.shared,
+                    BridgeError::Controller { domain: BridgeClockDomain::WaveCapture, error },
+                )
+            })?)
+        };
+        let ratio =
+            controller_step.as_ref().map_or(1.0, librewave_engine::RateMatchControllerStep::ratio);
+        let mut capture_input_frames = 0;
+        let mut matched_start = 0;
+        let capture_fifo_step = loop {
             let cycle = self
                 .capture_matcher
-                .prepare(quantum_frames, ratio, &mut self.capture_matched[..quantum_frames])
+                .prepare(
+                    quantum_frames,
+                    ratio,
+                    &mut self.capture_matched[matched_start..matched_start + quantum_frames],
+                )
                 .map_err(|error| {
                     mark_fault(
                         &self.shared,
                         BridgeError::Asrc { domain: BridgeClockDomain::WaveCapture, error },
                     )
                 })?;
-            let capture_input_frames = cycle.input_frames();
+            let capture_start = capture_input_frames;
+            capture_input_frames += cycle.input_frames();
             let capture_fifo_step = self
                 .capture_consumer
                 .peek_exact(&mut self.capture_input[..capture_input_frames])
                 .map_err(|error| {
                     mark_fault(&self.shared, map_peek(error, BridgeClockDomain::WaveCapture))
                 })?;
-            cycle.process(&self.capture_input[..capture_input_frames]).map_err(|error| {
-                mark_fault(
-                    &self.shared,
-                    BridgeError::Asrc { domain: BridgeClockDomain::WaveCapture, error },
-                )
-            })?;
+            cycle.process(&self.capture_input[capture_start..capture_input_frames]).map_err(
+                |error| {
+                    mark_fault(
+                        &self.shared,
+                        BridgeError::Asrc { domain: BridgeClockDomain::WaveCapture, error },
+                    )
+                },
+            )?;
 
-            for (frame, sample) in
-                self.capture_matched[..quantum_frames].iter().copied().enumerate()
-            {
+            if !missed || matched_start != 0 {
+                break capture_fifo_step;
+            }
+            matched_start = quantum_frames;
+        };
+
+        let mut control_update_applied = false;
+        let mut monitor_start = 0;
+        let engine_report = loop {
+            let capture_start = monitor_start / WAVE3_PLAYBACK_CHANNELS;
+            let matched = &self.capture_matched[capture_start..capture_start + quantum_frames];
+            for (frame, sample) in matched.iter().copied().enumerate() {
                 self.microphone_input[frame * 2] = sample;
                 self.microphone_input[frame * 2 + 1] = sample;
             }
@@ -1584,14 +1603,16 @@ impl GraphClockProcessor {
             for (index, (source, buffer)) in
                 self.software_sources.iter().zip(&self.software_input).enumerate()
             {
-                engine_inputs[index + 1] = InputBuffer::new(*source, &buffer[..sample_count]);
+                let samples = if missed { &self.silent_input } else { buffer };
+                engine_inputs[index + 1] = InputBuffer::new(*source, &samples[..sample_count]);
             }
+            let monitor = &mut self.monitor_output[monitor_start..monitor_start + sample_count];
             let mut engine_outputs = [
                 OutputBuffer::new(
                     EndpointId::Microphone,
                     &mut self.microphone_output[..sample_count],
                 ),
-                OutputBuffer::new(EndpointId::MonitorMix, &mut self.monitor_output[..sample_count]),
+                OutputBuffer::new(EndpointId::MonitorMix, monitor),
                 OutputBuffer::new(EndpointId::StreamMix, &mut self.stream_output[..sample_count]),
             ];
             let engine_report = self
@@ -1603,34 +1624,21 @@ impl GraphClockProcessor {
                 )
                 .map_err(|error| mark_fault(&self.shared, BridgeError::Engine(error)))?;
             validate_finite_output(&self.shared, &self.microphone_output[..sample_count])?;
-            validate_finite_output(&self.shared, &self.monitor_output[..sample_count])?;
+            validate_finite_output(&self.shared, monitor)?;
             validate_finite_output(&self.shared, &self.stream_output[..sample_count])?;
 
-            let playback_fifo_step = self
-                .playback_producer
-                .prepare_push(&self.monitor_output[..sample_count])
-                .map_err(|error| {
-                    mark_fault(&self.shared, map_push(error, BridgeClockDomain::WavePlayback))
-                })?;
-            let playback_fill = playback_fifo_step.fill_after_commit();
-            capture_fifo_step.commit();
-            playback_fifo_step.commit();
-            if let Some(step) = capture_observation_step {
-                step.commit();
-            }
-            if let Some(step) = estimator_step {
-                step.commit();
-            }
-            if let Some(step) = controller_step {
-                step.commit();
-            }
             control_update_applied |= engine_report.control_update_applied();
-            if missed {
-                missed = false;
-                continue;
+            if !missed {
+                break engine_report;
             }
-            break (engine_report, capture_input_frames, playback_fill, candidate_ratio.is_some());
+            missed = false;
+            monitor_start = sample_count;
         };
+        let playback_fifo_step =
+            self.playback_producer.prepare_push(&self.monitor_output[..playback_samples]).map_err(
+                |error| mark_fault(&self.shared, map_push(error, BridgeClockDomain::WavePlayback)),
+            )?;
+        let playback_fill = playback_fifo_step.fill_after_commit();
         let (graph_observation_step, observation_publication) =
             match self.graph_observation_publisher.prepare_publish(observation) {
                 Ok(step) => (Some(step), ObservationPublication::Published),
@@ -1644,7 +1652,7 @@ impl GraphClockProcessor {
                 outputs.microphone_right,
             );
             deinterleave(
-                &self.monitor_output[..sample_count],
+                &self.monitor_output[monitor_start..playback_samples],
                 outputs.monitor_left,
                 outputs.monitor_right,
             );
@@ -1657,12 +1665,23 @@ impl GraphClockProcessor {
             clear_graph_outputs(&mut outputs);
         }
 
+        capture_fifo_step.commit();
+        playback_fifo_step.commit();
+        if let Some(step) = capture_observation_step {
+            step.commit();
+        }
         if let Some(step) = graph_observation_step {
             step.commit();
         }
+        if let Some(step) = estimator_step {
+            step.commit();
+        }
+        if let Some(controller_step) = controller_step {
+            controller_step.commit();
+        }
         self.last_observation = Some(clock);
         self.fixed_quantum = Some(quantum_frames);
-        self.finish_boundary(state, quantum_frames, playback_fill, measured);
+        self.finish_boundary(state, quantum_frames, playback_fill, candidate_ratio.is_some());
         let _ = self.meter_publisher.try_publish(engine_report.meters());
         Ok(GraphProcessReport {
             start_frame: graph_start_frame,
