@@ -1510,16 +1510,22 @@ impl Daemon {
             }
         }
         if let Some(observation) = observation {
-            self.audio_invocations = observation.invocations;
-            let mut snapshot = self.snapshot().clone();
-            snapshot.audio = librewave_core::AudioSnapshot {
-                pipewire: crate::service_state(observation.services.pipewire),
-                wireplumber: crate::service_state(observation.services.wireplumber),
-            };
-            ignore_reconciliation_event(
-                self.state.replace(snapshot, librewave_core::Origin::Recovery),
-            );
+            self.record_services(observation);
         }
+    }
+
+    fn record_services(&mut self, observation: librewave_platform_linux::HostServiceObservation) {
+        self.audio_invocations = observation.invocations;
+        let audio = librewave_core::AudioSnapshot {
+            pipewire: crate::service_state(observation.services.pipewire),
+            wireplumber: crate::service_state(observation.services.wireplumber),
+        };
+        if self.snapshot().audio == audio {
+            return;
+        }
+        let mut snapshot = self.snapshot().clone();
+        snapshot.audio = audio;
+        ignore_reconciliation_event(self.state.replace(snapshot, librewave_core::Origin::Recovery));
     }
 }
 
