@@ -1,7 +1,8 @@
 mod meters;
 
 use librewave_core::{
-    AdmissionError, MixerInactiveReason, MixerProfile, MixerRuntimeState, ServiceState,
+    AdmissionError, MixerInactiveReason, MixerProfile, MixerRuntimeState, ServiceFailureReason,
+    ServiceState,
 };
 use librewave_engine::ClockAttemptEpoch;
 use librewave_platform_linux::audio_host::{
@@ -286,7 +287,14 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             let same_candidate = candidate == Some(&attempt.candidate);
             let ready = attempt.lifecycle.state() == LifecycleState::Ready;
             let same_invocation = !services_restarted(self.invocations.as_ref(), invocations);
-            let progress = if ready && same_candidate && services_ready && same_invocation {
+            let can_continue = [pipewire, wireplumber].iter().all(|state| {
+                matches!(
+                    state,
+                    ServiceState::Available
+                        | ServiceState::Unavailable { reason: ServiceFailureReason::ProbeFailed }
+                )
+            });
+            let progress = if ready && same_candidate && can_continue && same_invocation {
                 attempt.host.poll()
             } else {
                 Err(LinuxAudioError::AudioAttempt {
@@ -320,6 +328,8 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                     self.invocations = None;
                     self.retry_at = now + RETRY_INTERVAL;
                 }
+            } else {
+                return;
             }
         }
         if !services_ready {
