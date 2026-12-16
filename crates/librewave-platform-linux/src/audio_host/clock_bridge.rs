@@ -1,6 +1,6 @@
 use super::pcm::{
     PackedS24Error, WAVE3_CAPTURE_CHANNELS, WAVE3_PLAYBACK_CHANNELS, Wave3PhysicalIoConfig,
-    decode_s24_3le, encode_s24_3le, packed_frame_count,
+    decode_s24_3le, encode_s24_3le, first_non_finite, packed_frame_count,
 };
 #[cfg(test)]
 use librewave_core::SYSTEM_SOURCE_ID;
@@ -1639,9 +1639,9 @@ impl GraphClockProcessor {
                     &mut engine_outputs,
                 )
                 .map_err(|error| mark_fault(&self.shared, BridgeError::Engine(error)))?;
-            validate_finite_output(&self.shared, &self.microphone_output[..sample_count])?;
-            validate_finite_output(&self.shared, monitor)?;
-            validate_finite_output(&self.shared, &self.stream_output[..sample_count])?;
+            validate_graph_samples(&self.shared, &self.microphone_output[..sample_count])?;
+            validate_graph_samples(&self.shared, monitor)?;
+            validate_graph_samples(&self.shared, &self.stream_output[..sample_count])?;
 
             control_update_applied |= engine_report.control_update_applied();
             if !missed {
@@ -1780,29 +1780,12 @@ fn prepare_system_input(
             BridgeError::SystemLength { expected: frames, left: left.len(), right: right.len() },
         );
     }
-    for index in 0..frames {
-        if !left[index].is_finite() {
-            return fault(
-                shared,
-                BridgeError::NonFinite {
-                    domain: BridgeClockDomain::PipeWireGraph,
-                    sample_index: index * 2,
-                },
-            );
-        }
-        if !right[index].is_finite() {
-            return fault(
-                shared,
-                BridgeError::NonFinite {
-                    domain: BridgeClockDomain::PipeWireGraph,
-                    sample_index: index * 2 + 1,
-                },
-            );
-        }
-        interleaved[index * 2] = left[index];
-        interleaved[index * 2 + 1] = right[index];
+    for (frame, (&l, &r)) in
+        interleaved.as_chunks_mut::<2>().0.iter_mut().zip(left.iter().zip(right))
+    {
+        *frame = [l, r];
     }
-    Ok(())
+    validate_graph_samples(shared, interleaved)
 }
 
 fn validate_output_lengths(
@@ -1824,8 +1807,8 @@ fn validate_output_lengths(
     Ok(())
 }
 
-fn validate_finite_output(shared: &SharedAttempt, samples: &[f32]) -> Result<(), BridgeError> {
-    if let Some(sample_index) = samples.iter().position(|sample| !sample.is_finite()) {
+fn validate_graph_samples(shared: &SharedAttempt, samples: &[f32]) -> Result<(), BridgeError> {
+    if let Some(sample_index) = first_non_finite(samples) {
         return fault(
             shared,
             BridgeError::NonFinite { domain: BridgeClockDomain::PipeWireGraph, sample_index },

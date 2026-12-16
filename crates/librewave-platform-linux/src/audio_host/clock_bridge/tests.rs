@@ -1539,25 +1539,36 @@ fn mono_capture_duplication_and_packed_playback_are_deterministic() {
 
 #[test]
 fn connected_system_requires_complete_finite_graph_buffers() {
-    let mut parts = simulation_parts();
-    let mut positions = activate(&mut parts);
-    publish_capture(&mut parts, &mut positions, SIMULATION_PLAYBACK_PERIOD, 0.25);
-    let mut left = [0.0; SIMULATION_PLAYBACK_PERIOD];
-    let right = [0.0; SIMULATION_PLAYBACK_PERIOD];
-    left[17] = f32::NAN;
-    let mut output = OutputStorage::new();
-    assert!(matches!(
-        parts.graph.process(
-            graph_observation(positions.graph, positions.graph_time, SIMULATION_PLAYBACK_PERIOD),
-            &[GraphInput {
-                source: SYSTEM_SOURCE_ID,
-                signal: GraphInputSignal::connected(&left, &right)
-            }],
-            output.buffers(SIMULATION_PLAYBACK_PERIOD),
-        ),
-        Err(BridgeError::NonFinite { domain: BridgeClockDomain::PipeWireGraph, sample_index: 34 })
-    ));
-    assert_eq!(parts.control.state(), BridgeState::Faulted);
+    for (left_sample, right_sample, expected) in [(f32::NAN, 0.0, 34), (0.0, f32::INFINITY, 35)] {
+        let mut parts = simulation_parts();
+        let mut positions = activate(&mut parts);
+        publish_capture(&mut parts, &mut positions, SIMULATION_PLAYBACK_PERIOD, 0.25);
+        let mut left = [0.0; SIMULATION_PLAYBACK_PERIOD];
+        let mut right = [0.0; SIMULATION_PLAYBACK_PERIOD];
+        left[17] = left_sample;
+        right[17] = right_sample;
+        left[18] = f32::NEG_INFINITY;
+        let mut output = OutputStorage::new();
+        assert_eq!(
+            parts.graph.process(
+                graph_observation(
+                    positions.graph,
+                    positions.graph_time,
+                    SIMULATION_PLAYBACK_PERIOD
+                ),
+                &[GraphInput {
+                    source: SYSTEM_SOURCE_ID,
+                    signal: GraphInputSignal::connected(&left, &right)
+                }],
+                output.buffers(SIMULATION_PLAYBACK_PERIOD),
+            ),
+            Err(BridgeError::NonFinite {
+                domain: BridgeClockDomain::PipeWireGraph,
+                sample_index: expected
+            })
+        );
+        assert_eq!(parts.control.state(), BridgeState::Faulted);
+    }
 }
 
 #[test]
