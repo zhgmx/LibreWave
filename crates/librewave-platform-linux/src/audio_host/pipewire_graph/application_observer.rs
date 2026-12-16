@@ -31,8 +31,13 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     }
 
     pub(super) fn observe_applications(&mut self) {
-        self.application_nodes
-            .retain(|id, _| self.inner.registry_state.borrow().objects.contains_key(id));
+        let removed = std::mem::take(&mut self.inner.registry_state.borrow_mut().removed_bindings);
+        for id in removed {
+            self.application_nodes.remove(&id);
+            self.application_clients.remove(&id);
+            self.default_metadata.take_if(|binding| binding.id == id);
+            self.settings_metadata.take_if(|binding| binding.id == id);
+        }
         let objects: Vec<_> = self
             .inner
             .registry_state
@@ -87,8 +92,6 @@ impl<P: GraphProcessor> ActiveGraph<P> {
     }
 
     fn observe_stream_clients(&mut self) {
-        self.application_clients
-            .retain(|id, _| self.inner.registry_state.borrow().objects.contains_key(id));
         let clients: Vec<u32> = {
             let state = self.inner.registry_state.borrow();
             let mut clients: Vec<u32> = self
