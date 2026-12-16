@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const PIPEWIRE_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_REGISTRY_ROUNDTRIPS: usize = 4;
 const PIPEWIRE_ITERATION: Duration = Duration::from_millis(50);
 const API_ALSA_CARD: &str = "api.alsa.card";
 const API_ALSA_PATH: &str = "api.alsa.path";
@@ -119,14 +120,18 @@ impl PipeWireFacade for RealPipeWireFacade {
         let [card] = candidate.alsa_cards.as_slice() else {
             return Err(LinuxAudioError::AmbiguousAlsaCard);
         };
-        self.client = None;
-        self.client = Some(PipeWireClient::connect()?);
-        let exposed = self
-            .client
-            .as_ref()
-            .ok_or_else(|| LinuxAudioError::PipeWire("connection disappeared".to_owned()))?
-            .physical_object_visible(card.number)?;
-        if exposed { Err(LinuxAudioError::PhysicalNodeExposed) } else { Ok(()) }
+        let client = match self.client.as_ref() {
+            Some(client) => client,
+            None => self.client.insert(PipeWireClient::connect()?),
+        };
+        match client.physical_object_visible(card.number) {
+            Ok(true) => Err(LinuxAudioError::PhysicalNodeExposed),
+            Ok(false) => Ok(()),
+            Err(error) => {
+                self.client = None;
+                Err(error)
+            }
+        }
     }
 
     fn disconnect(&mut self) -> Result<(), LinuxAudioError> {
@@ -139,10 +144,65 @@ impl PipeWireFacade for RealPipeWireFacade {
     }
 }
 
+enum Binding {
+    Device { _listener: pw::device::DeviceListener, _device: pw::device::Device },
+    Node { _listener: pw::node::NodeListener, _node: pw::node::Node },
+}
+
+struct PhysicalObject {
+    global: pw::registry::GlobalObject<pw::properties::PropertiesBox>,
+    binding: Option<Binding>,
+    snapshot: Rc<RefCell<Option<PhysicalObjectSnapshot>>>,
+}
+
+impl PhysicalObject {
+    fn bind(&mut self, registry: &pw::registry::Registry) -> Result<(), LinuxAudioError> {
+        let snapshot = Rc::clone(&self.snapshot);
+        self.binding = Some(match self.global.type_ {
+            ObjectType::Device => {
+                let device = registry
+                    .bind::<pw::device::Device, _>(&self.global)
+                    .map_err(|error| LinuxAudioError::PipeWire(error.to_string()))?;
+                let listener = device
+                    .add_listener_local()
+                    .info(move |info| {
+                        if let Some(properties) = info.props() {
+                            snapshot.replace(Some(PhysicalObjectSnapshot::from_properties(
+                                PhysicalObjectKind::Device,
+                                properties,
+                            )));
+                        }
+                    })
+                    .register();
+                Binding::Device { _listener: listener, _device: device }
+            }
+            ObjectType::Node => {
+                let node = registry
+                    .bind::<pw::node::Node, _>(&self.global)
+                    .map_err(|error| LinuxAudioError::PipeWire(error.to_string()))?;
+                let listener = node
+                    .add_listener_local()
+                    .info(move |info| {
+                        if let Some(properties) = info.props() {
+                            snapshot.replace(Some(PhysicalObjectSnapshot::from_properties(
+                                PhysicalObjectKind::Node,
+                                properties,
+                            )));
+                        }
+                    })
+                    .register();
+                Binding::Node { _listener: listener, _node: node }
+            }
+            _ => unreachable!("only devices and nodes are tracked"),
+        });
+        Ok(())
+    }
+}
+
 struct PipeWireClient {
     _registry_listener: pw::registry::Listener,
     registry: pw::registry::RegistryRc,
-    objects: Rc<RefCell<HashMap<u32, pw::registry::GlobalObject<pw::properties::PropertiesBox>>>>,
+    objects: Rc<RefCell<HashMap<u32, PhysicalObject>>>,
     core: pw::core::CoreRc,
     _context: pw::context::ContextRc,
     main_loop: pw::main_loop::MainLoopRc,
@@ -173,7 +233,14 @@ impl PipeWireClient {
             .add_listener_local()
             .global(move |global| {
                 if matches!(global.type_, ObjectType::Device | ObjectType::Node) {
-                    observed.borrow_mut().insert(global.id, global.to_owned());
+                    observed.borrow_mut().insert(
+                        global.id,
+                        PhysicalObject {
+                            global: global.to_owned(),
+                            binding: None,
+                            snapshot: Rc::default(),
+                        },
+                    );
                 }
             })
             .global_remove(move |id| {
@@ -191,73 +258,33 @@ impl PipeWireClient {
     }
 
     fn physical_object_visible(&self, expected_card: u32) -> Result<bool, LinuxAudioError> {
-        self.roundtrip()?;
-        let observed = Rc::new(RefCell::new(HashMap::<u32, PhysicalObjectSnapshot>::new()));
-        let mut devices = Vec::new();
-        let mut device_listeners = Vec::new();
-        let mut nodes = Vec::new();
-        let mut node_listeners = Vec::new();
-        for object in self.objects.borrow().values() {
-            match object.type_ {
-                ObjectType::Device => {
-                    let device = self
-                        .registry
-                        .bind::<pw::device::Device, _>(object)
-                        .map_err(|error| LinuxAudioError::PipeWire(error.to_string()))?;
-                    let snapshots = Rc::clone(&observed);
-                    let listener = device
-                        .add_listener_local()
-                        .info(move |info| {
-                            if let Some(properties) = info.props() {
-                                snapshots.borrow_mut().insert(
-                                    info.id(),
-                                    PhysicalObjectSnapshot::from_properties(
-                                        PhysicalObjectKind::Device,
-                                        properties,
-                                    ),
-                                );
-                            }
-                        })
-                        .register();
-                    devices.push(device);
-                    device_listeners.push(listener);
+        let deadline = Instant::now() + PIPEWIRE_ROUNDTRIP_TIMEOUT;
+        for _ in 0..MAX_REGISTRY_ROUNDTRIPS {
+            let mut complete = self.roundtrip(deadline)?;
+            for object in self.objects.borrow_mut().values_mut() {
+                if object.binding.is_none() {
+                    object.bind(&self.registry)?;
+                    complete = false;
+                } else if let Some(snapshot) = object.snapshot.borrow().as_ref() {
+                    if snapshot.matches(expected_card) {
+                        return Ok(true);
+                    }
+                } else {
+                    return Err(LinuxAudioError::PipeWire(
+                        "missing device or node properties".to_owned(),
+                    ));
                 }
-                ObjectType::Node => {
-                    let node = self
-                        .registry
-                        .bind::<pw::node::Node, _>(object)
-                        .map_err(|error| LinuxAudioError::PipeWire(error.to_string()))?;
-                    let snapshots = Rc::clone(&observed);
-                    let listener = node
-                        .add_listener_local()
-                        .info(move |info| {
-                            if let Some(properties) = info.props() {
-                                snapshots.borrow_mut().insert(
-                                    info.id(),
-                                    PhysicalObjectSnapshot::from_properties(
-                                        PhysicalObjectKind::Node,
-                                        properties,
-                                    ),
-                                );
-                            }
-                        })
-                        .register();
-                    nodes.push(node);
-                    node_listeners.push(listener);
-                }
-                _ => {}
+            }
+            if complete {
+                return Ok(false);
             }
         }
-        self.roundtrip()?;
-        let exposed = observed.borrow().values().any(|object| object.matches(expected_card));
-        drop(node_listeners);
-        drop(device_listeners);
-        drop(nodes);
-        drop(devices);
-        Ok(exposed)
+        Err(LinuxAudioError::PipeWire("device registry did not settle".to_owned()))
     }
 
-    fn roundtrip(&self) -> Result<(), LinuxAudioError> {
+    fn roundtrip(&self, deadline: Instant) -> Result<bool, LinuxAudioError> {
+        let missing = Rc::new(Cell::new(false));
+        let missing_callback = Rc::clone(&missing);
         let done = Rc::new(Cell::new(false));
         let done_callback = Rc::clone(&done);
         let fatal_error = Rc::new(RefCell::new(None));
@@ -273,11 +300,14 @@ impl PipeWireClient {
                 }
             })
             .error(move |_id, _sequence, result, message| {
-                *error_callback.borrow_mut() = Some(format!("{message} ({result})"));
+                if result == -libc::ENOENT {
+                    missing_callback.set(true);
+                } else {
+                    *error_callback.borrow_mut() = Some(format!("{message} ({result})"));
+                }
             })
             .register();
 
-        let deadline = Instant::now() + PIPEWIRE_ROUNDTRIP_TIMEOUT;
         while !done.get() && fatal_error.borrow().is_none() && Instant::now() < deadline {
             self.main_loop.loop_().iterate(Timeout::Finite(PIPEWIRE_ITERATION));
         }
@@ -288,6 +318,6 @@ impl PipeWireClient {
         if !done.get() {
             return Err(LinuxAudioError::PipeWire("registry roundtrip timed out".to_owned()));
         }
-        Ok(())
+        Ok(!missing.get())
     }
 }
