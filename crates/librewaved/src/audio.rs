@@ -314,14 +314,12 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             let same_candidate =
                 candidate.is_some_and(|current| attempt.matches_audio_device(current));
             let ready = attempt.lifecycle.state() == LifecycleState::Ready;
-            let can_continue = [pipewire, wireplumber].iter().all(|state| {
-                matches!(
-                    state,
-                    ServiceState::Available
-                        | ServiceState::Unavailable { reason: ServiceFailureReason::ProbeFailed }
-                )
-            });
-            let progress = if ready && same_candidate && can_continue && !restarted {
+            let wireplumber_may_be_running = matches!(
+                wireplumber,
+                ServiceState::Available
+                    | ServiceState::Unavailable { reason: ServiceFailureReason::ProbeFailed }
+            );
+            let progress = if ready && same_candidate && wireplumber_may_be_running && !restarted {
                 attempt.host.poll()
             } else {
                 Err(LinuxAudioError::AudioAttempt {
