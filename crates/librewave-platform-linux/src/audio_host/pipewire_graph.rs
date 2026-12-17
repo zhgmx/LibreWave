@@ -849,6 +849,9 @@ fn create_adapter(
     if matches!(port_mode, AdapterPortMode::SelfConfigured) {
         properties.insert("adapter.auto-port-config", "{ mode = dsp monitor = true }");
     }
+    if matches!(plan.endpoint, librewave_core::EndpointId::Input { .. }) {
+        properties.insert("node.async", "true");
+    }
     if driver {
         properties.insert(*pw::keys::PRIORITY_DRIVER, "200001");
         properties.insert("node.force-quantum", quantum.get().to_string());
@@ -1535,6 +1538,53 @@ mod tests {
             child: Child,
             root: PathBuf,
             prior_environment: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; pauses a private player"]
+        fn private_stalled_player_leaves_the_mixer_running() {
+            use librewave_core::{EndpointId, SourceId};
+            use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            require_program("pw-loopback");
+            let server = PrivatePipeWire::start(128, 79);
+            let _policy = server.start_wireplumber();
+            let source = SourceId::new(3);
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            endpoints.push(EndpointId::Input { source });
+            let mut graph = application_graph(&endpoint_plans(&endpoints).expect("input plans"));
+            let player = TestChild(
+                server
+                    .command("pw-loopback")
+                    .args([
+                        "--capture-props",
+                        "node.autoconnect=false node.always-process=true",
+                        "--playback",
+                        "librewave.input.3",
+                        "--playback-props",
+                        "application.id=org.librewave.TestPlayer application.name=TestPlayer",
+                    ])
+                    .spawn()
+                    .expect("start private loopback"),
+            );
+            wait_application(&mut graph, Some(source));
+            run_cycles(&mut graph, 16);
+            let pid = Pid::from_child(&player.0);
+            kill_process(pid, Signal::STOP).expect("pause the private player");
+            let status = waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            )
+            .expect("wait for player")
+            .expect("stop status");
+            assert!(status.stopped());
+            run_cycles(&mut graph, 64);
+            assert!(!graph.diagnostics().failed);
+            kill_process(pid, Signal::CONT).expect("resume the private player");
+            run_cycles(&mut graph, 16);
+            assert!(!graph.diagnostics().failed);
+            wait_application(&mut graph, Some(source));
+            graph.teardown().expect("remove test graph");
         }
 
         #[test]
