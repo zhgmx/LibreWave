@@ -104,12 +104,15 @@ fn apply_with(
     if hash::bytes(&converted) != backup.converted_sha256 || backup.mode & !0o755 != 0 {
         return Err(io::Error::other("profile conversion backup is inconsistent"));
     }
-    let target = if rollback { &backup.original } else { &converted };
-    if current == *target && current_mode == backup.mode {
+    let original = (&backup.original, backup.mode);
+    let private_conversion = (&converted, 0o600);
+    let legacy_conversion = (&converted, backup.mode);
+    let present = (&current, current_mode);
+    let (target, target_mode) = if rollback { original } else { private_conversion };
+    if present == (target, target_mode) {
         return Ok(());
     }
-    let expected = if rollback { &converted } else { &backup.original };
-    if current != *expected || current_mode != backup.mode {
+    if ![original, private_conversion, legacy_conversion].contains(&present) {
         return Err(io::Error::other(
             "profile changed since conversion backup; preserve it before retrying",
         ));
@@ -118,8 +121,8 @@ fn apply_with(
     if read_regular(&profile)? != (current, current_mode) {
         return Err(io::Error::other("profile changed during conversion"));
     }
-    fs_ops::atomic_write(&profile, target, backup.mode)?;
-    if read_regular(&profile)? != (target.clone(), backup.mode) {
+    fs_ops::atomic_write(&profile, target, target_mode)?;
+    if read_regular(&profile)? != (target.clone(), target_mode) {
         return Err(io::Error::other("profile conversion verification failed; backup retained"));
     }
     Ok(())
@@ -195,7 +198,7 @@ mod tests {
         apply(&paths, false).expect("repeat conversion");
         let path = paths.profiles().join("mixer-state.json");
         let (converted, mode) = read_regular(&path).expect("read");
-        assert_eq!(mode, 0o640);
+        assert_eq!(mode, 0o600);
         let mut current: serde_json::Value = serde_json::from_slice(&converted).expect("current");
         assert_eq!(current["next_source_id"], 3);
         assert_eq!(current["assignments"], serde_json::json!([]));
@@ -207,6 +210,27 @@ mod tests {
         apply(&paths, true).expect("repeat rollback");
         assert_eq!(read_regular(&path).expect("read"), (original, 0o640));
         assert!(paths.state_root.join("mixer-schema-2-backup.json").is_file());
+    }
+
+    #[test]
+    fn conversions_that_kept_the_legacy_mode_can_be_repaired_or_rolled_back() {
+        let fixture = Fixture::new();
+        let (paths, original) = prepare(&fixture);
+        let path = paths.profiles().join("mixer-state.json");
+        apply(&paths, false).expect("convert");
+        let converted = fs::read(&path).expect("converted profile");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("local edit");
+        assert!(apply(&paths, false).is_err());
+        assert!(apply(&paths, true).is_err());
+        assert_eq!(read_regular(&path).expect("preserved"), (converted.clone(), 0o644));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("legacy conversion");
+        apply(&paths, false).expect("repair");
+        assert_eq!(read_regular(&path).expect("private profile"), (converted, 0o600));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("legacy conversion");
+        apply(&paths, true).expect("legacy rollback");
+        assert_eq!(read_regular(&path).expect("restored"), (original, 0o640));
     }
 
     #[test]
