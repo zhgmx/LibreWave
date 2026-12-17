@@ -18,6 +18,7 @@ struct Host {
     partial_selection: bool,
     reason: Option<MixerInactiveReason>,
     recovery_reads: usize,
+    devices: Vec<librewave_core::DeviceSnapshot>,
     events: Vec<String>,
     clock: Instant,
     stale_nodes: bool,
@@ -51,6 +52,7 @@ impl Host {
             partial_selection: false,
             reason: None,
             recovery_reads: 0,
+            devices: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -137,6 +139,7 @@ impl RuntimeHost for Host {
         };
         match command {
             Command::GetMixer => Ok(Response::Mixer { mixer }),
+            Command::ListDevices => Ok(Response::Devices { devices: self.devices.clone() }),
             Command::GetAudioEndpoints => Ok(Response::AudioEndpoints {
                 names: if self.audio || self.stale_nodes {
                     vec![
@@ -542,6 +545,71 @@ fn deadlines_restore_failed_start_and_preserve_policy_when_nodes_remain() {
     stop(&paths, &mut host).unwrap();
     restored(&paths, &fragment, &host);
 }
+#[test]
+fn reopening_without_the_microphone_keeps_the_supervised_session_until_stop() {
+    let (_fixture, paths, fragment) = fixture();
+    let mut host = Host::new();
+    start(&paths, Some(&fragment), &mut host).unwrap();
+    let owned = [record_path(&paths), paths.wireplumber(), backup_path(&paths)];
+    let saved = owned.each_ref().map(|path| fs::read(path).unwrap());
+    let defaults = host.defaults.clone();
+    host.audio = false;
+    host.reason = Some(MixerInactiveReason::NoSingleDevice);
+    host.access_fails = true;
+    host.events.clear();
+
+    assert_eq!(start(&paths, None, &mut host).unwrap(), StartOutcome::WaitingForDevice);
+    assert!(host.active);
+    assert_eq!(host.defaults, defaults);
+    assert_eq!(owned.each_ref().map(|path| fs::read(path).unwrap()), saved);
+    assert!(!fragment.exists());
+    assert!(!host.events.iter().any(|e| e.starts_with("service ") || e == "request StopAudio"));
+    stop(&paths, &mut host).unwrap();
+    restored(&paths, &fragment, &host);
+}
+
+#[test]
+fn resuming_waits_for_the_running_supervisor_before_requesting_audio_again() {
+    let (_fixture, paths, fragment) = fixture();
+    let mut host = Host::new();
+    start(&paths, Some(&fragment), &mut host).unwrap();
+    host.audio = false;
+    host.reason = Some(MixerInactiveReason::HostServicesUnavailable);
+    host.recovery_reads = 4;
+    host.events.clear();
+    assert_eq!(start(&paths, None, &mut host).unwrap(), StartOutcome::Ready);
+    assert!(host.audio);
+    assert!(
+        !host.events.iter().any(|e| e == "request StartAudio" || e == "request CheckAudioAccess")
+    );
+    stop(&paths, &mut host).unwrap();
+    restored(&paths, &fragment, &host);
+}
+
+#[test]
+fn two_microphones_do_not_look_like_an_unplugged_microphone_on_resume() {
+    use librewave_core::{
+        DeviceAdmissionSnapshot, DeviceConnection, DeviceId, DeviceModel, DeviceSnapshot,
+    };
+    let (_fixture, paths, fragment) = fixture();
+    let mut host = Host::new();
+    start(&paths, Some(&fragment), &mut host).unwrap();
+    host.audio = false;
+    host.reason = Some(MixerInactiveReason::NoSingleDevice);
+    host.devices = [1, 2]
+        .map(|id| DeviceSnapshot {
+            id: DeviceId(id),
+            model: DeviceModel::Wave3,
+            connection: DeviceConnection::Connected,
+            audio_cards: Vec::new(),
+            admission: DeviceAdmissionSnapshot::not_inspected(),
+        })
+        .into();
+    host.access_fails = true;
+    assert!(start(&paths, None, &mut host).is_err());
+    restored(&paths, &fragment, &host);
+}
+
 #[test]
 fn a_failed_repeated_start_restores_the_original_takeover() {
     let (_fixture, paths, fragment) = fixture();

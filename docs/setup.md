@@ -89,6 +89,8 @@ If you already manage USB permissions, add `--device-access existing` to skip th
 
 Open LibreWave or run `librewavectl start`. This restarts WirePlumber, hides the raw Wave:3 card and sets the default output to `librewave.system` and input to `librewave.microphone`.
 
+If you reopen LibreWave or log back in while the Wave:3 is unplugged, an existing mixer session waits for it to reconnect. Audio stays inactive until the daemon verifies the microphone. Starting a new session still requires one connected Wave:3.
+
 Run `librewavectl stop` to release the device and restore your previous defaults. Defaults you changed yourself stay in place.
 
 ## Troubleshooting

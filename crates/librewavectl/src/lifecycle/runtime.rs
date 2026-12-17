@@ -140,7 +140,7 @@ pub(super) fn run(arguments: &[String], output: &mut impl Write) -> io::Result<i
     {
         writeln!(
             output,
-            "Usage: librewavectl start [--suspend-config <PATH>]\n       librewavectl stop\n\nStart requires a current installation, exact USB access, PipeWire, and WirePlumber.\nThe selected user fragment is backed up and restored on stop or failure.\nService enablement and hardware controls are not changed."
+            "Usage: librewavectl start [--suspend-config <PATH>]\n       librewavectl stop\n\nStarting a new session requires a current installation, exact USB access, PipeWire, and WirePlumber. An existing session can wait for the Wave:3 to reconnect.\nThe selected user fragment is backed up and restored on stop or failure.\nService enablement and hardware controls are not changed."
         )?;
         return Ok(0);
     }
@@ -154,8 +154,13 @@ pub(super) fn run(arguments: &[String], output: &mut impl Write) -> io::Result<i
     match arguments.get(1).map(String::as_str) {
         Some("start") => {
             let suspended = parse_start(&arguments[2..])?;
-            start(&paths, suspended.as_deref(), &mut host)?;
-            writeln!(output, "Audio is ready. LibreWave owns the Wave:3 audio graph.")?;
+            let message = match start(&paths, suspended.as_deref(), &mut host)? {
+                StartOutcome::Ready => "Audio is ready. LibreWave owns the Wave:3 audio graph.",
+                StartOutcome::WaitingForDevice => {
+                    "LibreWave is waiting for the Wave:3 to reconnect. Audio is inactive."
+                }
+            };
+            writeln!(output, "{message}")?;
         }
         Some("stop") if arguments.len() == 2 => {
             stop(&paths, &mut host)?;
@@ -193,11 +198,17 @@ fn parse_start(arguments: &[String]) -> io::Result<Option<PathBuf>> {
     Ok(suspended)
 }
 
-pub(super) fn start(
+#[derive(Debug, Eq, PartialEq)]
+enum StartOutcome {
+    Ready,
+    WaitingForDevice,
+}
+
+fn start(
     paths: &InstallPaths,
     suspended: Option<&Path>,
     host: &mut impl RuntimeHost,
-) -> io::Result<()> {
+) -> io::Result<StartOutcome> {
     let _lock = lock(paths)?;
     let manifest = installation(paths)?;
     let previous = read_record(paths, &manifest)?;
@@ -215,22 +226,7 @@ pub(super) fn start(
         }
         if record.phase == Phase::Running {
             verify_taken_files(paths, &record)?;
-            let result = (|| {
-                ensure_service(host, &manifest)?;
-                let Response::Mixer { mixer } = host.request(Command::GetMixer)? else {
-                    return Err(unexpected());
-                };
-                if mixer.runtime == MixerRuntimeState::Active {
-                    return Ok(());
-                }
-                request_kind(host, Command::CheckAudioAccess, |reply| {
-                    matches!(reply, Response::AudioAccessChecked)
-                })?;
-                request_kind(host, Command::StartAudio, |reply| {
-                    matches!(reply, Response::AudioStarting { .. })
-                })?;
-                wait_ready(host)
-            })();
+            let result = resume(host, &manifest);
             return rollback_start(paths, &manifest, record, host, result);
         }
         stop_inner(paths, &manifest, record, host)?;
@@ -284,8 +280,48 @@ pub(super) fn start(
         policy_pending: false,
     };
     save_record(paths, &record)?;
-    let result = begin(paths, &manifest, &mut record, host);
+    let result = begin(paths, &manifest, &mut record, host).map(|()| StartOutcome::Ready);
     rollback_start(paths, &manifest, record, host, result)
+}
+
+fn resume(host: &mut impl RuntimeHost, manifest: &Manifest) -> io::Result<StartOutcome> {
+    ensure_service(host, manifest)?;
+    let state = wait_for(
+        host,
+        |host| {
+            let Response::Mixer { mixer } = host.request(Command::GetMixer)? else {
+                return Err(unexpected());
+            };
+            match mixer.runtime {
+                MixerRuntimeState::Inactive {
+                    reason:
+                        MixerInactiveReason::Starting | MixerInactiveReason::HostServicesUnavailable,
+                } => Ok(None),
+                runtime => Ok(Some(runtime)),
+            }
+        },
+        "the installed mixer did not finish its initial service checks",
+    )?;
+    match state {
+        MixerRuntimeState::Active => return Ok(StartOutcome::Ready),
+        MixerRuntimeState::Inactive { reason: MixerInactiveReason::NoSingleDevice } => {
+            let Response::Devices { devices } = host.request(Command::ListDevices)? else {
+                return Err(unexpected());
+            };
+            if devices.is_empty() {
+                return Ok(StartOutcome::WaitingForDevice);
+            }
+        }
+        MixerRuntimeState::Inactive { .. } => {}
+    }
+    request_kind(host, Command::CheckAudioAccess, |reply| {
+        matches!(reply, Response::AudioAccessChecked)
+    })?;
+    request_kind(host, Command::StartAudio, |reply| {
+        matches!(reply, Response::AudioStarting { .. })
+    })?;
+    wait_ready(host)?;
+    Ok(StartOutcome::Ready)
 }
 
 fn rollback_start(
@@ -293,20 +329,17 @@ fn rollback_start(
     manifest: &Manifest,
     record: RuntimeManifest,
     host: &mut impl RuntimeHost,
-    result: io::Result<()>,
-) -> io::Result<()> {
-    if let Err(error) = result {
-        return match stop_inner(paths, manifest, record, host) {
-            Ok(()) => Err(io::Error::new(
-                error.kind(),
-                format!("start failed: {error}; prior desktop ownership was restored"),
-            )),
-            Err(cleanup) => Err(io::Error::other(format!(
-                "start failed: {error}; restoration is pending: {cleanup}; retain the ownership files and retry `librewavectl stop`"
-            ))),
-        };
-    }
-    Ok(())
+    result: io::Result<StartOutcome>,
+) -> io::Result<StartOutcome> {
+    result.map_err(|error| match stop_inner(paths, manifest, record, host) {
+        Ok(()) => io::Error::new(
+            error.kind(),
+            format!("start failed: {error}; prior desktop ownership was restored"),
+        ),
+        Err(cleanup) => io::Error::other(format!(
+            "start failed: {error}; restoration is pending: {cleanup}; retain the ownership files and retry `librewavectl stop`"
+        )),
+    })
 }
 
 fn begin(
@@ -608,10 +641,18 @@ fn wait(
     mut check: impl FnMut(&mut dyn RuntimeHost) -> io::Result<bool>,
     message: &str,
 ) -> io::Result<()> {
+    wait_for(host, |host| Ok(check(host)?.then_some(())), message)
+}
+
+fn wait_for<T>(
+    host: &mut impl RuntimeHost,
+    mut check: impl FnMut(&mut dyn RuntimeHost) -> io::Result<Option<T>>,
+    message: &str,
+) -> io::Result<T> {
     let deadline = host.now() + Duration::from_secs(20);
     loop {
-        if check(host)? {
-            return Ok(());
+        if let Some(value) = check(host)? {
+            return Ok(value);
         }
         if host.now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, message));
