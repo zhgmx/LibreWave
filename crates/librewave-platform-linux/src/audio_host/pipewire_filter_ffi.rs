@@ -306,9 +306,7 @@ impl CycleValidator {
                 if timing == previous {
                     return Ok(Cycle::Duplicate);
                 }
-                if expected.checked_add(quantum) != Some(timing.position)
-                    || !processor.can_bridge_gap(timing)
-                {
+                if timing.position < expected || !processor.can_bridge_gap(timing) {
                     return Err((ProcessFault::PositionDiscontinuity, expected));
                 }
             }
@@ -1924,7 +1922,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_active_bridge_can_span_one_matching_driver_period() {
+    fn only_an_active_bridge_can_span_a_bounded_driver_gap() {
         use crate::audio_host::clock_bridge::tests::primed_worker_fixture;
         use crate::audio_host::graph_bridge::ClockBridgeGraphProcessor;
         let mut fixture = primed_worker_fixture();
@@ -1961,8 +1959,8 @@ mod tests {
         assert_eq!(
             validator.validate(
                 ProcessTiming {
-                    position: next.position + 256,
-                    monotonic_nsec: next.monotonic_nsec + 5_333_333,
+                    position: next.position + 1024,
+                    monotonic_nsec: next.monotonic_nsec + 21_333_333,
                     ..next
                 },
                 &processor
@@ -1973,6 +1971,13 @@ mod tests {
             validator.validate(ProcessTiming { driver_id: 24, ..next }, &processor),
             Err((ProcessFault::DriverChanged, 25))
         );
+        let burst = ProcessTiming {
+            position: next.position + 512,
+            monotonic_nsec: next.monotonic_nsec + 10_666_667,
+            ..next
+        };
+        let mut burst_validator = validator;
+        assert_eq!(burst_validator.validate(burst, &processor), Ok(Cycle::Advance));
         assert_eq!(validator.validate(next, &processor), Ok(Cycle::Advance));
         assert_eq!(validator.previous, Some(next));
     }

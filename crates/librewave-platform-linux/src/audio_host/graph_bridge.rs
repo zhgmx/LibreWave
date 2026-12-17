@@ -36,7 +36,8 @@ impl ClockBridgeGraphProcessor {
 
 impl GraphProcessor for ClockBridgeGraphProcessor {
     fn can_bridge_gap(&self, next: ProcessTiming) -> bool {
-        graph_observation(self.epoch, next).is_ok_and(|clock| self.graph.can_bridge_gap(clock))
+        graph_observation(self.epoch, next)
+            .is_ok_and(|clock| self.graph.gap_frames(clock).is_some())
     }
 
     fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault> {
