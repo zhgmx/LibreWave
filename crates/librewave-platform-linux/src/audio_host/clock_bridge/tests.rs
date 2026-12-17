@@ -964,6 +964,56 @@ fn capture_priming_leaves_room_for_a_full_hardware_buffer() {
 }
 
 #[test]
+fn late_first_graph_block_starts_with_the_recent_microphone_frames() {
+    let mut parts = simulation_parts();
+    parts.control.start_capture().expect("capture");
+    let mut positions = Positions::new();
+    for period in 0..14 {
+        let sample = if period < 6 { -0.5 } else { 0.25 };
+        publish_capture(&mut parts, &mut positions, 1_024, sample);
+    }
+    let before = parts.graph.capture_consumer.available_frames().expect("queued capture");
+    let report = process_graph(
+        &mut parts,
+        &mut positions,
+        256,
+        GraphInputSignal::unconnected(),
+        &mut OutputStorage::new(),
+    );
+    assert_eq!(report.delivery, GraphBoundaryDelivery::DiscardedFilterDelay);
+    assert_eq!(parts.graph.capture_input[0], 0.25);
+    let after = parts.graph.capture_consumer.available_frames().expect("remaining capture");
+    assert_eq!(before - after, report.capture_input_frames);
+    assert!(after.abs_diff(8_192 - 256) < 16);
+}
+
+#[test]
+fn late_first_playback_block_catches_up_before_submitting_audio() {
+    let mut parts = simulation_parts();
+    let mut positions = reach_playback_filter_delay(&mut parts);
+    let mut output = OutputStorage::new();
+    for _ in 0..24 {
+        publish_capture(&mut parts, &mut positions, 256, 0.25);
+        process_graph(
+            &mut parts,
+            &mut positions,
+            256,
+            GraphInputSignal::unconnected(),
+            &mut output,
+        );
+    }
+    let before = parts.playback.consumer.available_frames().expect("queued monitor");
+    assert!(before > 12_288);
+    let mut submitter = ExactSubmitter::new(256);
+    let report = process_playback(&mut parts, &mut positions, &mut submitter, 256);
+    assert_eq!(report.delivery, PlaybackBoundaryDelivery::DiscardedFilterDelay);
+    assert_eq!(report.application_end_frame, 0);
+    let after = parts.playback.consumer.available_frames().expect("remaining monitor");
+    assert_eq!(before - after, report.input_frames);
+    assert!(after.abs_diff(8_192 - 256) < 16);
+}
+
+#[test]
 fn capture_periods_do_not_delay_activation_after_both_clocks_are_ready() {
     let mut parts = simulation_parts();
     parts.control.start_capture().expect("capture");

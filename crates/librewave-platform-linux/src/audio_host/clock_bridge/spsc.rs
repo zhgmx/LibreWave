@@ -139,20 +139,38 @@ impl<const CHANNELS: usize> Consumer<CHANNELS> {
         self.shared.fill_frames(write_sequence, self.read_sequence)
     }
 
+    #[cfg(test)]
     pub(super) fn peek_exact(
         &mut self,
+        output: &mut [f32],
+    ) -> Result<PreparedRead<'_, CHANNELS>, RingPeekError> {
+        self.peek_after(0, output)
+    }
+
+    pub(super) fn peek_after(
+        &mut self,
+        skip: usize,
         output: &mut [f32],
     ) -> Result<PreparedRead<'_, CHANNELS>, RingPeekError> {
         if !output.len().is_multiple_of(CHANNELS) {
             return Err(RingPeekError::PartialFrame { samples: output.len(), channels: CHANNELS });
         }
-        let frames = output.len() / CHANNELS;
+        let output_frames = output.len() / CHANNELS;
+        let frames = skip
+            .checked_add(output_frames)
+            .ok_or(RingPeekError::Sequence(RingSequenceError::Overflow))?;
         let available = self.available_frames().map_err(RingPeekError::Sequence)?;
         if frames > available {
             return Err(RingPeekError::Shortage { required: frames, available });
         }
+        let skipped = u64::try_from(skip)
+            .map_err(|_| RingPeekError::Sequence(RingSequenceError::Conversion))?;
+        let start = self
+            .read_sequence
+            .checked_add(skipped)
+            .ok_or(RingPeekError::Sequence(RingSequenceError::Overflow))?;
         let segments =
-            self.shared.segments(self.read_sequence, frames).map_err(RingPeekError::Sequence)?;
+            self.shared.segments(start, output_frames).map_err(RingPeekError::Sequence)?;
         let mut remaining_frames = output.as_chunks_mut::<CHANNELS>().0;
         for slots in segments {
             let (destination, rest) = remaining_frames.split_at_mut(slots.len());
@@ -294,6 +312,28 @@ mod tests {
         assert_eq!(consumer.available_frames(), Ok(1));
         assert_eq!(producer.free_frames(), Ok(2));
         assert_eq!(observer.stable_fill_frames(), Ok(1));
+    }
+
+    #[test]
+    fn skipped_prefix_and_wrapped_stereo_frames_commit_together() {
+        let (mut producer, mut consumer, observer) = channel::<2>(4).expect("stereo ring");
+        producer.prepare_push(&[1.0; 8]).expect("fill").commit();
+        consumer.peek_exact(&mut [0.0; 4]).expect("advance").commit();
+        producer.prepare_push(&[2.0, 3.0, 4.0, 5.0]).expect("wrap").commit();
+        let mut output = [0.0; 4];
+        assert!(matches!(
+            consumer.peek_after(3, &mut output),
+            Err(RingPeekError::Shortage { required: 5, available: 4 })
+        ));
+        let pending = consumer.peek_after(1, &mut output).expect("skip one and read two");
+        assert_eq!(output, [1.0, 1.0, 2.0, 3.0]);
+        assert_eq!(observer.stable_fill_frames(), Ok(4));
+        assert_eq!(producer.free_frames(), Ok(0));
+        pending.commit();
+        assert_eq!(producer.free_frames(), Ok(3));
+        let mut tail = [0.0; 2];
+        consumer.peek_exact(&mut tail).expect("tail");
+        assert_eq!(tail, [4.0, 5.0]);
     }
 
     #[test]
