@@ -1,7 +1,7 @@
 use super::{HostAudioServices, HostServiceInvocations, ServiceAvailability, ServiceFailure};
 use std::fmt;
 use std::io;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -60,13 +60,7 @@ impl ServiceProbe {
         if self.job.is_some() {
             return Ok(());
         }
-        self.start(|cancel| {
-            let (services, wireplumber) = probe_services_with(&cancel);
-            HostServiceObservation {
-                services,
-                invocations: probe_invocations_with(&cancel, wireplumber),
-            }
-        })
+        self.start(|cancel| probe_services_with(&cancel))
     }
 
     fn start(
@@ -110,6 +104,7 @@ pub fn failed_observation() -> HostServiceObservation {
     }
 }
 
+const PIPEWIRE: &str = "pipewire.service";
 const WIREPLUMBER: &str = "wireplumber.service";
 
 struct UnitObservation {
@@ -118,53 +113,77 @@ struct UnitObservation {
 }
 
 pub(super) fn probe_services() -> HostAudioServices {
-    probe_services_with(&AtomicBool::new(false)).0
+    probe_services_with(&AtomicBool::new(false)).services
 }
 
 pub(super) fn probe_invocations() -> HostServiceInvocations {
-    let cancel = AtomicBool::new(false);
-    probe_invocations_with(&cancel, probe_unit(WIREPLUMBER, &cancel).invocation)
+    probe_units(&AtomicBool::new(false)).1
 }
 
-fn probe_services_with(cancel: &AtomicBool) -> (HostAudioServices, Option<String>) {
+fn probe_services_with(cancel: &AtomicBool) -> HostServiceObservation {
     let pipewire = probe_pipewire(cancel);
-    let wireplumber = probe_unit(WIREPLUMBER, cancel);
-    (HostAudioServices { pipewire, wireplumber: wireplumber.availability }, wireplumber.invocation)
+    let (wireplumber, invocations) = probe_units(cancel);
+    HostServiceObservation { services: HostAudioServices { pipewire, wireplumber }, invocations }
 }
 
-fn probe_invocations_with(
-    cancel: &AtomicBool,
-    wireplumber: Option<String>,
-) -> HostServiceInvocations {
-    HostServiceInvocations {
-        pipewire: probe_unit("pipewire.service", cancel).invocation,
-        wireplumber,
-    }
-}
-
-fn probe_unit(unit: &str, cancel: &AtomicBool) -> UnitObservation {
-    let availability = match command::run(
+fn probe_units(cancel: &AtomicBool) -> (ServiceAvailability, HostServiceInvocations) {
+    match command::run(
         Command::new("systemctl").args([
             "--user",
             "show",
-            "--property=ActiveState,InvocationID",
-            unit,
+            "--property=Names,ActiveState,InvocationID",
+            WIREPLUMBER,
+            PIPEWIRE,
         ]),
         cancel,
     ) {
-        Ok(output) if output.status.success() => return unit_properties(&output.stdout),
-        Ok(output) => failed_unit_query(unit, &output.stderr),
-        Err(error) => classify_spawn_error(&error),
-    };
-    UnitObservation { availability, invocation: None }
+        Ok(output) => audio_units(&output),
+        Err(error) => (classify_spawn_error(&error), HostServiceInvocations::default()),
+    }
 }
 
-fn failed_unit_query(unit: &str, stderr: &[u8]) -> ServiceAvailability {
+fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn audio_unit_name(record: &str) -> Option<&str> {
+    let names = unique(record.lines().filter_map(|line| line.strip_prefix("Names=")))?;
+    unique(names.split_ascii_whitespace().filter(|&name| matches!(name, WIREPLUMBER | PIPEWIRE)))
+}
+
+fn audio_units(output: &Output) -> (ServiceAvailability, HostServiceInvocations) {
+    let records = String::from_utf8_lossy(&output.stdout);
+    let observe = |unit| {
+        unique(records.split("\n\n").filter(|block| audio_unit_name(block) == Some(unit)))
+            .map(|block| unit_properties(block.as_bytes()))
+    };
+    let wireplumber = observe(WIREPLUMBER).unwrap_or_else(|| UnitObservation {
+        availability: if output.status.success() {
+            ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed)
+        } else {
+            failed_wireplumber_query(&output.stderr)
+        },
+        invocation: None,
+    });
+    (
+        wireplumber.availability,
+        HostServiceInvocations {
+            pipewire: observe(PIPEWIRE).and_then(|unit| unit.invocation),
+            wireplumber: wireplumber.invocation,
+        },
+    )
+}
+
+fn failed_wireplumber_query(stderr: &[u8]) -> ServiceAvailability {
     let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    let failure = if permission_denied(&message) {
+    let mut relevant =
+        message.lines().filter(|line| !line.contains(PIPEWIRE) || line.contains(WIREPLUMBER));
+    let failure = if relevant.clone().any(permission_denied) {
         ServiceFailure::PermissionDenied
-    } else if message.lines().any(|line| {
-        line.contains(unit) && (line.contains("not found") || line.contains("could not be found"))
+    } else if relevant.any(|line| {
+        line.contains(WIREPLUMBER)
+            && (line.contains("not found") || line.contains("could not be found"))
     }) {
         ServiceFailure::NotInstalled
     } else {
@@ -175,10 +194,7 @@ fn failed_unit_query(unit: &str, stderr: &[u8]) -> ServiceAvailability {
 
 fn unit_properties(stdout: &[u8]) -> UnitObservation {
     fn unique_property<'a>(stdout: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-        let mut values =
-            stdout.split(|byte| *byte == b'\n').filter_map(|line| line.strip_prefix(key));
-        let value = values.next()?;
-        values.next().is_none().then_some(value)
+        unique(stdout.split(|byte| *byte == b'\n').filter_map(|line| line.strip_prefix(key)))
     }
 
     let state = unique_property(stdout, b"ActiveState=").unwrap_or_default();
@@ -316,6 +332,67 @@ mod tests {
         assert_eq!(unit.invocation.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
     }
 
+    fn unit_reply(records: &str) -> Output {
+        Output {
+            status: std::process::ExitStatus::default(),
+            stdout: records.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    const PIPEWIRE_RECORD: &str = "Names=pipewire.service\nActiveState=inactive\n\
+        InvocationID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+    const WIREPLUMBER_RECORD: &str = "ActiveState=active\n\
+        Names=pipewire-session-manager.service wireplumber.service\n\
+        InvocationID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+
+    #[test]
+    fn service_queries_match_aliases_without_relying_on_output_order() {
+        let reply = format!("{PIPEWIRE_RECORD}\n{WIREPLUMBER_RECORD}");
+        let (status, ids) = audio_units(&unit_reply(&reply));
+        assert_eq!(status, ServiceAvailability::Available);
+        assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn a_failed_unit_query_preserves_the_other_service_record() {
+        use std::os::unix::process::ExitStatusExt;
+        let partial = |record, denied| Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stderr: format!("Failed to get properties of {denied}: Access denied").into_bytes(),
+            ..unit_reply(record)
+        };
+        let (status, ids) = audio_units(&partial(WIREPLUMBER_RECORD, PIPEWIRE));
+        assert_eq!(status, ServiceAvailability::Available);
+        assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert_eq!(ids.pipewire, None);
+
+        let (status, ids) = audio_units(&partial(PIPEWIRE_RECORD, WIREPLUMBER));
+        assert_eq!(status, ServiceAvailability::Unavailable(ServiceFailure::PermissionDenied));
+        assert_eq!(ids.wireplumber, None);
+        assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn missing_or_ambiguous_services_do_not_borrow_another_restart_id() {
+        for other in [
+            "",
+            &format!("{WIREPLUMBER_RECORD}\n{WIREPLUMBER_RECORD}"),
+            "Names=wireplumber.service.other\nActiveState=active\n",
+            "Names=pipewire.service wireplumber.service\nActiveState=active\n",
+        ] {
+            let (status, ids) = audio_units(&unit_reply(&format!("{PIPEWIRE_RECORD}\n{other}")));
+            assert_eq!(status, ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed));
+            assert_eq!(ids.wireplumber, None);
+            assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        }
+        let (status, ids) = audio_units(&unit_reply(WIREPLUMBER_RECORD));
+        assert_eq!(status, ServiceAvailability::Available);
+        assert_eq!(ids.pipewire, None);
+        assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    }
+
     #[test]
     fn failed_queries_do_not_report_a_stopped_or_missing_service() {
         for error in [
@@ -323,18 +400,19 @@ mod tests {
                 .as_slice(),
             b"Failed to connect to bus: Connection refused",
             b"Failed to get properties of wireplumber.service: Connection timed out",
+            b"Failed to get properties of pipewire.service: Access denied",
         ] {
             assert_eq!(
-                failed_unit_query(WIREPLUMBER, error),
+                failed_wireplumber_query(error),
                 ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed),
             );
         }
         assert_eq!(
-            failed_unit_query(WIREPLUMBER, b"Unit wireplumber.service could not be found."),
+            failed_wireplumber_query(b"Unit wireplumber.service could not be found."),
             ServiceAvailability::Unavailable(ServiceFailure::NotInstalled),
         );
         assert_eq!(
-            failed_unit_query(WIREPLUMBER, b"Access denied"),
+            failed_wireplumber_query(b"Access denied"),
             ServiceAvailability::Unavailable(ServiceFailure::PermissionDenied),
         );
         assert_eq!(
