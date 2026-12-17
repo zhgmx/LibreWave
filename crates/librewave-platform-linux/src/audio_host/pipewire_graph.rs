@@ -1541,6 +1541,41 @@ mod tests {
         }
 
         #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; pauses a private server"]
+        fn private_service_probe_requires_a_responsive_core() {
+            use crate::{ServiceAvailability, ServiceFailure, services::probe_pipewire};
+            use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+            use std::sync::atomic::AtomicBool;
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let mut server = PrivatePipeWire::start(256, 86);
+            let cancel = AtomicBool::new(false);
+            assert_eq!(probe_pipewire(&cancel), ServiceAvailability::Available);
+            let pid = Pid::from_child(&server.child);
+            kill_process(pid, Signal::STOP).expect("pause private server");
+            let status = waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            )
+            .expect("wait for private server")
+            .expect("stop status");
+            assert!(status.stopped());
+            let start = Instant::now();
+            assert_eq!(
+                probe_pipewire(&cancel),
+                ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed)
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+            kill_process(pid, Signal::CONT).expect("resume private server");
+            assert_eq!(probe_pipewire(&cancel), ServiceAvailability::Available);
+            server.child.kill().expect("stop private server");
+            server.child.wait().expect("private server exited");
+            assert_eq!(
+                probe_pipewire(&cancel),
+                ServiceAvailability::Unavailable(ServiceFailure::NotRunning)
+            );
+        }
+
+        #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; pauses a private player"]
         fn private_stalled_player_leaves_the_mixer_running() {
             use librewave_core::{EndpointId, SourceId};

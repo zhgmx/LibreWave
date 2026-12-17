@@ -13,6 +13,9 @@ use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 mod command;
+mod pipewire;
+
+pub(super) use pipewire::probe as probe_pipewire;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionOperation {
@@ -292,13 +295,6 @@ fn parse_invocation(bytes: &[u8]) -> Option<String> {
     let value = std::str::from_utf8(bytes).ok()?.trim();
     (value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| value.to_ascii_lowercase())
-}
-
-fn probe_pipewire(cancel: &AtomicBool) -> ServiceAvailability {
-    match command::run(Command::new("pw-cli").args(["info", "0"]), cancel) {
-        Ok(output) => classify_probe(output.status.success(), &output.stdout, &output.stderr),
-        Err(error) => classify_spawn_error(&error),
-    }
 }
 
 fn permission_denied(message: &str) -> bool {
