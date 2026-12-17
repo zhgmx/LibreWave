@@ -72,6 +72,7 @@ pub fn run(socket_path: impl Into<PathBuf>) -> std::io::Result<()> {
         |command| daemon.borrow_mut().handle(command, librewave_core::Origin::Client),
         || daemon.borrow_mut().control_tick(),
         || daemon.borrow_mut().audio_maintenance_tick(),
+        || daemon.borrow().audio_wakeup_fd(),
         |error| eprintln!("librewaved: connection error: {error}"),
         || signals.requested(),
     );

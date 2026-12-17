@@ -313,6 +313,7 @@ where
             None
         },
         maintenance_tick,
+        || None,
         report_connection_error,
         should_shutdown,
     )
@@ -325,6 +326,7 @@ pub fn serve_with_idle_deadline<F, C, T, R, S>(
     mut handler: F,
     mut control_tick: C,
     mut maintenance_tick: T,
+    mut wakeup_fd: impl FnMut() -> Option<std::os::fd::RawFd>,
     mut report_connection_error: R,
     mut should_shutdown: S,
 ) -> io::Result<()>
@@ -346,7 +348,7 @@ where
     let mut maintenance_tick = || clock.exclude(&mut maintenance_tick);
     let mut report_connection_error = |error| clock.exclude(|| report_connection_error(error));
     let mut connections: Vec<Connection> = Vec::with_capacity(MAX_CONNECTIONS);
-    let mut descriptors = Vec::with_capacity(MAX_CONNECTIONS + 1);
+    let mut descriptors = Vec::with_capacity(MAX_CONNECTIONS + 2);
     while !should_shutdown() {
         let ran_control_tick = connections.is_empty();
         let idle_deadline = if ran_control_tick {
@@ -374,6 +376,9 @@ where
                 events: libc::POLLIN,
                 revents: 0,
             });
+        }
+        if let Some(fd) = wakeup_fd() {
+            descriptors.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         }
         wait_ready(&mut descriptors, timeout)?;
         let mut stopping = should_shutdown();
@@ -664,6 +669,35 @@ fn is_stale_connection_error(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn the_current_wakeup_descriptor_interrupts_an_idle_socket_wait() {
+        let path = std::env::temp_dir().join(format!("librewave-wake-{}.sock", std::process::id()));
+        let streams =
+            [UnixStream::pair().expect("first pair"), UnixStream::pair().expect("second pair")];
+        let ticks = Cell::new(0usize);
+        let start = Instant::now();
+        serve_with_idle_deadline(
+            &path,
+            |_| panic!("no clients"),
+            || {
+                let tick = ticks.get();
+                if tick > 0 {
+                    (&streams[(tick - 1) % 2].0).read_exact(&mut [0]).expect("consume wakeup");
+                }
+                (&streams[tick % 2].1).write_all(&[1]).expect("signal next wakeup");
+                ticks.set(tick + 1);
+                Some(Instant::now() + Duration::from_secs(1))
+            },
+            || panic!("no partial requests"),
+            || Some(streams[(ticks.get() - 1) % 2].0.as_raw_fd()),
+            |error| panic!("unexpected socket error: {error}"),
+            || ticks.get() == 20,
+        )
+        .expect("serve until all wakeups");
+        assert!(start.elapsed() < Duration::from_millis(600));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn termination_removes_owned_socket() {
         const CHILD: &str = "LIBREWAVE_SIGNAL_TEST_SOCKET";
         if let Some(path) = std::env::var_os(CHILD) {
@@ -674,6 +708,7 @@ mod tests {
                 |_| Ok(Response::Status { snapshot: librewave_core::Snapshot::empty() }),
                 || Some(Instant::now() + Duration::from_secs(1)),
                 || {},
+                || None,
                 |_| {},
                 || signals.requested(),
             )

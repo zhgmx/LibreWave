@@ -367,6 +367,11 @@ impl Daemon {
         ignore_reconciliation_event(self.state.replace(snapshot, origin));
     }
 
+    pub(crate) fn audio_wakeup_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.audio.as_ref()?.graph_fd()?.as_raw_fd())
+    }
+
     pub fn audio_tick(&mut self) {
         self.tick_audio(true);
     }

@@ -696,6 +696,10 @@ impl<P: GraphProcessor> ActiveGraph<P> {
         self.inner.filter.resume(processor).map_err(GraphError::PipeWire)
     }
 
+    pub(super) fn loop_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.main_loop.loop_().fd()
+    }
+
     pub(super) fn iterate(&mut self, timeout: Duration) {
         self.inner.main_loop.loop_().iterate(Timeout::Finite(timeout));
         self.observe_applications();
