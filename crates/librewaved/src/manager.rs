@@ -1518,7 +1518,9 @@ impl Daemon {
         let Some(probe) = self.service_probe.as_mut() else {
             return;
         };
-        let mut observation = probe.poll();
+        let std::task::Poll::Ready(mut observation) = probe.poll() else {
+            return;
+        };
         let now = Instant::now();
         if now >= self.next_service_probe {
             self.next_service_probe = now + Duration::from_secs(1);

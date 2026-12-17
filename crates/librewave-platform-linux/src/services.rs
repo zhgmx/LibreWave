@@ -6,6 +6,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::task::Poll;
 use std::thread::JoinHandle;
 mod command;
 
@@ -81,11 +82,11 @@ impl ServiceProbe {
         Ok(())
     }
 
-    pub fn poll(&mut self) -> Option<HostServiceObservation> {
-        if !self.job.as_ref()?.is_finished() {
-            return None;
+    pub fn poll(&mut self) -> Poll<Option<HostServiceObservation>> {
+        if self.job.as_ref().is_some_and(|job| !job.is_finished()) {
+            return Poll::Pending;
         }
-        self.job.take().map(|job| job.join().unwrap_or_else(|_| failed_observation()))
+        Poll::Ready(self.job.take().map(|job| job.join().unwrap_or_else(|_| failed_observation())))
     }
 }
 
@@ -257,19 +258,19 @@ mod tests {
     fn pending_service_worker_never_blocks_polling() {
         let (release, wait) = std::sync::mpsc::channel();
         let mut probe = ServiceProbe::default();
+        assert!(matches!(probe.poll(), Poll::Ready(None)));
         probe
             .start(move |_| {
                 wait.recv().expect("release worker");
                 failed_observation()
             })
             .expect("start");
-        for _ in 0..100 {
-            assert!(probe.poll().is_none());
-        }
+        let stayed_pending = (0..100).all(|_| probe.poll().is_pending());
         release.send(()).expect("release");
+        assert!(stayed_pending);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if let Some(observed) = probe.poll() {
+            if let Poll::Ready(Some(observed)) = probe.poll() {
                 assert_eq!(
                     observed.services.pipewire,
                     ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed)
@@ -279,6 +280,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "worker completion");
             std::thread::yield_now();
         }
+        assert!(matches!(probe.poll(), Poll::Ready(None)));
     }
 
     const FIXTURE_PIPEWIRE_FAILURE: &str =
