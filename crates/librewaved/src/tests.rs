@@ -445,6 +445,31 @@ fn mixer_get_and_route_change_persist_before_advancing_both_generations() {
 }
 
 #[test]
+fn low_latency_is_generation_checked_and_persisted_once_per_change() {
+    let (mut daemon, persisted, saves) = mixer_daemon(vec![SaveAction::Ok]);
+    let system = librewave_core::SYSTEM_SOURCE_ID;
+    let edit = |generation, source, enabled| Command::SetMixerLowLatency {
+        expected_generation: MixerGeneration(generation),
+        source,
+        enabled,
+    };
+    for (source, kind) in [
+        (librewave_core::MICROPHONE_SOURCE_ID, IpcErrorKind::InvalidRequest),
+        (SourceId::new(90), IpcErrorKind::MixerSourceNotFound { id: SourceId::new(90) }),
+    ] {
+        let err = daemon.handle(edit(0, source, true), Origin::Client).expect_err("invalid source");
+        assert_eq!(err.kind, kind);
+    }
+    let enabled = daemon.handle(edit(0, system, true), Origin::Client).expect("enable");
+    let stale = daemon.handle(edit(0, system, false), Origin::Client).expect_err("stale edit");
+    assert!(matches!(stale.kind, IpcErrorKind::StaleMixerGeneration { .. }));
+    assert_eq!(daemon.handle(edit(1, system, true), Origin::Client).expect("unchanged"), enabled);
+    assert_eq!(*saves.borrow(), 1);
+    assert_eq!(daemon.snapshot().mixer.profile, *persisted.borrow());
+    assert!(persisted.borrow().source(system).expect("System").controls.low_latency());
+}
+
+#[test]
 fn unchanged_mixer_route_is_success_without_persistence_or_generation_change() {
     let (mut daemon, persisted, saves) = mixer_daemon(Vec::new());
     let response = daemon

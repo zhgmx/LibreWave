@@ -527,7 +527,7 @@ impl Shell {
                     })
                 }),
             ))
-            .children(self.removal_footer(snapshot, source, cx));
+            .children(self.channel_footer(snapshot, source, cx));
         deferred(
             anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(SPACE_MD)).child(menu),
         )
@@ -894,18 +894,59 @@ impl Shell {
             ))
     }
 
-    fn removal_footer(
+    fn channel_footer(
         &self,
         snapshot: &Snapshot,
         source: SourceId,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let input = snapshot.mixer.profile.source(source)?;
-        if input.role != SourceRole::Software {
+        if input.role == SourceRole::Microphone {
             return None;
         }
-        let name = input.name.clone();
         let generation = snapshot.mixer.generation();
+        let on = input.controls.low_latency();
+        let switch = div()
+            .w(px(30.))
+            .h(px(18.))
+            .p(px(3.))
+            .rounded_full()
+            .bg(rgb(if on { MONITOR } else { FAINT }))
+            .flex()
+            .items_center()
+            .when(on, gpui::Styled::justify_end)
+            .child(div().size(px(12.)).rounded_full().bg(rgb(GROUP)));
+        let toggle = activate(
+            button_face("low-latency", Tone::Quiet)
+                .px(px(SPACE_SM))
+                .child(switch)
+                .child("Low latency"),
+            !self.busy(),
+            cx,
+            move |this, _, cx| {
+                this.send(Command::SetMixerLowLatency {
+                    expected_generation: generation,
+                    source,
+                    enabled: !on,
+                }, cx);
+            },
+        )
+        .role(gpui::Role::Switch)
+        .aria_label(format!("Low latency for {} in Wave:3 headphones", input.name))
+        .aria_toggled(on.into())
+        .tooltip(tip("Hear this input sooner in Wave:3 headphones. Pause it briefly to apply. Stream timing stays the same."));
+        let footer = div()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .p(px(SPACE_SM))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(toggle);
+        if input.role != SourceRole::Software {
+            return Some(footer);
+        }
+        let name = input.name.clone();
         let enabled = !self.busy() && super::mixer::input_layout_available(snapshot.mixer.runtime);
         let button = activate(
             button_face("remove-input", Tone::Quiet)
@@ -927,15 +968,11 @@ impl Shell {
                 );
             },
         );
-        Some(
-            div().border_t_1().border_color(rgb(LINE)).p(px(SPACE_SM)).flex().items_center().child(
-                if enabled {
-                    button
-                } else {
-                    button.tooltip(tip("Wait for the mixer to be ready before removing an input"))
-                },
-            ),
-        )
+        Some(footer.child(if enabled {
+            button
+        } else {
+            button.tooltip(tip("Wait for the mixer to be ready before removing an input"))
+        }))
     }
 
     fn routing_note(&self) -> Option<Div> {
@@ -1028,7 +1065,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         let edit = cx.debug_bounds("edit-input-3").expect("edit");
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
-        cx.simulate_keystrokes("tab tab tab tab");
+        cx.simulate_keystrokes("tab tab tab tab tab");
         cx.update(|window, cx| {
             let menu = view.read(cx).channel.as_ref().expect("open menu");
             assert!(menu.name.as_ref().expect("name").read(cx).focus.is_focused(window));
@@ -1392,6 +1429,66 @@ mod tests {
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
+    fn headphone_switch_round_trips_the_open_input_and_its_generation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use librewave_ipc::Response;
+        use librewave_platform_linux::ipc::{PeerCredentialPolicy, handle_connection};
+        use std::os::unix::net::UnixListener;
+
+        let mut snapshot = Snapshot::empty();
+        snapshot.mixer.profile = snapshot
+            .mixer
+            .profile
+            .with_input(InputName::try_new("Effects").expect("name"))
+            .expect("input");
+        let mut mixer = snapshot.mixer.clone();
+        let source = SourceId::new(3);
+        let mut shell = shell_with(snapshot);
+        let socket =
+            std::env::temp_dir().join(format!("librewave-toggle-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&socket).expect("test socket");
+        shell.socket = socket.clone();
+        let server = std::thread::spawn(move || {
+            for enabled in [true, false] {
+                let (stream, _) = listener.accept().expect("accept switch");
+                handle_connection(stream, PeerCredentialPolicy::current_user(), |command| {
+                    assert_eq!(
+                        command,
+                        Command::SetMixerLowLatency {
+                            expected_generation: mixer.generation(),
+                            source,
+                            enabled,
+                        }
+                    );
+                    mixer.profile = mixer.profile.with_low_latency(source, enabled).expect("edit");
+                    Ok(Response::MixerChanged { mixer: mixer.clone() })
+                })
+                .expect("respond");
+            }
+        });
+        let (view, cx) = cx.add_window_view(|_, _| shell);
+        let edit = cx.debug_bounds("edit-input-3").expect("edit");
+        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        for expected in [true, false] {
+            let switch = cx.debug_bounds("low-latency").expect("headphone switch");
+            let remove = cx.debug_bounds("remove-input").expect("remove");
+            assert!(switch.right() <= remove.left());
+            cx.simulate_click(switch.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            view.read_with(cx, |shell, _| {
+                assert!(shell.action_error.is_none());
+                let profile = &shell.snapshot.as_ref().expect("snapshot").mixer.profile;
+                assert_eq!(profile.source(source).expect("input").controls.low_latency(), expected);
+                assert!(!profile.source(SourceId::new(2)).expect("system").controls.low_latency());
+            });
+        }
+        server.join().expect("server");
+        std::fs::remove_file(socket).expect("remove socket");
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
     fn removing_an_input_closes_the_menu_and_asks_first(cx: &mut gpui::TestAppContext) {
         let mut snapshot = Snapshot::empty();
         snapshot.mixer.profile = snapshot
@@ -1404,6 +1501,7 @@ mod tests {
         cx.simulate_click(system.center(), gpui::Modifiers::none());
         assert!(cx.debug_bounds("channel-menu").is_some());
         assert!(cx.debug_bounds("remove-input").is_none(), "System cannot be removed");
+        assert!(cx.debug_bounds("low-latency").is_some());
         cx.update(|window, cx| view.update(cx, |view, cx| view.close_channel(window, cx)));
         let music = cx.debug_bounds("edit-input-3").expect("music edit button");
         cx.simulate_click(music.center(), gpui::Modifiers::none());

@@ -23,6 +23,10 @@ LIBREWAVE_DESKTOP_PIPEWIRE_INTEGRATION=1 cargo test -p librewave-platform-linux 
 LIBREWAVE_DESKTOP_PIPEWIRE_INTEGRATION=1 cargo test -p librewave-platform-linux audio_host::pipewire_graph::tests::integration::desktop_pipewire_routes_named_streams_without_manual_links -- --ignored --exact --test-threads=1
 ```
 
+## Check headphone timing
+
+Use [Low latency](ui.md#hear-an-input-sooner) or run `librewavectl mixer show` to find the source ID and current generation. Run `librewavectl mixer low-latency <source> <generation> on` for one software input. Play distinct cues on that input and a second input. Check that only the first cue arrives earlier in the Wave:3 headphones. Both cues should stay together in the virtual mixes. Pause playback, read the new generation and repeat with `off`.
+
 ## Software performance checks
 
 Use generated samples to measure processing time without hardware or a running audio session.

@@ -352,6 +352,8 @@ impl Shell {
                     .child(
                         caption(if microphone {
                             "Wave:3"
+                        } else if source.controls.low_latency() {
+                            "Low latency"
                         } else if source.role == SourceRole::System {
                             "Desktop audio"
                         } else {

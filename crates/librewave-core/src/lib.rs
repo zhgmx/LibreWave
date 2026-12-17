@@ -462,6 +462,11 @@ pub enum Command {
         target: MixTarget,
         route: MixRoute,
     },
+    SetMixerLowLatency {
+        expected_generation: MixerGeneration,
+        source: SourceId,
+        enabled: bool,
+    },
     SetMixerFaders {
         expected_generation: MixerGeneration,
         source: SourceId,

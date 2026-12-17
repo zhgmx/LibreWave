@@ -114,7 +114,7 @@ where
             request_input_remove(socket_path, source, generation, output, errors)
         }
         [mixer, action, source, generation, value]
-            if mixer == "mixer" && matches!(action.as_str(), "rename" | "move") =>
+            if mixer == "mixer" && matches!(action.as_str(), "rename" | "move" | "low-latency") =>
         {
             request_software_control(
                 socket_path,
@@ -400,6 +400,11 @@ fn parse_input_edit(
             expected_generation,
             source,
             name: librewave_core::InputName::try_new(value).map_err(|e| e.to_string())?,
+        }),
+        "low-latency" => Ok(librewave_core::Command::SetMixerLowLatency {
+            expected_generation,
+            source,
+            enabled: parse_switch(value)?,
         }),
         "move" => Ok(librewave_core::Command::MoveMixerInput {
             expected_generation,
@@ -836,6 +841,9 @@ fn write_mixer<W: Write>(output: &mut W, mixer: &MixerSnapshot) -> io::Result<()
     writeln!(output, "Sources:")?;
     for source in &mixer.profile.sources {
         writeln!(output, "  {}  {}  role={}", source.controls.source(), source.name, source.role)?;
+        if source.controls.source() != mixer.profile.microphone_source {
+            writeln!(output, "    Low latency: {}", on_off(source.controls.low_latency()))?;
+        }
         write_mix_route(output, "Monitor", source.controls.monitor())?;
         write_mix_route(output, "Stream", source.controls.stream())?;
     }
@@ -1009,6 +1017,7 @@ fn write_help<W: Write>(output: &mut W) -> io::Result<()> {
         output,
         "  apps list       Show active playback application groups and route progress"
     )?;
+    writeln!(output, "  mixer low-latency <source> <generation> <on|off>   Wave:3 headphones")?;
     writeln!(output, "  mixer rename <source> <generation> <name>")?;
     writeln!(output, "  mixer move <source> <generation> <zero-based-position>")?;
     writeln!(output, "  apps assign <generation> <desktop|executable> <identity> <source|forget>")?;
@@ -1088,7 +1097,7 @@ mod tests {
         write_status(&mut output, &snapshot()).expect("render status");
         assert_eq!(
             String::from_utf8(output).expect("UTF-8"),
-            "Daemon: connected\nProtocol: 13\nState generation: 4\nDevices: 1\nMixer: generation 0, inactive, 2 sources\nPipeWire: available\nWirePlumber: unavailable (not running)\n"
+            "Daemon: connected\nProtocol: 14\nState generation: 4\nDevices: 1\nMixer: generation 0, inactive, 2 sources\nPipeWire: available\nWirePlumber: unavailable (not running)\n"
         );
     }
 
@@ -1291,6 +1300,21 @@ mod tests {
     }
 
     #[test]
+    fn low_latency_edits_use_a_source_and_mixer_generation() {
+        for (setting, enabled) in [("on", true), ("off", false)] {
+            assert_eq!(
+                parse_input_edit("low-latency", "7", "19", setting),
+                Ok(librewave_core::Command::SetMixerLowLatency {
+                    source: SourceId::new(7),
+                    expected_generation: MixerGeneration(19),
+                    enabled,
+                })
+            );
+        }
+        assert!(parse_input_edit("low-latency", "7", "19", "yes").is_err());
+    }
+
+    #[test]
     fn mixer_parser_uses_the_core_fader_validator() {
         let command =
             parse_mixer_change("2", "7", "stream", "off", "-0.5").expect("valid mixer command");
@@ -1363,7 +1387,7 @@ mod tests {
         write_mixer(&mut output, &mixer).expect("render mixer");
         assert_eq!(
             String::from_utf8(output).expect("UTF-8"),
-            "Mixer generation: 3\nRuntime: inactive (audio host and mixer engine are not connected)\nMeters: unavailable (audio host and mixer engine are not connected)\nMicrophone source: 1\nSources:\n  1  Microphone  role=microphone\n    Monitor: on, -0.5 dB\n    Stream: on, 0 dB\n  2  System  role=system\n    Monitor: on, 0 dB\n    Stream: on, 0 dB\nSaved assignments:\nSoftware outputs:\n    Monitor: on, 0 dB\n    Stream: on, 0 dB\n"
+            "Mixer generation: 3\nRuntime: inactive (audio host and mixer engine are not connected)\nMeters: unavailable (audio host and mixer engine are not connected)\nMicrophone source: 1\nSources:\n  1  Microphone  role=microphone\n    Monitor: on, -0.5 dB\n    Stream: on, 0 dB\n  2  System  role=system\n    Low latency: off\n    Monitor: on, 0 dB\n    Stream: on, 0 dB\nSaved assignments:\nSoftware outputs:\n    Monitor: on, 0 dB\n    Stream: on, 0 dB\n"
         );
         assert_eq!(format_fader(FaderGain::MAX), "12");
         assert_eq!(format_fader(FaderGain::MIN), "-60");

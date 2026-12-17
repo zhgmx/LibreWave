@@ -4,7 +4,7 @@ use librewave_core::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(request).expect("serialize semantic request"),
             json!({
-                "version": 13,
+                "version": 14,
                 "request_id": 4,
                 "command": {
                     "SetWave3Control": {
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(response.clone()).expect("serialize stale response"),
             json!({
-                "version": 13,
+                "version": 14,
                 "request_id": 4,
                 "result": {
                     "Err": {
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(response).expect("serialize control response"),
             json!({
-                "version": 13,
+                "version": 14,
                 "request_id": 4,
                 "result": {
                     "Ok": {
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(
             value,
             json!({
-                "version": 13,
+                "version": 14,
                 "request_id": 18,
                 "command": {
                     "SetMixerRoute": {
@@ -592,6 +592,11 @@ mod software_control_tests {
     #[test]
     fn atomic_fader_and_output_commands_round_trip_with_complete_output_state() {
         for command in [
+            Command::SetMixerLowLatency {
+                expected_generation: MixerGeneration(4),
+                source: SourceId::new(3),
+                enabled: true,
+            },
             Command::SetMixerFaders {
                 expected_generation: MixerGeneration(4),
                 source: SourceId::new(2),
