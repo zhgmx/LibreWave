@@ -399,6 +399,10 @@ fn simulation_direction(channels: usize, maximum_output_frames: usize) -> Direct
 }
 
 fn simulation_parts() -> ClockBridgeParts {
+    simulation_parts_for(&MixerProfile::default())
+}
+
+fn simulation_parts_for(profile: &MixerProfile) -> ClockBridgeParts {
     let physical = Wave3PhysicalIoConfig::try_new(
         u32::try_from(SIMULATION_CAPTURE_PERIOD).expect("capture period"),
         SIMULATION_CAPTURE_BUFFER,
@@ -413,7 +417,7 @@ fn simulation_parts() -> ClockBridgeParts {
         simulation_direction(WAVE3_PLAYBACK_CHANNELS, SIMULATION_PLAYBACK_PERIOD),
     )
     .expect("simulation bridge config");
-    ClockBridgeParts::new(physical, &MixerProfile::default(), config).expect("simulation bridge")
+    ClockBridgeParts::new(physical, profile, config).expect("simulation bridge")
 }
 
 fn aggressive_delay_parts() -> ClockBridgeParts {
@@ -693,14 +697,17 @@ fn align_startup_fifo_fills(parts: &mut ClockBridgeParts) {
         parts
             .graph
             .playback_producer
-            .prepare_push(&vec![0.0; (SIMULATION_TARGET_FILL - playback_fill) * 2])
+            .prepare_push(&vec![0.0; (SIMULATION_TARGET_FILL - playback_fill) * HEADPHONE_CHANNELS])
             .expect("align playback fill")
             .commit();
     } else if playback_fill > SIMULATION_TARGET_FILL {
         parts
             .playback
             .consumer
-            .peek_exact(&mut vec![0.0; (playback_fill - SIMULATION_TARGET_FILL) * 2])
+            .peek_exact(&mut vec![
+                0.0;
+                (playback_fill - SIMULATION_TARGET_FILL) * HEADPHONE_CHANNELS
+            ])
             .expect("align playback fill")
             .commit();
     }
@@ -1144,7 +1151,7 @@ fn retained_endpoints_mix_software_without_publishing_the_priming_microphone() {
     parts
         .playback
         .consumer
-        .peek_after(queued - period, &mut hardware)
+        .peek_regular(queued - period, &mut hardware)
         .expect("latest monitor period");
     assert!(hardware.iter().all(|sample| (sample - 0.25).abs() < 0.001));
     assert_eq!(output.stream_left[..period], left);
@@ -1533,7 +1540,7 @@ fn priming_check_rechecks_published_fifo_sequences() {
         parts.control.playback_fill_observer.stable_fill_frames().expect("playback fill");
     let required_fill = SIMULATION_TARGET_FILL + SIMULATION_STARTUP_GUARD + 1;
     let extra = required_fill.saturating_sub(current_fill);
-    let samples = vec![0.0; extra * WAVE3_PLAYBACK_CHANNELS];
+    let samples = vec![0.0; extra * HEADPHONE_CHANNELS];
     parts
         .graph
         .playback_producer
@@ -1589,7 +1596,7 @@ fn playback_stabilizing_keeps_graph_running_when_playback_fill_is_outside_guard(
     parts
         .playback
         .consumer
-        .peek_exact(&mut vec![0.0; drain * WAVE3_PLAYBACK_CHANNELS])
+        .peek_exact(&mut vec![0.0; drain * HEADPHONE_CHANNELS])
         .expect("test-only playback cursor movement")
         .commit();
     let mut output = OutputStorage::new();
@@ -2151,7 +2158,7 @@ fn short_graph_gaps_consume_capture_once_and_preserve_the_live_stereo_block() {
         );
         let fill = parts.playback.consumer.available_frames().expect("queued audio");
         let mut queued = vec![0.0; fill * 2];
-        parts.playback.consumer.peek_exact(&mut queued).expect("monitor queue");
+        parts.playback.consumer.peek_regular(0, &mut queued).expect("monitor queue");
         for (index, samples) in queued[(fill - total) * 2..].as_chunks::<2>().0.iter().enumerate() {
             let delta = if index < missing { 0.0 } else { 0.125 };
             assert!((samples[0] - 0.25 - delta).abs() < 0.0001);
@@ -2228,7 +2235,7 @@ fn one_missing_graph_period_advances_both_fifos_without_publishing_a_fake_clock(
     assert_eq!(parts.graph.capture_estimator.latest_output(), Some(actual.clock()));
     let fill = parts.playback.consumer.available_frames().expect("fill");
     let mut queued = vec![0.0; fill * 2];
-    parts.playback.consumer.peek_exact(&mut queued).expect("queued monitor");
+    parts.playback.consumer.peek_regular(0, &mut queued).expect("queued monitor");
     let tail = &queued[queued.len() - 1024..];
     for (previous, current) in tail[..512].iter().zip(&tail[512..]) {
         assert!((current - previous - 0.25).abs() < 0.0001);
@@ -2393,6 +2400,7 @@ fn failed_downstream_boundaries_commit_no_controller_fifo_estimator_or_position_
     let controller = (parts.playback.controller.integral(), parts.playback.controller.ratio());
     let fifo_fill = parts.playback.consumer.available_frames();
     let estimator_input = parts.playback.estimator.latest_input();
+    let headphone_cursor = parts.playback.headphones.cursor;
     let submitted = parts.playback.submitted_position;
     assert!(matches!(
         parts.playback.process(positions.playback_observation(), &mut FailingSubmitter),
@@ -2409,6 +2417,7 @@ fn failed_downstream_boundaries_commit_no_controller_fifo_estimator_or_position_
     assert_eq!(parts.playback.estimator.latest_input(), estimator_input);
     assert_eq!(parts.playback.submitted_position, submitted);
     assert_eq!(parts.control.state(), BridgeState::Faulted);
+    assert_eq!(parts.playback.headphones.cursor, headphone_cursor);
 
     let mut parts = simulation_parts();
     let positions = activate(&mut parts);
@@ -2463,7 +2472,7 @@ fn assert_rejected_graph_boundary(missed_period: bool) {
     parts
         .graph
         .playback_producer
-        .prepare_push(&vec![0.0; fill_frames * WAVE3_PLAYBACK_CHANNELS])
+        .prepare_push(&vec![0.0; fill_frames * HEADPHONE_CHANNELS])
         .expect("fill playback FIFO to one frame short of a graph quantum")
         .commit();
 
@@ -3035,4 +3044,117 @@ fn small_quanta_retain_late_peaks_for_a_full_meter_interval() {
     assert_eq!(system.right().peak(), 0.0);
     assert!((system.left().rms() - 0.75 / 150.0_f32.sqrt()).abs() < 1e-6);
     assert!(parts.meters.try_take().is_none());
+}
+
+#[test]
+fn game_reaches_headphones_early_once_but_stays_aligned_in_both_virtual_mixes() {
+    use librewave_core::{FaderGain, InputName, MixRoute, MixTarget, SourceId};
+
+    let game = SourceId::new(3);
+    let muted = MixRoute::new(false, FaderGain::UNITY);
+    let profile = MixerProfile::default()
+        .with_input(InputName::try_new("Game").expect("name"))
+        .expect("add game")
+        .with_low_latency(game, true)
+        .expect("enable")
+        .with_route(MICROPHONE_SOURCE_ID, MixTarget::Monitor, muted)
+        .expect("no mic monitor")
+        .with_route(MICROPHONE_SOURCE_ID, MixTarget::Stream, muted)
+        .expect("no mic stream");
+    let mut parts = simulation_parts_for(&profile);
+    let mut positions = activate(&mut parts);
+    let mut out = OutputStorage::new();
+    let mut submitter = ExactSubmitter::new(SIMULATION_PLAYBACK_PERIOD);
+    let quiet = [0.0; SIMULATION_PLAYBACK_PERIOD];
+    let mut cue = quiet;
+    cue[..64].fill(0.5);
+    let frames = SIMULATION_PLAYBACK_PERIOD;
+    for _ in 0..2 {
+        let mut hits = [Vec::new(), Vec::new()];
+        for cycle in 0..64 {
+            publish_capture(&mut parts, &mut positions, frames, 0.0);
+            let signal = if cycle == 0 { &cue } else { &quiet };
+            let inputs = [
+                GraphInput {
+                    source: SYSTEM_SOURCE_ID,
+                    signal: GraphInputSignal::connected(&quiet, signal),
+                },
+                GraphInput { source: game, signal: GraphInputSignal::connected(signal, &quiet) },
+            ];
+            let ((report, _), allocations) =
+                crate::audio_host::worker::tests::count_allocations(|| {
+                    let report = parts
+                        .graph
+                        .process(
+                            graph_observation(positions.graph, positions.graph_time, frames),
+                            &inputs,
+                            out.buffers(frames),
+                        )
+                        .expect("graph");
+                    positions.graph = report.end_frame;
+                    positions.graph_time += scaled_frame_time(frames, 0);
+                    positions.graph_boundaries += 1;
+                    (report, process_playback(&mut parts, &mut positions, &mut submitter, frames))
+                });
+            assert_eq!(allocations, 0);
+            assert_eq!(report.delivery, GraphBoundaryDelivery::Delivered);
+            for channel in
+                [&out.monitor_left, &out.monitor_right, &out.stream_left, &out.stream_right]
+            {
+                assert_eq!(&channel[..frames], signal);
+            }
+            for (offset, stereo) in submitter.bytes.as_chunks::<6>().0.iter().enumerate() {
+                for (samples, bytes) in hits.iter_mut().zip(stereo.as_chunks::<3>().0) {
+                    let pcm = i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]);
+                    if pcm > 1 << 29 {
+                        samples.push(cycle * frames + offset);
+                    }
+                }
+            }
+        }
+        for samples in &hits {
+            assert!((62..=66).contains(&samples.len()), "unexpected cue length {}", samples.len());
+            assert!(samples.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        }
+        assert!(hits[0][0] < 5 * frames);
+        assert!(hits[1][0] > SIMULATION_TARGET_FILL - 4 * frames);
+    }
+}
+
+#[test]
+fn a_late_game_cue_survives_a_stalled_graph_and_the_microphone_keeps_playing() {
+    let profile = MixerProfile::default().with_low_latency(SYSTEM_SOURCE_ID, true).expect("enable");
+    let mut parts = simulation_parts_for(&profile);
+    let mut pos = activate(&mut parts);
+    let mut out = OutputStorage::new();
+    let frames = SIMULATION_PLAYBACK_PERIOD;
+    let mut submitter = ExactSubmitter::new(frames);
+    let bed = [0.0625; SIMULATION_PLAYBACK_PERIOD];
+    let mut cue = bed;
+    cue[48..112].fill(0.5);
+    let mut heard = Vec::new();
+    for cycle in 0..128 {
+        if !(80..84).contains(&cycle) {
+            publish_capture(&mut parts, &mut pos, frames, 0.25);
+            let left = if cycle == 84 { &cue } else { &bed };
+            let signal = GraphInputSignal::connected(left, &[0.0; SIMULATION_PLAYBACK_PERIOD]);
+            process_graph(&mut parts, &mut pos, frames, signal, &mut out);
+        }
+        let report = process_playback(&mut parts, &mut pos, &mut submitter, frames);
+        assert_eq!(report.delivery, PlaybackBoundaryDelivery::SubmittedActive);
+        if cycle < 76 {
+            continue;
+        }
+        for (offset, stereo) in submitter.bytes.as_chunks::<6>().0.iter().enumerate() {
+            let sample = |index| {
+                i32::from_le_bytes([0, stereo[index], stereo[index + 1], stereo[index + 2]])
+            };
+            assert!(sample(3) > 1 << 28);
+            if sample(0) > 1 << 30 {
+                heard.push(cycle * frames + offset);
+            }
+        }
+    }
+    assert!((62..=66).contains(&heard.len()), "cue samples {}", heard.len());
+    assert!(heard.windows(2).all(|pair| pair[1] == pair[0] + 1));
 }

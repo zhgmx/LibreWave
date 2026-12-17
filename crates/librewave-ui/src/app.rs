@@ -330,6 +330,7 @@ impl Shell {
                 && matches!(
                     command,
                     Command::SetMixerRoute { .. }
+                        | Command::SetMixerLowLatency { .. }
                         | Command::SetMixerFaders { .. }
                         | Command::SetMixerOutput { .. }
                         | Command::AddMixerInput { .. }
@@ -640,6 +641,7 @@ impl Shell {
             (Command::GetMixer, Response::Mixer { mixer })
             | (
                 Command::SetMixerRoute { .. }
+                | Command::SetMixerLowLatency { .. }
                 | Command::SetMixerFaders { .. }
                 | Command::SetMixerOutput { .. }
                 | Command::AddMixerInput { .. }

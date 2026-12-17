@@ -50,8 +50,24 @@ impl<'a> OutputBuffer<'a> {
     }
 }
 
+pub struct HeadphoneBuffer<'a> {
+    pub frames: &'a mut [[[f32; CHANNELS]; 2]],
+    pub queued_frames: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HeadphoneRoute {
+    low_latency: bool,
+    quiet_frames: usize,
+}
+
+impl HeadphoneRoute {
+    const IDLE: Self = Self { low_latency: false, quiet_frames: usize::MAX };
+}
+
 #[derive(Debug)]
 pub struct MixerEngine {
+    headphone_routes: [HeadphoneRoute; MAX_SOURCES],
     config: MixerConfig,
     controls: ControlSnapshot,
     control_consumer: ControlConsumer,
@@ -68,7 +84,75 @@ impl MixerEngine {
     ) -> Result<(Self, ControlStager), ControlMappingError> {
         let controls = compile_snapshot(&config, initial_controls, initial_outputs)?;
         let (stager, control_consumer) = ControlConsumer::channel(config);
-        Ok((Self { config, controls, control_consumer }, stager))
+        Ok((
+            Self {
+                config,
+                controls,
+                control_consumer,
+                headphone_routes: [HeadphoneRoute::IDLE; MAX_SOURCES],
+            },
+            stager,
+        ))
+    }
+
+    fn validate_block_size(
+        &self,
+        actual_frames: usize,
+        headphones: Option<&HeadphoneBuffer<'_>>,
+    ) -> Result<usize, ProcessError> {
+        let sample_count = actual_frames
+            .checked_mul(CHANNELS)
+            .ok_or(ProcessError::FrameSampleCountOverflow { actual_frames })?;
+        if actual_frames > self.config.max_frames() {
+            return Err(ProcessError::FrameCountExceedsMaximum {
+                maximum: self.config.max_frames(),
+                actual: actual_frames,
+            });
+        }
+
+        if let Some(output) = headphones
+            && output.frames.len() != actual_frames
+        {
+            return Err(ProcessError::HeadphoneLength {
+                expected: actual_frames,
+                actual: output.frames.len(),
+            });
+        }
+        Ok(sample_count)
+    }
+
+    fn apply_pending_controls(&mut self) -> bool {
+        let Some(controls) = self.control_consumer.take() else {
+            return false;
+        };
+        for (route, replaced) in self.headphone_routes.iter_mut().zip(controls.replaced) {
+            if replaced {
+                *route = HeadphoneRoute::IDLE;
+            }
+        }
+        self.controls = controls;
+        true
+    }
+
+    fn update_headphone_routes(
+        &mut self,
+        inputs: &[ValidatedInput<'_>; MAX_SOURCES],
+        frames: usize,
+        queued_frames: usize,
+    ) -> bool {
+        let mut split = false;
+        for (i, route) in self.headphone_routes.iter_mut().enumerate() {
+            let monitor = self.controls.monitor[i].coefficient != 0.0;
+            let audible =
+                monitor && self.controls.outputs[0].coefficient != 0.0 && inputs[i].active;
+            if route.quiet_frames >= queued_frames {
+                route.low_latency = self.controls.low_latency[i];
+            }
+            route.quiet_frames =
+                if audible { 0 } else { route.quiet_frames.saturating_add(frames) };
+            split |= route.low_latency && audible;
+        }
+        split
     }
 
     #[must_use]
@@ -86,16 +170,20 @@ impl MixerEngine {
         inputs: &[InputBuffer<'_>],
         outputs: &mut [OutputBuffer<'_>],
     ) -> Result<ProcessReport, ProcessError> {
-        let sample_count = actual_frames
-            .checked_mul(CHANNELS)
-            .ok_or(ProcessError::FrameSampleCountOverflow { actual_frames })?;
-        if actual_frames > self.config.max_frames() {
-            return Err(ProcessError::FrameCountExceedsMaximum {
-                maximum: self.config.max_frames(),
-                actual: actual_frames,
-            });
-        }
+        self.process_with_headphones(actual_frames, inputs, outputs, None)
+    }
 
+    /// # Errors
+    /// Returns the same errors as [`Self::process`] and rejects a headphone buffer
+    /// whose frame count differs from the block length.
+    pub fn process_with_headphones(
+        &mut self,
+        actual_frames: usize,
+        inputs: &[InputBuffer<'_>],
+        outputs: &mut [OutputBuffer<'_>],
+        mut headphones: Option<HeadphoneBuffer<'_>>,
+    ) -> Result<ProcessReport, ProcessError> {
+        let sample_count = self.validate_block_size(actual_frames, headphones.as_ref())?;
         let inputs = validate_inputs(&self.config, inputs, sample_count)?;
         let output_indices = validate_outputs(outputs, sample_count)?;
         if actual_frames == 0 {
@@ -105,12 +193,7 @@ impl MixerEngine {
             });
         }
 
-        let control_update_applied = if let Some(controls) = self.control_consumer.take() {
-            self.controls = controls;
-            true
-        } else {
-            false
-        };
+        let control_update_applied = self.apply_pending_controls();
         let mut source_meters = [StereoAccumulator::default(); MAX_SOURCES];
         let mut endpoint_meters = [StereoAccumulator::default(); OUTPUT_COUNT];
         let microphone_index = self.config.microphone_index();
@@ -124,15 +207,20 @@ impl MixerEngine {
         let microphone = inputs[microphone_index].samples.as_chunks::<CHANNELS>().0;
         let monitor_gain = f64::from(self.controls.outputs[0].coefficient);
         let stream_gain = f64::from(self.controls.outputs[1].coefficient);
+        let split = headphones.as_ref().is_some_and(|output| {
+            self.update_headphone_routes(&inputs, actual_frames, output.queued_frames)
+        });
         for (batch, mic_frames) in microphone.chunks(FRAMES_PER_BATCH).enumerate() {
             let start = batch * FRAMES_PER_BATCH;
             let end = start + mic_frames.len();
             let mut monitor = [[0.0_f64; CHANNELS]; FRAMES_PER_BATCH];
+            let mut headphone_mix = [[[0.0_f64; CHANNELS]; FRAMES_PER_BATCH]; 2];
             let mut stream = [[0.0_f64; CHANNELS]; FRAMES_PER_BATCH];
             for (source, input) in inputs.iter().enumerate() {
                 if !input.active {
                     continue;
                 }
+                let group = usize::from(self.headphone_routes[source].low_latency);
                 let to_monitor = f64::from(self.controls.monitor[source].coefficient);
                 let to_stream = f64::from(self.controls.stream[source].coefficient);
                 let meter = &mut source_meters[source];
@@ -140,7 +228,11 @@ impl MixerEngine {
                 for (offset, frame) in frames.iter().enumerate() {
                     for (channel, &sample) in frame.iter().enumerate() {
                         meter.observe(channel, sample);
-                        monitor[offset][channel] += f64::from(sample) * to_monitor;
+                        let contribution = f64::from(sample) * to_monitor;
+                        monitor[offset][channel] += contribution;
+                        if split {
+                            headphone_mix[group][offset][channel] += contribution;
+                        }
                         stream[offset][channel] += f64::from(sample) * to_stream;
                     }
                 }
@@ -150,6 +242,19 @@ impl MixerEngine {
                     let index = (start + offset) * CHANNELS + channel;
                     let mic = sample.clamp(-1.0, 1.0);
                     let monitored = clip_mix(monitor[offset][channel] * monitor_gain);
+                    if let Some(output) = &mut headphones {
+                        let [normal, early] = &mut output.frames[start + offset];
+                        if split {
+                            normal[channel] =
+                                headphone_sample(headphone_mix[0][offset][channel] * monitor_gain);
+                            early[channel] =
+                                headphone_sample(headphone_mix[1][offset][channel] * monitor_gain);
+                        } else {
+                            normal[channel] =
+                                headphone_sample(monitor[offset][channel] * monitor_gain);
+                            early[channel] = 0.0;
+                        }
+                    }
                     let streamed = clip_mix(stream[offset][channel] * stream_gain);
                     outputs[microphone_output].samples[index] = mic;
                     outputs[monitor_output].samples[index] = monitored;
@@ -166,6 +271,12 @@ impl MixerEngine {
             meters: finish_block(&self.config, &source_meters, &endpoint_meters, actual_frames),
         })
     }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn headphone_sample(sample: f64) -> f32 {
+    let limit = f64::from(f32::MAX).sqrt();
+    sample.clamp(-limit, limit) as f32
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -211,6 +322,7 @@ pub enum ProcessError {
     DuplicateOutput(EndpointId),
     InputLength { source: SourceId, expected: usize, actual: usize },
     OutputLength { endpoint: EndpointId, expected: usize, actual: usize },
+    HeadphoneLength { expected: usize, actual: usize },
     NonFiniteInput { source: SourceId, sample_index: usize },
 }
 
@@ -245,6 +357,9 @@ impl fmt::Display for ProcessError {
                 "{} output has {actual} samples; expected {expected}",
                 endpoint.display_name()
             ),
+            Self::HeadphoneLength { expected, actual } => {
+                write!(formatter, "headphone output has {actual} frames, expected {expected}")
+            }
             Self::NonFiniteInput { source, sample_index } => {
                 write!(formatter, "source {source} sample {sample_index} is not finite")
             }

@@ -629,7 +629,9 @@ impl ComposedAudioHost {
         let dsp = layout.controls(profile);
         let deadline = Instant::now() + CONTROL_HANDOFF_TIMEOUT;
         let controls = loop {
-            match control.try_prepare_controls(&dsp, profile.outputs) {
+            match control.try_prepare_controls(&dsp, profile.outputs, |slot| {
+                self.layout.source(slot) != layout.source(slot)
+            }) {
                 Ok(prepared) => break prepared,
                 Err(BridgeControlError::Stage(librewave_engine::StageError::Full))
                     if control.state() == BridgeState::Active && Instant::now() < deadline =>

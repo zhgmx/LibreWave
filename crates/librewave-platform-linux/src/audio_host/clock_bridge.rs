@@ -21,8 +21,11 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 const METER_WINDOW_BLOCKS: NonZeroUsize = NonZeroUsize::new(256).expect("nonempty meter window");
 
+mod headphones;
 pub(super) mod observation;
 mod spsc;
+
+use headphones::{HEADPHONE_CHANNELS, HeadphonePlayback};
 
 pub use observation::{
     CaptureClockObservation, GraphClockObservation, GraphClockObservationError,
@@ -495,6 +498,7 @@ struct SharedAttempt {
     capture_guard: usize,
     playback_target: usize,
     playback_guard: usize,
+    graph_quantum: AtomicUsize,
 }
 
 impl SharedAttempt {
@@ -563,7 +567,7 @@ impl Drop for ActivityGuard<'_> {
 pub struct ClockBridgeControl {
     stager: ControlStager,
     capture_fill_observer: FillObserver<WAVE3_CAPTURE_CHANNELS>,
-    playback_fill_observer: FillObserver<WAVE3_PLAYBACK_CHANNELS>,
+    playback_fill_observer: FillObserver<HEADPHONE_CHANNELS>,
     shared: Arc<SharedAttempt>,
 }
 
@@ -687,15 +691,18 @@ impl ClockBridgeControl {
         profile: &MixerProfile,
     ) -> Result<librewave_engine::PreparedControls, BridgeControlError> {
         let controls = profile_controls(profile).map_err(BridgeControlError::Profile)?;
-        self.try_prepare_controls(&controls, profile.outputs)
+        self.stager.try_prepare(&controls, profile.outputs).map_err(BridgeControlError::Stage)
     }
 
     pub(super) fn try_prepare_controls(
         &mut self,
         controls: &[SourceControls],
         outputs: OutputControls,
+        replaced: impl Fn(librewave_core::SourceId) -> bool,
     ) -> Result<librewave_engine::PreparedControls, BridgeControlError> {
-        self.stager.try_prepare(controls, outputs).map_err(BridgeControlError::Stage)
+        self.stager
+            .try_prepare_layout(controls, outputs, replaced)
+            .map_err(BridgeControlError::Stage)
     }
 
     pub fn begin_teardown(&mut self) {
@@ -847,7 +854,7 @@ impl ClockBridgeParts {
             spsc::channel::<WAVE3_CAPTURE_CHANNELS>(config.capture.fifo_capacity_frames)
                 .map_err(map_ring_build)?;
         let (playback_producer, playback_consumer, playback_fill_observer) =
-            spsc::channel::<WAVE3_PLAYBACK_CHANNELS>(config.playback.fifo_capacity_frames)
+            spsc::channel::<HEADPHONE_CHANNELS>(config.playback.fifo_capacity_frames)
                 .map_err(map_ring_build)?;
         let (capture_observation_publisher, capture_observation_reader) =
             observation::copy_slot::<CaptureClockObservation>();
@@ -875,6 +882,7 @@ impl ClockBridgeParts {
             capture_guard: config.capture.startup_guard_frames,
             playback_target: config.playback.startup_target_frames,
             playback_guard: config.playback.startup_guard_frames,
+            graph_quantum: AtomicUsize::new(0),
         });
         let maximum_graph_samples = config
             .maximum_graph_quantum_frames
@@ -934,6 +942,8 @@ impl ClockBridgeParts {
                     },
                     microphone_output: allocate_zeroed(maximum_graph_samples)?,
                     monitor_output: allocate_zeroed(monitor_samples)?,
+                    headphones: allocate_zeroed(maximum_graph_samples)?,
+                    queued_frames: 0,
                     silent_input: allocate_zeroed(maximum_graph_samples)?,
                     stream_output: allocate_zeroed(maximum_graph_samples)?,
                 },
@@ -947,6 +957,10 @@ impl ClockBridgeParts {
                 capture_fill_observer: capture_fill_observer.clone(),
                 graph_observation_reader,
                 estimator: ClockRateEstimator::new(config.playback.estimator),
+                headphones: HeadphonePlayback::new(
+                    config.playback.matcher,
+                    playback_output_samples,
+                )?,
                 matcher: playback_matcher,
                 controller: RateMatchController::new(config.playback.controller),
                 input: allocate_zeroed(playback_input_samples)?,
@@ -1318,7 +1332,7 @@ pub enum GraphBoundaryDelivery {
 
 pub struct GraphClockProcessor {
     capture_consumer: Consumer<WAVE3_CAPTURE_CHANNELS>,
-    playback_producer: Producer<WAVE3_PLAYBACK_CHANNELS>,
+    playback_producer: Producer<HEADPHONE_CHANNELS>,
     capture_observation_reader: CopySlotReader<CaptureClockObservation>,
     graph_observation_publisher: CopySlotPublisher<GraphClockObservation>,
     capture_estimator: ClockRateEstimator,
@@ -1342,6 +1356,8 @@ struct GraphMixer {
     software_input: Vec<Vec<f32>>,
     microphone_output: Vec<f32>,
     monitor_output: Vec<f32>,
+    headphones: Vec<[[f32; 2]; 2]>,
+    queued_frames: usize,
     silent_input: Vec<f32>,
     stream_output: Vec<f32>,
 }
@@ -1414,6 +1430,10 @@ impl GraphMixer {
             };
             engine_inputs[index + 1] = InputBuffer::new(source, &samples[..sample_count]);
         }
+        let headphones = capture.map(|_| librewave_engine::HeadphoneBuffer {
+            frames: &mut self.headphones[range.start / 2..range.end / 2],
+            queued_frames: self.queued_frames + range.start / 2,
+        });
         let monitor = &mut self.monitor_output[range];
         let mut engine_outputs = [
             OutputBuffer::new(EndpointId::Microphone, &mut self.microphone_output[..sample_count]),
@@ -1422,7 +1442,12 @@ impl GraphMixer {
         ];
         let engine_report = self
             .engine
-            .process(frames, &engine_inputs[..=self.software_sources.len()], &mut engine_outputs)
+            .process_with_headphones(
+                frames,
+                &engine_inputs[..=self.software_sources.len()],
+                &mut engine_outputs,
+                headphones,
+            )
             .map_err(|error| mark_fault(shared, BridgeError::Engine(error)))?;
         validate_graph_samples(shared, &self.microphone_output[..sample_count])?;
         validate_graph_samples(shared, monitor)?;
@@ -1765,6 +1790,9 @@ impl GraphClockProcessor {
         };
 
         let mut control_update_applied = false;
+        self.mixer.queued_frames = self.playback_producer.queued_frames().map_err(|error| {
+            mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WavePlayback))
+        })?;
         let mut monitor_start = 0;
         let engine_report = loop {
             let capture_start = monitor_start / WAVE3_PLAYBACK_CHANNELS;
@@ -1785,7 +1813,7 @@ impl GraphClockProcessor {
         };
         let playback_fifo_step = self
             .playback_producer
-            .prepare_push(&self.mixer.monitor_output[..playback_samples])
+            .prepare_push(self.mixer.headphones[..playback_frames].as_flattened().as_flattened())
             .map_err(|error| {
                 mark_fault(&self.shared, map_push(error, BridgeClockDomain::WavePlayback))
             })?;
@@ -1814,6 +1842,9 @@ impl GraphClockProcessor {
         }
 
         capture_fifo_step.commit();
+        if self.shared.graph_quantum.load(Ordering::Relaxed) == 0 {
+            self.shared.graph_quantum.store(quantum_frames, Ordering::Release);
+        }
         playback_fifo_step.commit();
         if let Some(step) = capture_observation_step {
             step.commit();
@@ -1974,10 +2005,11 @@ pub enum PlaybackBoundaryDelivery {
 }
 
 pub struct PlaybackEgress {
-    consumer: Consumer<WAVE3_PLAYBACK_CHANNELS>,
+    consumer: Consumer<HEADPHONE_CHANNELS>,
     capture_fill_observer: FillObserver<WAVE3_CAPTURE_CHANNELS>,
     graph_observation_reader: CopySlotReader<GraphClockObservation>,
     estimator: ClockRateEstimator,
+    headphones: HeadphonePlayback,
     matcher: RateMatcher,
     controller: RateMatchController,
     input: Vec<f32>,
@@ -2173,8 +2205,23 @@ impl PlaybackEgress {
                 },
             )
         })?;
+        let headphone_step = self
+            .headphones
+            .prepare(
+                &mut self.consumer,
+                &mut self.input,
+                &headphones::PlaybackWindow {
+                    fill,
+                    skip_frames,
+                    input_frames,
+                    period_frames: self.period_frames,
+                    quantum: self.shared.graph_quantum.load(Ordering::Acquire),
+                    measured: candidate_ratio,
+                },
+            )
+            .map_err(|error| mark_fault(&self.shared, error))?;
         let fifo_step =
-            self.consumer.peek_after(skip_frames, &mut self.input[..input_samples]).map_err(
+            self.consumer.peek_regular(skip_frames, &mut self.input[..input_samples]).map_err(
                 |error| mark_fault(&self.shared, map_peek(error, BridgeClockDomain::WavePlayback)),
             )?;
         cycle.process(&self.input[..input_samples]).map_err(|error| {
@@ -2183,6 +2230,7 @@ impl PlaybackEgress {
                 BridgeError::Asrc { domain: BridgeClockDomain::WavePlayback, error },
             )
         })?;
+        self.headphones.combine(headphone_step, &mut self.output);
         encode_s24_3le(&self.output, WAVE3_PLAYBACK_CHANNELS, &mut self.encoded)
             .map_err(|error| mark_fault(&self.shared, BridgeError::Packed(error)))?;
         if submits_period {
@@ -2247,6 +2295,7 @@ impl PlaybackEgress {
         }
 
         fifo_step.commit();
+        self.headphones.cursor = headphone_step;
         if let Some(step) = graph_observation_step {
             step.commit();
         }

@@ -12,6 +12,12 @@ Use **Monitor** for the Wave:3 headphones and **Stream** for the mix you send to
 
 After a reboot or reconnect, the first device read can restore saved hardware levels. **Read controls** can also restore Clipguard, Low-cut, LED and Gain Lock settings. If the level dots stay dark, hover over the microphone to check whether the [LED mapping](protocol-evidence.md#level-leds-on-api-54) is known.
 
+## Hear an input sooner
+
+Select the pencil on **System** or another software input and switch on **Low latency**. This shortens the wait for every app on that input in the Wave:3 headphones. The virtual Monitor and Stream mixes keep their original timing. If audio is playing, pause all apps on that input briefly so the queued sound can finish before the change takes effect.
+
+Game starts with low latency on in new and reset mixers. Existing inputs keep their saved timing. Use the same setting for inputs that need to stay in sync. If you hear gaps under heavy load, turn it off to give that input more time to absorb delays.
+
 ## Route an application
 
 1. Select **Add input** or choose an existing input.

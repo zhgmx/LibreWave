@@ -44,10 +44,13 @@ impl<const CHANNELS: usize> Producer<CHANNELS> {
         self.write_sequence
     }
 
-    pub(super) fn free_frames(&self) -> Result<usize, RingSequenceError> {
+    pub(super) fn queued_frames(&self) -> Result<usize, RingSequenceError> {
         let read_sequence = self.shared.published_read_sequence.load(Ordering::Acquire);
-        let fill = self.shared.fill_frames(self.write_sequence, read_sequence)?;
-        Ok(self.shared.capacity_frames() - fill)
+        self.shared.fill_frames(self.write_sequence, read_sequence)
+    }
+
+    pub(super) fn free_frames(&self) -> Result<usize, RingSequenceError> {
+        Ok(self.shared.capacity_frames() - self.queued_frames()?)
     }
 
     pub(super) fn check_capacity(&self, frames: usize) -> Result<usize, RingPushError> {
@@ -151,10 +154,19 @@ impl<const CHANNELS: usize> Consumer<CHANNELS> {
         skip: usize,
         output: &mut [f32],
     ) -> Result<PreparedRead<'_, CHANNELS>, RingPeekError> {
-        if !output.len().is_multiple_of(CHANNELS) {
-            return Err(RingPeekError::PartialFrame { samples: output.len(), channels: CHANNELS });
+        self.peek_frames(skip, output, |frame| frame)
+    }
+
+    pub(super) fn peek_frames<const OUT: usize>(
+        &mut self,
+        skip: usize,
+        output: &mut [f32],
+        select: impl Fn([f32; CHANNELS]) -> [f32; OUT],
+    ) -> Result<PreparedRead<'_, CHANNELS>, RingPeekError> {
+        if !output.len().is_multiple_of(OUT) {
+            return Err(RingPeekError::PartialFrame { samples: output.len(), channels: OUT });
         }
-        let output_frames = output.len() / CHANNELS;
+        let output_frames = output.len() / OUT;
         let frames = skip
             .checked_add(output_frames)
             .ok_or(RingPeekError::Sequence(RingSequenceError::Overflow))?;
@@ -170,13 +182,14 @@ impl<const CHANNELS: usize> Consumer<CHANNELS> {
             .ok_or(RingPeekError::Sequence(RingSequenceError::Overflow))?;
         let segments =
             self.shared.segments(start, output_frames).map_err(RingPeekError::Sequence)?;
-        let mut remaining_frames = output.as_chunks_mut::<CHANNELS>().0;
+        let mut remaining_frames = output.as_chunks_mut::<OUT>().0;
         for slots in segments {
             let (destination, rest) = remaining_frames.split_at_mut(slots.len());
             for (frame, slot) in destination.iter_mut().zip(slots) {
                 // SAFETY: both segments were published before the acquired write sequence.
                 // The producer cannot reuse either until the reader commits.
-                *frame = unsafe { *slot.get() };
+                let source = unsafe { *slot.get() };
+                *frame = select(source);
             }
             remaining_frames = rest;
         }

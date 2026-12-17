@@ -176,6 +176,8 @@ impl MixRoute {
 #[serde(deny_unknown_fields)]
 pub struct SourceControls {
     source: SourceId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    low_latency: bool,
     monitor: MixRoute,
     stream: MixRoute,
 }
@@ -183,12 +185,22 @@ pub struct SourceControls {
 impl SourceControls {
     #[must_use]
     pub const fn new(source: SourceId, monitor: MixRoute, stream: MixRoute) -> Self {
-        Self { source, monitor, stream }
+        Self { source, monitor, stream, low_latency: false }
     }
 
     #[must_use]
     pub const fn source(self) -> SourceId {
         self.source
+    }
+
+    #[must_use]
+    pub const fn low_latency(self) -> bool {
+        self.low_latency
+    }
+
+    #[must_use]
+    pub const fn for_slot(self, source: SourceId) -> Self {
+        Self { source, ..self }
     }
 
     #[must_use]
@@ -375,11 +387,32 @@ impl MixerProfile {
             .find(|s| s.controls.source() == source)
             .ok_or(MixerProfileError::UnknownSource(source))?
             .controls;
-        *controls = SourceControls::new(
-            source,
-            MixRoute::new(controls.monitor().enabled(), monitor),
-            MixRoute::new(controls.stream().enabled(), stream),
-        );
+        controls.monitor.fader = monitor;
+        controls.stream.fader = stream;
+        next.advance_generation()?;
+        Ok(next)
+    }
+
+    /// # Errors
+    /// Returns an error for the microphone, a missing source or an exhausted generation.
+    pub fn with_low_latency(
+        &self,
+        source: SourceId,
+        enabled: bool,
+    ) -> Result<Self, MixerProfileError> {
+        if source == self.microphone_source {
+            return Err(MixerProfileError::MicrophoneLatency);
+        }
+        let mut next = self.clone();
+        let input = next
+            .sources
+            .iter_mut()
+            .find(|s| s.controls.source() == source)
+            .ok_or(MixerProfileError::UnknownSource(source))?;
+        if input.controls.low_latency == enabled {
+            return Ok(next);
+        }
+        input.controls.low_latency = enabled;
         next.advance_generation()?;
         Ok(next)
     }
@@ -409,6 +442,9 @@ impl MixerProfile {
             let source =
                 self.source(expected.id).ok_or(MixerProfileError::UnknownSource(expected.id))?;
             validate_source(source, expected)?;
+        }
+        if self.source(self.microphone_source).is_some_and(|mic| mic.controls.low_latency) {
+            return Err(MixerProfileError::MicrophoneLatency);
         }
         if self.next_source_id < 3 {
             return Err(MixerProfileError::SourceIdExhausted);
@@ -511,7 +547,10 @@ impl MixerProfile {
             profile.sources.push(MixerSourceSnapshot {
                 role: SourceRole::Software,
                 name: input.name().to_owned(),
-                controls: SourceControls::new(source, unity, unity),
+                controls: SourceControls {
+                    low_latency: input == DefaultInput::Game,
+                    ..SourceControls::new(source, unity, unity)
+                },
             });
         }
         profile.next_source_id = id;
@@ -636,6 +675,7 @@ fn validate_source(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MixerProfileError {
     MicrophoneSource,
+    MicrophoneLatency,
     SourceIdExhausted,
     InvalidOrder,
     InvalidAssignment,
@@ -652,6 +692,9 @@ impl fmt::Display for MixerProfileError {
             Self::InvalidOrder => formatter.write_str("input position is outside the layout"),
             Self::InvalidAssignment => {
                 formatter.write_str("application assignment is invalid or exceeds the limit")
+            }
+            Self::MicrophoneLatency => {
+                formatter.write_str("low latency is available only for software audio")
             }
             Self::MicrophoneSource => formatter.write_str("the microphone source must be source 1"),
             Self::SourceCount { actual } => {
@@ -843,6 +886,7 @@ mod tests {
 mod input_tests {
     use super::*;
     use crate::InputName;
+    use serde_json::json;
 
     #[test]
     fn assignments_follow_identity_and_deleted_inputs_fall_back_to_system() {
@@ -879,6 +923,50 @@ mod input_tests {
             profile.sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["Microphone", "System", "Music", "Browser", "Voice Chat", "Game"]
         );
+    }
+
+    #[test]
+    fn only_the_game_preset_starts_with_low_latency_and_edits_follow_identity() {
+        let profile = MixerProfile::first_run(&[]);
+        let game = SourceId::new(6);
+        let enabled = |profile: &MixerProfile| {
+            profile
+                .sources
+                .iter()
+                .filter(|source| source.controls.low_latency())
+                .map(|source| source.controls.source())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(enabled(&profile), [game]);
+        let profile = profile
+            .renamed(game, InputName::try_new("Players").expect("name"))
+            .expect("rename")
+            .moved(game, 0)
+            .expect("move")
+            .with_input(InputName::try_new("Game").expect("name"))
+            .expect("custom")
+            .with_faders(game, FaderGain::MIN, FaderGain::MAX)
+            .expect("faders")
+            .with_route(game, MixTarget::Stream, MixRoute::new(false, FaderGain::MIN))
+            .expect("route");
+        assert_eq!(enabled(&profile), [game]);
+        let disabled = profile.with_low_latency(game, false).expect("opt out");
+        assert_eq!(enabled(&disabled), [] as [SourceId; 0]);
+        let restored = disabled.reset(&[]).expect("defaults");
+        assert_eq!(enabled(&restored), [SourceId::new(disabled.next_source_id + 3)]);
+    }
+
+    #[test]
+    fn existing_inputs_keep_normal_latency_and_the_microphone_cannot_opt_in() {
+        let profile = MixerProfile::first_run(&[]);
+        let mut saved = serde_json::to_value(&profile).expect("serialize");
+        let old_game = saved["sources"][5]["controls"].as_object_mut().expect("Game controls");
+        assert_eq!(old_game.remove("low_latency"), Some(json!(true)));
+        let old: MixerProfile = serde_json::from_value(saved.clone()).expect("existing profile");
+        assert!(old.sources.iter().all(|s| !s.controls.low_latency()));
+        assert_eq!(serde_json::to_value(old).expect("save"), saved);
+        saved["sources"][0]["controls"]["low_latency"] = json!(true);
+        assert!(serde_json::from_value::<MixerProfile>(saved).is_err());
     }
 
     #[test]

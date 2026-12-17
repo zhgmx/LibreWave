@@ -589,6 +589,22 @@ impl Daemon {
                     self.set_mixer_route(expected_generation, source, target, route, origin)?;
                 Ok(Response::MixerChanged { mixer })
             }
+            Command::SetMixerLowLatency { expected_generation, source, enabled } => {
+                self.check_mixer_generation(expected_generation)?;
+                let next = self
+                    .snapshot()
+                    .mixer
+                    .profile
+                    .with_low_latency(source, enabled)
+                    .map_err(mixer_profile_error)?;
+                let mixer = if next.generation == expected_generation {
+                    self.end_preview()?;
+                    self.snapshot().mixer.clone()
+                } else {
+                    self.commit_mixer_profile(next, origin)?
+                };
+                Ok(Response::MixerChanged { mixer })
+            }
             Command::SetMixerFaders { expected_generation, source, monitor, stream } => {
                 self.set_mixer_faders(expected_generation, source, monitor, stream, origin)
             }
@@ -1774,6 +1790,12 @@ fn mixer_profile_error(error: librewave_core::MixerProfileError) -> IpcError {
     match error {
         librewave_core::MixerProfileError::GenerationExhausted => {
             IpcError { kind: IpcErrorKind::MixerGenerationExhausted, message: error.to_string() }
+        }
+        librewave_core::MixerProfileError::MicrophoneLatency => {
+            IpcError { kind: IpcErrorKind::InvalidRequest, message: error.to_string() }
+        }
+        librewave_core::MixerProfileError::UnknownSource(id) => {
+            IpcError { kind: IpcErrorKind::MixerSourceNotFound { id }, message: error.to_string() }
         }
         other => internal_error(format!("validated mixer profile update failed: {other}")),
     }
