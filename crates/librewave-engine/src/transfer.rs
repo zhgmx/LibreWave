@@ -149,6 +149,7 @@ pub(crate) struct RuntimeRoute {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ControlSnapshot {
+    pub(crate) low_latency: [bool; MAX_SOURCES],
     pub(crate) monitor: [RuntimeRoute; MAX_SOURCES],
     pub(crate) stream: [RuntimeRoute; MAX_SOURCES],
     pub(crate) outputs: [RuntimeRoute; 2],
@@ -156,6 +157,7 @@ pub(crate) struct ControlSnapshot {
 
 impl ControlSnapshot {
     const EMPTY: Self = Self {
+        low_latency: [false; MAX_SOURCES],
         monitor: [RuntimeRoute { coefficient: 0.0 }; MAX_SOURCES],
         stream: [RuntimeRoute { coefficient: 0.0 }; MAX_SOURCES],
         outputs: [RuntimeRoute { coefficient: 0.0 }; 2],
@@ -188,6 +190,7 @@ pub(crate) fn compile_snapshot(
             return Err(ControlMappingError::DuplicateSource(controls.source()));
         }
         present[index] = true;
+        snapshot.low_latency[index] = controls.low_latency();
         snapshot.monitor[index] = compile_route(controls.monitor());
         snapshot.stream[index] = compile_route(controls.stream());
     }

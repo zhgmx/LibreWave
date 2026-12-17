@@ -59,12 +59,11 @@ impl InputLayout {
         let muted = MixRoute::new(false, FaderGain::UNITY);
         std::array::from_fn(|index| {
             let slot = SourceId::new(u16::try_from(index + 1).expect("bounded slot"));
-            self.source(slot).and_then(|source| profile.source(source)).map_or(
-                SourceControls::new(slot, muted, muted),
-                |source| {
-                    SourceControls::new(slot, source.controls.monitor(), source.controls.stream())
-                },
-            )
+            self.source(slot)
+                .and_then(|source| profile.source(source))
+                .map_or(SourceControls::new(slot, muted, muted), |source| {
+                    source.controls.for_slot(slot)
+                })
         })
     }
 }
@@ -100,6 +99,11 @@ mod tests {
             dsp[2],
             SourceControls::new(SourceId::new(3), monitor, MixRoute::new(true, FaderGain::UNITY))
         );
+        assert!(dsp[5].low_latency());
+        let next = next.with_low_latency(SourceId::new(7), true).expect("enable");
+        let reassigned = updated.controls(&next);
+        assert!(reassigned[2].low_latency());
+        assert!(!reassigned[6].low_latency());
         for id in [MICROPHONE_SOURCE_ID, SYSTEM_SOURCE_ID, SourceId::new(4)] {
             assert_eq!(updated.source(id), Some(id));
             assert_eq!(dsp[usize::from(id.get() - 1)], next.source(id).expect("existing").controls);

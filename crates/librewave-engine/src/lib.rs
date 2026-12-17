@@ -12,7 +12,9 @@ pub use config::{
     CHANNELS, ConfigError, MAX_SOURCES, MIXER_FORMAT, MixerConfig, MixerFormat, SAMPLE_RATE_HZ,
     SampleLayout, SampleRepresentation,
 };
-pub use engine::{InputBuffer, MixerEngine, OutputBuffer, ProcessError, ProcessReport};
+pub use engine::{
+    HeadphoneBuffer, InputBuffer, MixerEngine, OutputBuffer, ProcessError, ProcessReport,
+};
 pub use meter::{BlockMeters, ChannelMeter, SourceMeter, StereoMeter};
 pub use meter_transfer::{MeterPublisher, MeterReader};
 pub use rate_estimation::{
