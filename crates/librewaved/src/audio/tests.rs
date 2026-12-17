@@ -521,6 +521,40 @@ fn a_failed_service_lookup_during_resume_preserves_the_graph_identity() {
 }
 
 #[test]
+fn failed_pipewire_probes_keep_only_a_healthy_graph_running() {
+    use librewave_core::ServiceFailureReason::{NotInstalled, NotRunning, PermissionDenied};
+
+    let device = candidate();
+    for failure in [NotRunning, NotInstalled, PermissionDenied] {
+        let (mut audio, control) = supervisor();
+        tick(&mut audio, Some(&device), true);
+        let unavailable = ReconcileContext {
+            candidate: Some(&device),
+            pipewire: &ServiceState::Unavailable { reason: failure },
+            wireplumber: &ServiceState::Available,
+            invocations: &HostServiceInvocations::default(),
+            allow_start: true,
+        };
+        reconcile(&mut audio, unavailable);
+        assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+        assert!(!control.events.borrow().contains(&"cleanup"));
+
+        control.progress_error.set(true);
+        reconcile(&mut audio, unavailable);
+        assert!(control.events.borrow().contains(&"cleanup"));
+        assert_eq!(reason(&audio), MixerInactiveReason::HostServicesUnavailable);
+
+        audio.retry_at = Instant::now();
+        control.progress_error.set(false);
+        reconcile(&mut audio, unavailable);
+        assert_eq!(control.creates.get(), 1);
+        tick(&mut audio, Some(&device), true);
+        assert_eq!(control.creates.get(), 2);
+        assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    }
+}
+
+#[test]
 fn inconclusive_service_probes_do_not_interrupt_a_healthy_attempt() {
     use librewave_core::ServiceFailureReason::{NotRunning, ProbeFailed};
 
