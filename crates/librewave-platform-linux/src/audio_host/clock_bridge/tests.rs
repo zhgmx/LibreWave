@@ -1955,6 +1955,88 @@ fn fifo_shortage_and_overflow_are_terminal() {
 }
 
 #[test]
+fn short_graph_gaps_consume_capture_once_and_preserve_the_live_stereo_block() {
+    for (frames, missing) in [(32, 64), (32, 1024), (96, 192), (256, 768), (256, 1024)] {
+        let mut parts = simulation_parts();
+        let mut positions = prime_with_quantum(
+            &mut parts,
+            frames,
+            SIMULATION_CAPTURE_PERIOD,
+            SIMULATION_PLAYBACK_PERIOD,
+        );
+        parts.control.activate().expect("active bridge");
+        let left = [0.125; 256];
+        let right = [-0.125; 256];
+        let mut output = OutputStorage::new();
+        publish_capture(&mut parts, &mut positions, missing, 0.25);
+        publish_capture(&mut parts, &mut positions, frames, 0.25);
+        let before = parts.graph.playback_producer.write_sequence();
+        let observed = graph_observation(
+            positions.graph + u64::try_from(missing).expect("gap frames"),
+            positions.graph_time + scaled_frame_time(missing, 0),
+            frames,
+        );
+        let (report, allocations) = crate::audio_host::worker::tests::count_allocations(|| {
+            parts.graph.process(
+                observed,
+                &[GraphInput {
+                    source: SYSTEM_SOURCE_ID,
+                    signal: GraphInputSignal::connected(&left[..frames], &right[..frames]),
+                }],
+                output.buffers(frames),
+            )
+        });
+        assert_eq!(allocations, 0);
+        let report = report.expect("small gap");
+        assert_eq!(report.delivery, GraphBoundaryDelivery::Delivered);
+        let total = missing + frames;
+        assert!(report.capture_input_frames.abs_diff(total) <= total.div_ceil(40));
+        assert_eq!(
+            parts.graph.playback_producer.write_sequence() - before,
+            u64::try_from(total).expect("frame count")
+        );
+        let fill = parts.playback.consumer.available_frames().expect("queued audio");
+        let mut queued = vec![0.0; fill * 2];
+        parts.playback.consumer.peek_exact(&mut queued).expect("monitor queue");
+        for (index, samples) in queued[(fill - total) * 2..].as_chunks::<2>().0.iter().enumerate() {
+            let delta = if index < missing { 0.0 } else { 0.125 };
+            assert!((samples[0] - 0.25 - delta).abs() < 0.0001);
+            assert!((samples[1] - 0.25 + delta).abs() < 0.0001);
+        }
+        assert!(output.stream_left[..frames].iter().all(|x| (*x - 0.375).abs() < 0.0001));
+        assert!(output.stream_right[..frames].iter().all(|x| (*x - 0.125).abs() < 0.0001));
+    }
+}
+
+#[test]
+fn short_graph_gaps_require_whole_blocks_within_the_preallocated_capacity() {
+    for missing in [1, 31, 33, 1025, 1056] {
+        let mut parts = simulation_parts();
+        let positions = prime_with_quantum(
+            &mut parts,
+            32,
+            SIMULATION_CAPTURE_PERIOD,
+            SIMULATION_PLAYBACK_PERIOD,
+        );
+        parts.control.activate().expect("active bridge");
+        let next = graph_observation(
+            positions.graph + u64::try_from(missing).expect("skipped frames"),
+            positions.graph_time + scaled_frame_time(missing, 0),
+            32,
+        );
+        let mut output = OutputStorage::new();
+        assert!(matches!(
+            parts.graph.process(
+                next,
+                &[GraphInput { source: SYSTEM_SOURCE_ID, signal: GraphInputSignal::unconnected() }],
+                output.buffers(32)
+            ),
+            Err(BridgeError::Discontinuity { .. })
+        ));
+    }
+}
+
+#[test]
 fn one_missing_graph_period_advances_both_fifos_without_publishing_a_fake_clock() {
     let mut parts = simulation_parts();
     let mut positions = activate(&mut parts);

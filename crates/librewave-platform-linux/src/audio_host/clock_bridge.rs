@@ -1398,22 +1398,26 @@ impl GraphClockProcessor {
         Ok(true)
     }
 
-    pub(super) fn can_bridge_gap(&self, next: GraphClockObservation) -> bool {
-        let Some(previous) = self.last_observation else { return false };
-        let Ok(frames) = u32::try_from(next.quantum_frames()) else { return false };
-        let frames = u64::from(frames);
+    pub(super) fn gap_frames(&self, next: GraphClockObservation) -> Option<usize> {
+        let previous = self.last_observation?;
+        let quantum = next.quantum_frames();
         let clock = next.clock();
         if self.shared.state() != BridgeState::Active
-            || self.fixed_quantum != Some(next.quantum_frames())
+            || self.fixed_quantum != Some(quantum)
             || clock.epoch() != previous.epoch()
-            || clock.frame_position().get().checked_sub(previous.frame_position().get())
-                != Some(2 * frames)
         {
-            return false;
+            return None;
         }
-        let elapsed = clock.monotonic_time().get().saturating_sub(previous.monotonic_time().get());
-        let period = frames * 1_000_000_000 / u64::from(super::pcm::WAVE3_PCM_RATE_HZ);
-        elapsed.abs_diff(2 * period) < period / 2
+        let advance = clock.frame_position().get().checked_sub(previous.frame_position().get())?;
+        let missing = usize::try_from(advance).ok()?.checked_sub(quantum)?;
+        if missing == 0 || missing > self.maximum_quantum || !missing.is_multiple_of(quantum) {
+            return None;
+        }
+        let elapsed = clock.monotonic_time().get().checked_sub(previous.monotonic_time().get())?;
+        let rate = u64::from(super::pcm::WAVE3_PCM_RATE_HZ);
+        let expected = advance * 1_000_000_000 / rate;
+        let tolerance = u64::try_from(quantum).ok()? * 1_000_000_000 / rate / 2;
+        (elapsed.abs_diff(expected) < tolerance).then_some(missing)
     }
 
     /// # Errors
@@ -1470,7 +1474,7 @@ impl GraphClockProcessor {
             true,
         )
         .map_err(|error| mark_fault(&self.shared, error))?;
-        let mut missed = false;
+        let mut missing_frames = 0;
         if let Some(previous) = self.last_observation {
             let expected = checked_end(
                 BridgeClockDomain::PipeWireGraph,
@@ -1478,16 +1482,17 @@ impl GraphClockProcessor {
                 quantum_frames,
             )
             .map_err(|error| mark_fault(&self.shared, error))?;
-            missed = expected != graph_start_frame;
-            if missed && !self.can_bridge_gap(observation) {
-                return fault(
-                    &self.shared,
-                    BridgeError::Discontinuity {
-                        domain: BridgeClockDomain::PipeWireGraph,
-                        expected,
-                        actual: graph_start_frame,
-                    },
-                );
+            if expected != graph_start_frame {
+                missing_frames = self.gap_frames(observation).ok_or_else(|| {
+                    mark_fault(
+                        &self.shared,
+                        BridgeError::Discontinuity {
+                            domain: BridgeClockDomain::PipeWireGraph,
+                            expected,
+                            actual: graph_start_frame,
+                        },
+                    )
+                })?;
             }
         }
         let graph_end_frame =
@@ -1522,14 +1527,13 @@ impl GraphClockProcessor {
         validate_output_lengths(&outputs, quantum_frames)
             .map_err(|error| mark_fault(&self.shared, error))?;
 
-        let playback_samples = if missed {
-            self.playback_producer.check_capacity(2 * quantum_frames).map_err(|error| {
+        let playback_frames = quantum_frames + missing_frames;
+        if missing_frames != 0 {
+            self.playback_producer.check_capacity(playback_frames).map_err(|error| {
                 mark_fault(&self.shared, map_push(error, BridgeClockDomain::WavePlayback))
             })?;
-            sample_count * 2
-        } else {
-            sample_count
-        };
+        }
+        let playback_samples = playback_frames * WAVE3_PLAYBACK_CHANNELS;
         let fill = self.capture_consumer.available_frames().map_err(|error| {
             mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WaveCapture))
         })?;
@@ -1582,12 +1586,14 @@ impl GraphClockProcessor {
         let mut capture_input_frames = 0;
         let mut matched_start = 0;
         let capture_fifo_step = loop {
+            let frames =
+                if matched_start == missing_frames { quantum_frames } else { missing_frames };
             let cycle = self
                 .capture_matcher
                 .prepare(
-                    quantum_frames,
+                    frames,
                     ratio,
-                    &mut self.capture_matched[matched_start..matched_start + quantum_frames],
+                    &mut self.capture_matched[matched_start..matched_start + frames],
                 )
                 .map_err(|error| {
                     mark_fault(
@@ -1612,17 +1618,20 @@ impl GraphClockProcessor {
                 },
             )?;
 
-            if !missed || matched_start != 0 {
+            if matched_start == missing_frames {
                 break capture_fifo_step;
             }
-            matched_start = quantum_frames;
+            matched_start = missing_frames;
         };
 
         let mut control_update_applied = false;
         let mut monitor_start = 0;
         let engine_report = loop {
             let capture_start = monitor_start / WAVE3_PLAYBACK_CHANNELS;
-            let matched = &self.capture_matched[capture_start..capture_start + quantum_frames];
+            let live = capture_start == missing_frames;
+            let frames = if live { quantum_frames } else { missing_frames };
+            let sample_count = frames * WAVE3_PLAYBACK_CHANNELS;
+            let matched = &self.capture_matched[capture_start..capture_start + frames];
             for (frame, sample) in matched.iter().copied().enumerate() {
                 self.microphone_input[frame * 2] = sample;
                 self.microphone_input[frame * 2 + 1] = sample;
@@ -1633,7 +1642,7 @@ impl GraphClockProcessor {
                 InputBuffer::new(MICROPHONE_SOURCE_ID, &self.microphone_input[..sample_count]);
             for (index, (input, buffer)) in inputs.iter().zip(&self.software_input).enumerate() {
                 let samples =
-                    if missed || !input.signal.connected { &self.silent_input } else { buffer };
+                    if !live || !input.signal.connected { &self.silent_input } else { buffer };
                 engine_inputs[index + 1] = InputBuffer::new(input.source, &samples[..sample_count]);
             }
             let monitor = &mut self.monitor_output[monitor_start..monitor_start + sample_count];
@@ -1648,7 +1657,7 @@ impl GraphClockProcessor {
             let engine_report = self
                 .engine
                 .process(
-                    quantum_frames,
+                    frames,
                     &engine_inputs[..=self.software_sources.len()],
                     &mut engine_outputs,
                 )
@@ -1658,10 +1667,9 @@ impl GraphClockProcessor {
             validate_graph_samples(&self.shared, &self.stream_output[..sample_count])?;
 
             control_update_applied |= engine_report.control_update_applied();
-            if !missed {
+            if live {
                 break engine_report;
             }
-            missed = false;
             monitor_start = sample_count;
         };
         let playback_fifo_step =
