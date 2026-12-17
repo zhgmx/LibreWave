@@ -4,11 +4,15 @@ Capture must deliver frames before playback starts. The desktop must expose only
 
 ## Private PipeWire session
 
-Install the [build packages](setup.md), PipeWire, WirePlumber, `pw-cli` and `pw-metadata`. The private tests use temporary runtime and configuration directories. They start their own servers and use no hardware.
+Install the [build packages](setup.md), PipeWire, WirePlumber, `pw-cli`, `pw-loopback` and `pw-metadata`. The private tests use temporary runtime and configuration directories. They start their own servers and use no hardware.
 
 ```text
 LIBREWAVE_PIPEWIRE_INTEGRATION=1 cargo test -p librewave-platform-linux --lib audio_host::pipewire_graph::tests::integration::private_ -- --ignored --test-threads=1
 ```
+
+The stalled-player test pauses a private loopback client on a named input. The mixer must keep processing the microphone and the other inputs. Apps sharing the stalled input can still be interrupted.
+
+Named inputs use [asynchronous PipeWire scheduling](https://docs.pipewire.org/page_scheduling.html). Each asynchronous link adds one graph cycle. At 48 kHz and 256 frames, a synchronous player crosses two such links in about 10.7 ms. Moving a player can briefly interrupt that player while the new route fills. System and microphone timing stay unchanged.
 
 ## Desktop session
 
