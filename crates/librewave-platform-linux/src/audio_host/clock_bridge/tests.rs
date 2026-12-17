@@ -2583,3 +2583,37 @@ fn brief_peaks_survive_between_meter_reads_and_expire_after_delivery() {
     let next = parts.meters.try_take().expect("next reading");
     assert_eq!(next.source(SYSTEM_SOURCE_ID), Some(librewave_engine::StereoMeter::ZERO));
 }
+
+#[test]
+fn small_quanta_retain_late_peaks_for_a_full_meter_interval() {
+    let mut parts = aggressive_delay_parts();
+    let mut positions = prime_with_quantum(
+        &mut parts,
+        SIMULATION_DELAY_QUANTUM,
+        SIMULATION_DELAY_CAPTURE_PERIOD,
+        SIMULATION_DELAY_PLAYBACK_PERIOD,
+    );
+    parts.control.activate().expect("activate delivery");
+    let mut output = OutputStorage::new();
+    let mut submitter = ExactSubmitter::new(SIMULATION_DELAY_PLAYBACK_PERIOD);
+    let quiet = [0.0; SIMULATION_DELAY_QUANTUM];
+    let pulse = [0.75; SIMULATION_DELAY_QUANTUM];
+    for cycle in 0..150 {
+        publish_capture(&mut parts, &mut positions, SIMULATION_DELAY_QUANTUM, 0.0);
+        let signal =
+            GraphInputSignal::connected(if cycle == 149 { &pulse } else { &quiet }, &quiet);
+        process_graph(&mut parts, &mut positions, SIMULATION_DELAY_QUANTUM, signal, &mut output);
+        process_playback(
+            &mut parts,
+            &mut positions,
+            &mut submitter,
+            SIMULATION_DELAY_PLAYBACK_PERIOD,
+        );
+    }
+    let reading = parts.meters.try_take().expect("100 ms at 48 kHz");
+    let system = reading.source(SYSTEM_SOURCE_ID).expect("System");
+    assert_eq!(system.left().peak(), 0.75);
+    assert_eq!(system.right().peak(), 0.0);
+    assert!((system.left().rms() - 0.75 / 150.0_f32.sqrt()).abs() < 1e-6);
+    assert!(parts.meters.try_take().is_none());
+}
