@@ -888,6 +888,39 @@ fn capture_hardware_cannot_trail_completed_application_progress() {
 }
 
 #[test]
+fn buffered_capture_still_rejects_a_regressing_timestamp() {
+    let mut parts = simulation_parts();
+    parts.control.start_capture().expect("capture");
+    let bytes = packed_mono(1, 0.25);
+    let read = parts.capture_ingress.record_completed_read(1).expect("first frame");
+    read.publish(CaptureClockObservation::new(clock(2, 10)), &bytes).expect("one queued frame");
+    let read = parts.capture_ingress.record_completed_read(1).expect("queued frame");
+    assert!(read.publish(CaptureClockObservation::new(clock(2, 9)), &bytes).is_err());
+    assert_eq!(parts.control.state(), BridgeState::Faulted);
+    assert_eq!(parts.graph.capture_consumer.available_frames(), Ok(1));
+}
+
+#[test]
+fn draining_buffered_capture_delivers_each_sample_and_only_advancing_clocks() {
+    let mut parts = simulation_parts();
+    parts.control.start_capture().expect("capture");
+    for (hardware, timestamp, sample, fresh) in
+        [(6, 10, 0.25, true), (6, 10, -0.5, false), (6, 11, 0.75, false), (8, 12, 0.5, true)]
+    {
+        let observation = CaptureClockObservation::new(clock(hardware, timestamp));
+        let read = parts.capture_ingress.record_completed_read(2).expect("two frames");
+        read.publish(observation, &packed_mono(2, sample)).expect("buffered capture");
+        assert_eq!(
+            parts.graph.capture_observation_reader.try_take().ok(),
+            fresh.then_some(observation)
+        );
+    }
+    let mut samples = [0.0; 8];
+    parts.graph.capture_consumer.peek_exact(&mut samples).expect("all captured frames").commit();
+    assert_eq!(samples, [0.25, 0.25, -0.5, -0.5, 0.75, 0.75, 0.5, 0.5]);
+}
+
+#[test]
 fn capture_warmup_outlasts_fifo_capacity_and_primes_only_with_fresh_frames() {
     let mut parts = simulation_parts();
     parts.control.warm_up_capture().expect("warmup");
