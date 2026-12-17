@@ -232,3 +232,69 @@ fn a_failed_fresh_read_blocks_capture_even_with_an_admitted_cached_baseline() {
     assert!(h.calls.borrow().is_empty());
     assert_eq!(*h.saves.borrow(), 0);
 }
+
+#[test]
+fn losing_a_running_graph_expedites_service_checks_only_on_state_changes() {
+    use librewave_platform_linux::{
+        HostAudioServices, HostServiceObservation, ServiceAvailability, ServiceFailure,
+    };
+
+    let (mut h, bus, mut audio, control) = integrated();
+    h.daemon.observe_controls(Instant::now());
+    h.daemon.audio_invocations.pipewire = Some("original".into());
+    let regular = Instant::now() + Duration::from_secs(1);
+    h.daemon.next_service_probe = regular;
+    h.daemon.supervise_audio(&mut audio, true);
+    h.daemon.supervise_audio(&mut audio, false);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    assert_eq!(h.daemon.next_service_probe, regular);
+
+    control.progress_error.set(true);
+    h.daemon.supervise_audio(&mut audio, false);
+    control.progress_error.set(false);
+    assert_ne!(audio.runtime(), MixerRuntimeState::Active);
+    let expedited = h.daemon.next_service_probe;
+    assert!(expedited < regular);
+    h.daemon.supervise_audio(&mut audio, true);
+    assert_eq!(h.daemon.next_service_probe, expedited);
+    assert_eq!(control.creates.get(), 1);
+
+    let unavailable = ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed);
+    let replacement = |pipewire| HostServiceObservation {
+        services: HostAudioServices { pipewire, wireplumber: ServiceAvailability::Available },
+        invocations: HostServiceInvocations {
+            pipewire: Some("replacement".into()),
+            wireplumber: None,
+        },
+    };
+    h.daemon.record_services(replacement(unavailable.clone()));
+    h.daemon.next_service_probe = regular;
+    h.daemon.supervise_audio(&mut audio, true);
+    assert_eq!(
+        audio.runtime(),
+        MixerRuntimeState::Inactive { reason: MixerInactiveReason::HostServicesUnavailable }
+    );
+    assert!(h.daemon.next_service_probe < regular);
+    h.daemon.next_service_probe = regular;
+    h.daemon.record_services(replacement(unavailable));
+    h.daemon.supervise_audio(&mut audio, true);
+    assert_eq!(h.daemon.next_service_probe, regular);
+    assert_eq!(control.creates.get(), 1);
+
+    h.daemon.record_services(replacement(ServiceAvailability::Available));
+    h.daemon.next_service_probe = regular;
+    h.daemon.supervise_audio(&mut audio, true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    assert_eq!(h.daemon.next_service_probe, regular);
+    assert_eq!(control.creates.get(), 2);
+    assert_eq!(bus.claims.get(), 1);
+    assert_eq!(bus.reads.get(), 2);
+    assert!(h.calls.borrow().is_empty());
+
+    let due = Instant::now();
+    h.daemon.next_service_probe = due;
+    control.progress_error.set(true);
+    h.daemon.supervise_audio(&mut audio, false);
+    assert_ne!(audio.runtime(), MixerRuntimeState::Active);
+    assert_eq!(h.daemon.next_service_probe, due);
+}
