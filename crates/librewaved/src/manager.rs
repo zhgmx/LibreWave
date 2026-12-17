@@ -16,8 +16,8 @@ use crate::{PersistenceError, audio::AudioSupervisor, control, device_snapshot};
 use librewave_core::{
     AdmissionError, Command, DeviceAdmissionSnapshot, DeviceConnection, DeviceGeneration, DeviceId,
     DeviceSnapshot, DeviceWriteAccess, DeviceWriteLockReason, Event, MixRoute, MixTarget,
-    MixerGeneration, MixerProfile, MixerRuntimeState, MixerSnapshot, Snapshot, SourceId, State,
-    Wave3ConfigSnapshot, Wave3Control,
+    MixerGeneration, MixerInactiveReason, MixerProfile, MixerRuntimeState, MixerSnapshot, Snapshot,
+    SourceId, State, Wave3ConfigSnapshot, Wave3Control,
 };
 use librewave_ipc::{IpcError, IpcErrorKind, Response};
 use librewave_platform_linux::{
@@ -90,6 +90,7 @@ enum AdmissionPurpose {
 }
 
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
+const SERVICE_RECHECK_AFTER_LOSS: Duration = Duration::from_millis(250);
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 const PREVIEW_RETRY: Duration = Duration::from_millis(250);
 
@@ -428,13 +429,24 @@ impl Daemon {
             });
         }
         supervisor.poll_meters();
-        if supervisor.runtime() != previous_runtime
-            && supervisor.runtime() == MixerRuntimeState::Active
-        {
-            self.defaults_recovery_pending = self.audio_session.selected;
+        let runtime = supervisor.runtime();
+        if runtime != previous_runtime {
+            match runtime {
+                MixerRuntimeState::Active => {
+                    self.defaults_recovery_pending = self.audio_session.selected;
+                }
+                MixerRuntimeState::Inactive { reason }
+                    if previous_runtime == MixerRuntimeState::Active
+                        || reason == MixerInactiveReason::HostServicesUnavailable =>
+                {
+                    self.next_service_probe =
+                        self.next_service_probe.min(now + SERVICE_RECHECK_AFTER_LOSS);
+                }
+                MixerRuntimeState::Inactive { .. } => {}
+            }
         }
         if self.defaults_recovery_pending
-            && supervisor.runtime() == MixerRuntimeState::Active
+            && runtime == MixerRuntimeState::Active
             && now >= self.next_defaults_recovery
         {
             self.next_defaults_recovery = now + Duration::from_secs(2);
