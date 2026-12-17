@@ -691,15 +691,18 @@ impl ClockBridgeControl {
         profile: &MixerProfile,
     ) -> Result<librewave_engine::PreparedControls, BridgeControlError> {
         let controls = profile_controls(profile).map_err(BridgeControlError::Profile)?;
-        self.try_prepare_controls(&controls, profile.outputs)
+        self.stager.try_prepare(&controls, profile.outputs).map_err(BridgeControlError::Stage)
     }
 
     pub(super) fn try_prepare_controls(
         &mut self,
         controls: &[SourceControls],
         outputs: OutputControls,
+        replaced: impl Fn(librewave_core::SourceId) -> bool,
     ) -> Result<librewave_engine::PreparedControls, BridgeControlError> {
-        self.stager.try_prepare(controls, outputs).map_err(BridgeControlError::Stage)
+        self.stager
+            .try_prepare_layout(controls, outputs, replaced)
+            .map_err(BridgeControlError::Stage)
     }
 
     pub fn begin_teardown(&mut self) {

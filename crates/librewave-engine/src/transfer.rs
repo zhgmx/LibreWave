@@ -36,8 +36,22 @@ impl ControlStager {
         controls: &[SourceControls],
         outputs: OutputControls,
     ) -> Result<PreparedControls, StageError> {
-        let snapshot =
+        self.try_prepare_layout(controls, outputs, |_| false)
+    }
+
+    /// # Errors
+    /// Returns the same errors as [`Self::try_prepare`] for a layout change.
+    pub fn try_prepare_layout(
+        &mut self,
+        controls: &[SourceControls],
+        outputs: OutputControls,
+        replaced: impl Fn(SourceId) -> bool,
+    ) -> Result<PreparedControls, StageError> {
+        let mut snapshot =
             compile_snapshot(&self.config, controls, outputs).map_err(StageError::Controls)?;
+        for (index, slot) in self.config.sources().iter().enumerate() {
+            snapshot.replaced[index] = replaced(*slot);
+        }
         self.slot
             .state
             .compare_exchange(EMPTY, WRITING, Ordering::Acquire, Ordering::Relaxed)
@@ -149,6 +163,7 @@ pub(crate) struct RuntimeRoute {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ControlSnapshot {
+    pub(crate) replaced: [bool; MAX_SOURCES],
     pub(crate) low_latency: [bool; MAX_SOURCES],
     pub(crate) monitor: [RuntimeRoute; MAX_SOURCES],
     pub(crate) stream: [RuntimeRoute; MAX_SOURCES],
@@ -157,6 +172,7 @@ pub(crate) struct ControlSnapshot {
 
 impl ControlSnapshot {
     const EMPTY: Self = Self {
+        replaced: [false; MAX_SOURCES],
         low_latency: [false; MAX_SOURCES],
         monitor: [RuntimeRoute { coefficient: 0.0 }; MAX_SOURCES],
         stream: [RuntimeRoute { coefficient: 0.0 }; MAX_SOURCES],

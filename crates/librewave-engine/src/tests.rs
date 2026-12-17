@@ -1206,6 +1206,9 @@ fn headphone_edits_wait_for_queued_audio_and_preserve_virtual_outputs() {
     let normal_mix = [[[0.25; 2], [0.0; 2]]; 2];
     let early_mix = [[[-0.5; 2], [0.75; 2]]; 2];
     assert_eq!(block(0.75), normal_mix);
+    let muted = controls(APPLICATION, false, 0.0, false, 0.0);
+    stager.try_stage(&[mic, muted], OutputControls::default()).expect("mute");
+    block(0.0);
     stager.try_stage(&[mic, quick], OutputControls::default()).expect("enable");
     assert_eq!(block(0.75), normal_mix);
     block(0.0);
@@ -1219,4 +1222,48 @@ fn headphone_edits_wait_for_queued_audio_and_preserve_virtual_outputs() {
     block(0.0);
     block(0.0);
     assert_eq!(block(0.75), normal_mix);
+    stager
+        .try_prepare_layout(&[mic, quick], OutputControls::default(), |slot| slot == APPLICATION)
+        .expect("replace input")
+        .commit();
+    assert_eq!(block(0.75), early_mix);
+}
+
+#[test]
+fn headphone_mix_keeps_headroom_until_both_paths_are_combined() {
+    use librewave_core::{MixerProfile, SYSTEM_SOURCE_ID};
+
+    let quick = MixerProfile::default()
+        .with_low_latency(SYSTEM_SOURCE_ID, true)
+        .expect("opt in")
+        .source(SYSTEM_SOURCE_ID)
+        .expect("system")
+        .controls
+        .for_slot(APPLICATION);
+    let (mut engine, _) = engine_with(&[default_controls()[0], quick], 1);
+    let mut mix = |game: f32| {
+        let mut monitor = [0.0; 2];
+        let mut frames = [[[0.0; 2]; 2]];
+        engine
+            .process_with_headphones(
+                1,
+                &[
+                    InputBuffer::new(MICROPHONE, &[1.25; 2]),
+                    InputBuffer::new(APPLICATION, &[game; 2]),
+                ],
+                &mut [
+                    OutputBuffer::new(EndpointId::MonitorMix, &mut monitor),
+                    OutputBuffer::new(EndpointId::StreamMix, &mut [0.0; 2]),
+                    OutputBuffer::new(EndpointId::Microphone, &mut [0.0; 2]),
+                ],
+                Some(HeadphoneBuffer { frames: &mut frames, queued_frames: 4 }),
+            )
+            .expect("mix");
+        assert_eq!(monitor, [(1.25 + game).clamp(-1., 1.); 2]);
+        frames[0]
+    };
+    let [regular, _] = mix(0.0);
+    let [next, early] = mix(-0.5);
+    assert_eq!(regular, next);
+    assert_eq!(regular[0] + early[0], 0.75);
 }

@@ -121,6 +121,19 @@ impl MixerEngine {
         Ok(sample_count)
     }
 
+    fn apply_pending_controls(&mut self) -> bool {
+        let Some(controls) = self.control_consumer.take() else {
+            return false;
+        };
+        for (route, replaced) in self.headphone_routes.iter_mut().zip(controls.replaced) {
+            if replaced {
+                *route = HeadphoneRoute::IDLE;
+            }
+        }
+        self.controls = controls;
+        true
+    }
+
     fn update_headphone_routes(
         &mut self,
         inputs: &[ValidatedInput<'_>; MAX_SOURCES],
@@ -132,9 +145,6 @@ impl MixerEngine {
             let monitor = self.controls.monitor[i].coefficient != 0.0;
             let audible =
                 monitor && self.controls.outputs[0].coefficient != 0.0 && inputs[i].active;
-            if !monitor && self.controls.stream[i].coefficient == 0.0 && !inputs[i].active {
-                *route = HeadphoneRoute::IDLE;
-            }
             if route.quiet_frames >= queued_frames {
                 route.low_latency = self.controls.low_latency[i];
             }
@@ -183,12 +193,7 @@ impl MixerEngine {
             });
         }
 
-        let control_update_applied = if let Some(controls) = self.control_consumer.take() {
-            self.controls = controls;
-            true
-        } else {
-            false
-        };
+        let control_update_applied = self.apply_pending_controls();
         let mut source_meters = [StereoAccumulator::default(); MAX_SOURCES];
         let mut endpoint_meters = [StereoAccumulator::default(); OUTPUT_COUNT];
         let microphone_index = self.config.microphone_index();
@@ -245,7 +250,8 @@ impl MixerEngine {
                             early[channel] =
                                 headphone_sample(headphone_mix[1][offset][channel] * monitor_gain);
                         } else {
-                            normal[channel] = monitored;
+                            normal[channel] =
+                                headphone_sample(monitor[offset][channel] * monitor_gain);
                             early[channel] = 0.0;
                         }
                     }
