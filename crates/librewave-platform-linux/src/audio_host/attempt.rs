@@ -236,7 +236,8 @@ impl AudioAttemptPolicy {
     /// # Errors
     /// Returns a construction error if any checked resource contract changes.
     pub fn conservative(epoch: ClockAttemptEpoch) -> Result<Self, LinuxAudioError> {
-        const FIFO: usize = 16_384;
+        const CAPTURE_CAPACITY: usize = 16_384;
+        const MONITOR_CAPACITY: usize = CAPTURE_CAPACITY + 2 * MAX_QUANTUM;
         const STARTUP_TARGET: usize = 8_192;
         const MONITOR_TARGET: usize = 6_144;
         const GUARD: usize = 4_096;
@@ -253,7 +254,7 @@ impl AudioAttemptPolicy {
                 .map_err(|error| attempt_error("policy", error))?;
         let playback_estimator =
             ClockRateEstimatorConfig::new(playback_delta, playback_delta, 2_000_000_000, bounds);
-        let direction = |channels, output, estimator, target| {
+        let direction = |channels, output, estimator, target, capacity| {
             let matcher = RateMatcherConfig::try_new(output, channels, bounds)
                 .map_err(|error| attempt_error("policy", error))?;
             let controller = RateMatchControllerConfig::try_new(
@@ -266,7 +267,7 @@ impl AudioAttemptPolicy {
             )
             .map_err(|error| attempt_error("policy", error))?;
             super::DirectionBridgeConfig::try_with_startup_target(
-                FIFO,
+                capacity,
                 STARTUP_TARGET,
                 GUARD,
                 matcher,
@@ -278,8 +279,8 @@ impl AudioAttemptPolicy {
         let bridge = super::ClockBridgeConfig::try_new(
             epoch,
             MAX_QUANTUM,
-            direction(1, MAX_QUANTUM, capture_estimator, STARTUP_TARGET)?,
-            direction(2, 256, playback_estimator, MONITOR_TARGET)?,
+            direction(1, MAX_QUANTUM, capture_estimator, STARTUP_TARGET, CAPTURE_CAPACITY)?,
+            direction(2, 256, playback_estimator, MONITOR_TARGET, MONITOR_CAPACITY)?,
         )
         .map_err(|error| attempt_error("policy", error))?;
         let worker =
@@ -1373,10 +1374,8 @@ pub(in crate::audio_host) mod tests {
         );
     }
 
-    pub(in crate::audio_host) fn wave3_bridge() -> ClockBridgeParts {
-        let policy =
-            AudioAttemptPolicy::conservative(ClockAttemptEpoch::try_new(5).expect("epoch"))
-                .expect("policy");
+    pub(in crate::audio_host) fn wave3_bridge(epoch: ClockAttemptEpoch) -> ClockBridgeParts {
+        let policy = AudioAttemptPolicy::conservative(epoch).expect("policy");
         ClockBridgeParts::new(policy.physical, &MixerProfile::default(), policy.bridge)
             .expect("bridge policy fits physical geometry")
     }
