@@ -950,6 +950,7 @@ impl ClockBridgeParts {
                 output: allocate_zeroed(playback_output_samples)?,
                 encoded: allocate_zeroed(playback_bytes)?,
                 period_frames: playback_period,
+                buffer_frames: u64::from(physical.playback().buffer_frames()),
                 submitted_position: 0,
                 last_hardware_observation: None,
                 shared: Arc::clone(&shared),
@@ -1908,6 +1909,7 @@ pub struct PlaybackEgress {
     output: Vec<f32>,
     encoded: Vec<u8>,
     period_frames: usize,
+    buffer_frames: u64,
     submitted_position: u64,
     last_hardware_observation: Option<ClockObservation>,
     shared: Arc<SharedAttempt>,
@@ -2021,12 +2023,9 @@ impl PlaybackEgress {
         };
         let committed_ratio = self.estimator.ratio();
         let mut candidate_ratio = committed_ratio;
-        // A prepared PCM has no playback clock. The first status after
-        // snd_pcm_start includes startup delay, so use it as the estimator
-        // anchor only after hardware movement is observed. Measure the rate
-        // from later running-clock observations.
         let graph_observation_step = if state != BridgeState::PlaybackFilterDelay
             && hardware_progress == HardwareProgress::Advanced
+            && hardware_position >= self.buffer_frames
         {
             self.graph_observation_reader.peek().ok()
         } else {

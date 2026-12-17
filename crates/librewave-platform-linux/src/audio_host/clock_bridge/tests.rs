@@ -1413,29 +1413,25 @@ fn assert_playback_estimator_waits_for_running_clock(
     output: &mut OutputStorage,
     submitter: &mut ExactSubmitter,
 ) {
-    publish_capture(parts, positions, SIMULATION_DELAY_QUANTUM, 0.25);
-    process_graph(
-        parts,
-        positions,
-        SIMULATION_DELAY_QUANTUM,
-        GraphInputSignal::unconnected(),
-        output,
-    );
-    process_playback(parts, positions, submitter, SIMULATION_DELAY_PLAYBACK_PERIOD);
-    assert_eq!(parts.playback.estimator.ratio(), None);
-
-    positions.playback_time += 2_000_000;
-    publish_capture(parts, positions, SIMULATION_DELAY_QUANTUM, 0.25);
-    process_graph(
-        parts,
-        positions,
-        SIMULATION_DELAY_QUANTUM,
-        GraphInputSignal::unconnected(),
-        output,
-    );
-    process_playback(parts, positions, submitter, SIMULATION_DELAY_PLAYBACK_PERIOD);
-    assert_eq!(parts.playback.estimator.ratio(), None);
-    assert_eq!(parts.control.state(), BridgeState::PlaybackEstimatorPriming);
+    let buffer = u64::from(SIMULATION_DELAY_PLAYBACK_BUFFER);
+    for position in (0..=buffer).step_by(SIMULATION_DELAY_PLAYBACK_PERIOD) {
+        assert_eq!(positions.playback_hardware, position);
+        if position == SIMULATION_DELAY_PLAYBACK_PERIOD as u64 {
+            positions.playback_time += 2_000_000;
+        }
+        publish_capture(parts, positions, SIMULATION_DELAY_QUANTUM, 0.25);
+        process_graph(
+            parts,
+            positions,
+            SIMULATION_DELAY_QUANTUM,
+            GraphInputSignal::unconnected(),
+            output,
+        );
+        process_playback(parts, positions, submitter, SIMULATION_DELAY_PLAYBACK_PERIOD);
+        assert_eq!(parts.playback.estimator.latest_output().is_some(), position == buffer);
+        assert_eq!(parts.playback.estimator.ratio(), None);
+        assert_eq!(parts.control.state(), BridgeState::PlaybackEstimatorPriming);
+    }
 
     publish_capture(parts, positions, SIMULATION_DELAY_QUANTUM, 0.25);
     process_graph(
@@ -2551,6 +2547,47 @@ fn startup_range_must_include_the_running_queue_target() {
         ),
         Err(BridgeBuildError::InvalidStartupGuard { .. })
     ));
+}
+
+#[test]
+fn wave3_playback_rate_ignores_the_initial_pcm_burst() {
+    let mut parts = crate::audio_host::attempt::tests::wave3_bridge(epoch());
+    let mut positions = reach_playback_filter_delay(&mut parts, 256);
+    let mut output = OutputStorage::new();
+    let mut submitter = ExactSubmitter::new(256);
+    let start = positions.graph_time;
+    positions.playback_clock_started = true;
+    for step in 0..160 {
+        let (hardware, elapsed) = match step {
+            0 => (0, 0),
+            1 => (0, 53_000),
+            2..=9 => (240, 133_000),
+            10..=11 => (528, 5_786_000),
+            _ => {
+                let frames = (step - 12) * 256;
+                (768 + frames, 7_777_000 + frames * NANOSECONDS_PER_SECOND / 48_000)
+            }
+        };
+        if step == 10 || step >= 12 {
+            publish_capture(&mut parts, &mut positions, 256, 0.25);
+            process_graph(
+                &mut parts,
+                &mut positions,
+                256,
+                GraphInputSignal::unconnected(),
+                &mut output,
+            );
+        }
+        positions.playback_hardware = hardware;
+        positions.playback_time = start + elapsed;
+        process_playback(&mut parts, &mut positions, &mut submitter, 256);
+        if let Some(ratio) = parts.playback.estimator.ratio() {
+            assert!((ratio - 1.0).abs() < 0.000_01, "first running rate {ratio}");
+            assert_eq!(parts.control.state(), BridgeState::PlaybackStabilizing);
+            return;
+        }
+    }
+    panic!("playback rate did not settle within 160 periods")
 }
 
 #[test]
