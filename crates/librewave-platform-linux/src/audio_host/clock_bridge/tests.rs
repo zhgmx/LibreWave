@@ -1119,6 +1119,70 @@ fn startup_is_state_driven_and_ready_requires_both_measured_clocks() {
 }
 
 #[test]
+fn retained_endpoints_mix_software_without_publishing_the_priming_microphone() {
+    let mut parts = simulation_parts();
+    parts.graph.resume_software();
+    let profile = MixerProfile::default()
+        .with_route(
+            SYSTEM_SOURCE_ID,
+            librewave_core::MixTarget::Monitor,
+            librewave_core::MixRoute::new(false, librewave_core::FaderGain::UNITY),
+        )
+        .expect("mute system on headphones");
+    parts.control.try_stage_profile(&profile).expect("retained controls");
+    let mut positions = reach_playback_stabilizing(&mut parts);
+    let period = SIMULATION_PLAYBACK_PERIOD;
+    let left = [0.5; SIMULATION_PLAYBACK_PERIOD];
+    let right = [-0.25; SIMULATION_PLAYBACK_PERIOD];
+    let signal = GraphInputSignal::connected(&left, &right);
+    let mut output = OutputStorage::new();
+    publish_capture(&mut parts, &mut positions, period, 0.25);
+    let report = process_graph(&mut parts, &mut positions, period, signal, &mut output);
+    assert_eq!(report.delivery, GraphBoundaryDelivery::SoftwareOnly);
+    let queued = parts.playback.consumer.available_frames().expect("queued monitor");
+    let mut hardware = [0.0; SIMULATION_PLAYBACK_PERIOD * 2];
+    parts
+        .playback
+        .consumer
+        .peek_after(queued - period, &mut hardware)
+        .expect("latest monitor period");
+    assert!(hardware.iter().all(|sample| (sample - 0.25).abs() < 0.001));
+    assert_eq!(output.stream_left[..period], left);
+    assert_eq!(output.stream_right[..period], right);
+    assert_eq!(output.monitor_left[..period], [0.0; SIMULATION_PLAYBACK_PERIOD]);
+    assert_eq!(output.microphone_right[..period], [0.0; SIMULATION_PLAYBACK_PERIOD]);
+    assert!(parts.meters.try_take().is_none());
+    let mut submitter = ExactSubmitter::new(period);
+    process_playback(&mut parts, &mut positions, &mut submitter, period);
+    assert_eq!(parts.control.progress_priming_check().expect("check"), BridgeState::Primed);
+    assert!(
+        parts
+            .graph
+            .try_idle_boundary(
+                graph_observation(positions.graph, positions.graph_time, period),
+                &[GraphInput {
+                    source: SYSTEM_SOURCE_ID,
+                    signal: GraphInputSignal::connected(&right, &left)
+                }],
+                &mut output.buffers(period),
+            )
+            .expect("waiting for activation")
+    );
+    assert_eq!(output.stream_left[..period], right);
+    assert_eq!(output.stream_right[..period], left);
+    assert_eq!(output.monitor_right[..period], [0.0; SIMULATION_PLAYBACK_PERIOD]);
+    assert_eq!(output.microphone_left[..period], [0.0; SIMULATION_PLAYBACK_PERIOD]);
+    positions.graph += period as u64;
+    positions.graph_time += scaled_frame_time(period, 0);
+    parts.control.activate().expect("ready");
+    publish_capture(&mut parts, &mut positions, period, 0.25);
+    let report = process_graph(&mut parts, &mut positions, period, signal, &mut output);
+    assert_eq!(report.delivery, GraphBoundaryDelivery::Delivered);
+    assert!(output.microphone_left[..period].iter().all(|v| (v - 0.25).abs() < 0.001));
+    assert!(output.stream_left[..period].iter().all(|v| (v - 0.75).abs() < 0.001));
+}
+
+#[test]
 fn parked_graph_clock_stays_continuous_without_mixer_or_fifo_work() {
     let mut parts = simulation_parts();
     let mut positions = prime(&mut parts);
@@ -1130,8 +1194,9 @@ fn parked_graph_clock_stays_continuous_without_mixer_or_fifo_work() {
         assert!(
             parts
                 .graph
-                .try_silence_boundary(
+                .try_idle_boundary(
                     graph_observation(positions.graph, positions.graph_time, period),
+                    &[],
                     &mut output.buffers(period),
                 )
                 .expect("parked graph boundary")
@@ -1146,8 +1211,9 @@ fn parked_graph_clock_stays_continuous_without_mixer_or_fifo_work() {
     assert!(
         !parts
             .graph
-            .try_silence_boundary(
+            .try_idle_boundary(
                 graph_observation(positions.graph, positions.graph_time, period),
+                &[],
                 &mut output.buffers(period),
             )
             .expect("active boundary must reach the mixer")
@@ -1164,8 +1230,9 @@ fn parked_graph_rejects_a_position_gap() {
     let expected = positions.graph;
     let mut output = OutputStorage::new();
     assert_eq!(
-        parts.graph.try_silence_boundary(
+        parts.graph.try_idle_boundary(
             graph_observation(expected + 1, positions.graph_time, SIMULATION_PLAYBACK_PERIOD,),
+            &[],
             &mut output.buffers(SIMULATION_PLAYBACK_PERIOD),
         ),
         Err(BridgeError::Discontinuity {

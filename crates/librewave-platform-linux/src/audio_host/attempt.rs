@@ -851,7 +851,7 @@ impl AudioHost for ComposedAudioHost {
         let processor = ClockBridgeGraphProcessor::new(self.policy.bridge.attempt_epoch(), graph)
             .report_faults(fault_reporter);
         if let Some(graph) = self.graph.as_mut() {
-            graph.resume(processor)?;
+            graph.resume(processor.with_retained_endpoints())?;
         } else {
             self.graph = Some(self.graph_factory.activate(
                 &self.policy.remote_name,
