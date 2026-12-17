@@ -13,6 +13,7 @@ use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 mod command;
+mod manager;
 mod pipewire;
 
 pub(super) use pipewire::probe as probe_pipewire;
@@ -58,20 +59,26 @@ struct ServiceWatch {
     pids: [Pid; 2],
     handles: [OwnedFd; 2],
     confirmed: Option<Instant>,
+    events: Option<manager::UnitEvents>,
 }
 
 impl ServiceWatch {
-    fn observe(previous: Option<Self>, pids: [Pid; 2]) -> Option<Self> {
+    fn observe(
+        previous: Option<Self>,
+        pids: [Pid; 2],
+        events: Option<manager::UnitEvents>,
+    ) -> Option<Self> {
         if let Some(mut watch) = previous
             && watch.pids == pids
             && watch.running()
         {
+            watch.events = events;
             watch.confirmed = Some(Instant::now());
             return Some(watch);
         }
         let [pipewire, wireplumber] = pids;
         let open = |pid| pidfd_open(pid, PidfdFlags::empty()).ok();
-        Some(Self { pids, handles: [open(pipewire)?, open(wireplumber)?], confirmed: None })
+        Some(Self { pids, handles: [open(pipewire)?, open(wireplumber)?], confirmed: None, events })
     }
 
     fn running(&self) -> bool {
@@ -97,15 +104,15 @@ impl ServiceProbe {
             return Ok(());
         }
         let previous = self.watch.take();
-        self.start(move |cancel| {
-            let (observation, pids) = probe_services_with(&cancel);
-            (observation, pids.and_then(|pids| ServiceWatch::observe(previous, pids)))
-        })
+        self.start(move |cancel| probe_services_with(&cancel, previous))
     }
 
     #[must_use]
-    pub fn services_running(&self, now: Instant) -> bool {
-        self.watch.as_ref().is_some_and(|watch| {
+    pub fn services_running(&mut self, now: Instant) -> bool {
+        self.watch.as_mut().is_some_and(|watch| {
+            if watch.events.as_mut().is_some_and(manager::UnitEvents::changed) {
+                watch.confirmed = None;
+            }
             watch.confirmed.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30))
                 && watch.running()
         })
@@ -176,32 +183,54 @@ impl UnitObservation {
 }
 
 pub(super) fn probe_services() -> HostAudioServices {
-    probe_services_with(&AtomicBool::new(false)).0.services
+    probe_services_with(&AtomicBool::new(false), None).0.services
 }
 
 pub(super) fn probe_invocations() -> HostServiceInvocations {
-    probe_units(&AtomicBool::new(false)).1
+    probe_units(&AtomicBool::new(false)).invocations
 }
 
-fn probe_services_with(cancel: &AtomicBool) -> (HostServiceObservation, Option<[Pid; 2]>) {
+fn probe_services_with(cancel: &AtomicBool, previous: Option<ServiceWatch>) -> ServiceCheck {
     let pipewire = probe_pipewire(cancel);
-    let (wireplumber, invocations, mut pids) = probe_units(cancel);
-    if pipewire != ServiceAvailability::Available {
-        pids = None;
-    }
+    let UnitCheck { wireplumber, invocations, pids, events } = probe_units(cancel);
+    let watch = pids
+        .filter(|_| pipewire == ServiceAvailability::Available)
+        .and_then(|pids| ServiceWatch::observe(previous, pids, events));
     (
         HostServiceObservation {
             services: HostAudioServices { pipewire, wireplumber },
             invocations,
         },
-        pids,
+        watch,
     )
 }
 
-type UnitCheck = (ServiceAvailability, HostServiceInvocations, Option<[Pid; 2]>);
+struct UnitCheck {
+    wireplumber: ServiceAvailability,
+    invocations: HostServiceInvocations,
+    pids: Option<[Pid; 2]>,
+    events: Option<manager::UnitEvents>,
+}
+
+impl UnitCheck {
+    fn unavailable(status: ServiceAvailability) -> Self {
+        Self {
+            wireplumber: status,
+            invocations: HostServiceInvocations::default(),
+            pids: None,
+            events: None,
+        }
+    }
+}
 
 fn probe_units(cancel: &AtomicBool) -> UnitCheck {
-    match command::run(
+    let start = Instant::now();
+    if !cancel.load(Ordering::Acquire)
+        && let Ok(units) = manager::observe(start + command::PROBE_TIMEOUT / 2, cancel)
+    {
+        return units;
+    }
+    match command::run_until(
         Command::new("systemctl").args([
             "--user",
             "show",
@@ -210,9 +239,10 @@ fn probe_units(cancel: &AtomicBool) -> UnitCheck {
             PIPEWIRE,
         ]),
         cancel,
+        start + command::PROBE_TIMEOUT,
     ) {
         Ok(output) => audio_units(&output),
-        Err(error) => (classify_spawn_error(&error), HostServiceInvocations::default(), None),
+        Err(error) => UnitCheck::unavailable(classify_spawn_error(&error)),
     }
 }
 
@@ -241,21 +271,25 @@ fn audio_units(output: &Output) -> UnitCheck {
         invocation: None,
         main_pid: None,
     });
-    let pipewire = observe(PIPEWIRE);
+    unit_check(wireplumber, observe(PIPEWIRE))
+}
+
+fn unit_check(wireplumber: UnitObservation, pipewire: Option<UnitObservation>) -> UnitCheck {
     let pids = pipewire
         .as_ref()
         .and_then(UnitObservation::running_pid)
         .zip(wireplumber.running_pid())
         .filter(|(a, b)| a != b)
         .map(|(pw, wp)| [pw, wp]);
-    (
-        wireplumber.availability,
-        HostServiceInvocations {
+    UnitCheck {
+        wireplumber: wireplumber.availability,
+        invocations: HostServiceInvocations {
             pipewire: pipewire.and_then(|unit| unit.invocation),
             wireplumber: wireplumber.invocation,
         },
         pids,
-    )
+        events: None,
+    }
 }
 
 fn failed_wireplumber_query(stderr: &[u8]) -> ServiceAvailability {
@@ -429,7 +463,8 @@ mod tests {
     #[test]
     fn service_queries_match_aliases_without_relying_on_output_order() {
         let reply = format!("{PIPEWIRE_RECORD}\n{WIREPLUMBER_RECORD}");
-        let (status, ids, _) = audio_units(&unit_reply(&reply));
+        let UnitCheck { wireplumber: status, invocations: ids, .. } =
+            audio_units(&unit_reply(&reply));
         assert_eq!(status, ServiceAvailability::Available);
         assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
@@ -446,12 +481,12 @@ mod tests {
                 "{}MainPID={pw}\n\n{WIREPLUMBER_RECORD}MainPID={wp}\n",
                 PIPEWIRE_RECORD.replace("inactive", "active")
             );
-            let (_, _, pids) = audio_units(&unit_reply(&reply));
+            let UnitCheck { pids, .. } = audio_units(&unit_reply(&reply));
             let pids = pids.expect("both active");
             let mut probe = ServiceProbe::default();
-            probe.watch = ServiceWatch::observe(None, pids);
+            probe.watch = ServiceWatch::observe(None, pids, None);
             assert!(!probe.services_running(Instant::now()));
-            probe.watch = ServiceWatch::observe(probe.watch.take(), pids);
+            probe.watch = ServiceWatch::observe(probe.watch.take(), pids, None);
             let now = Instant::now();
             assert!(probe.services_running(now));
             assert!(!probe.services_running(now + Duration::from_secs(30)));
@@ -467,10 +502,10 @@ mod tests {
             PIPEWIRE_RECORD.replace("inactive", "active")
         );
         for invalid in ["0", "-1", "42", "2147483648", "23\nMainPID=23"] {
-            assert!(audio_units(&unit_reply(&records.replace("23", invalid))).2.is_none());
+            assert!(audio_units(&unit_reply(&records.replace("23", invalid))).pids.is_none());
         }
-        assert!(audio_units(&unit_reply(&records.replace("active", "inactive"))).2.is_none());
-        assert!(audio_units(&unit_reply(&records.replace("InvocationID=", ""))).2.is_none());
+        assert!(audio_units(&unit_reply(&records.replace("active", "inactive"))).pids.is_none());
+        assert!(audio_units(&unit_reply(&records.replace("InvocationID=", ""))).pids.is_none());
     }
 
     #[test]
@@ -481,12 +516,14 @@ mod tests {
             stderr: format!("Failed to get properties of {denied}: Access denied").into_bytes(),
             ..unit_reply(record)
         };
-        let (status, ids, _) = audio_units(&partial(WIREPLUMBER_RECORD, PIPEWIRE));
+        let UnitCheck { wireplumber: status, invocations: ids, .. } =
+            audio_units(&partial(WIREPLUMBER_RECORD, PIPEWIRE));
         assert_eq!(status, ServiceAvailability::Available);
         assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
         assert_eq!(ids.pipewire, None);
 
-        let (status, ids, _) = audio_units(&partial(PIPEWIRE_RECORD, WIREPLUMBER));
+        let UnitCheck { wireplumber: status, invocations: ids, .. } =
+            audio_units(&partial(PIPEWIRE_RECORD, WIREPLUMBER));
         assert_eq!(status, ServiceAvailability::Unavailable(ServiceFailure::PermissionDenied));
         assert_eq!(ids.wireplumber, None);
         assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
@@ -500,12 +537,14 @@ mod tests {
             "Names=wireplumber.service.other\nActiveState=active\n",
             "Names=pipewire.service wireplumber.service\nActiveState=active\n",
         ] {
-            let (status, ids, _) = audio_units(&unit_reply(&format!("{PIPEWIRE_RECORD}\n{other}")));
+            let UnitCheck { wireplumber: status, invocations: ids, .. } =
+                audio_units(&unit_reply(&format!("{PIPEWIRE_RECORD}\n{other}")));
             assert_eq!(status, ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed));
             assert_eq!(ids.wireplumber, None);
             assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         }
-        let (status, ids, _) = audio_units(&unit_reply(WIREPLUMBER_RECORD));
+        let UnitCheck { wireplumber: status, invocations: ids, .. } =
+            audio_units(&unit_reply(WIREPLUMBER_RECORD));
         assert_eq!(status, ServiceAvailability::Available);
         assert_eq!(ids.pipewire, None);
         assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));

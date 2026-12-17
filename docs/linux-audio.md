@@ -2,6 +2,16 @@
 
 Capture must deliver frames before playback starts. The desktop must expose only the configured software inputs, microphone and mixes. Check both conditions on startup and after recovery.
 
+## Private service manager
+
+The daemon watches PipeWire and WirePlumber through the systemd user bus and process handles. A native check every 30 seconds also catches a server that stops accepting new clients without exiting. If the bus query fails, the daemon can still use `systemctl --user show` within the same deadline.
+
+Install `dbus-daemon` to check service notifications and bus disconnects on a private bus. This test leaves your desktop services running.
+
+```text
+cargo test -p librewave-platform-linux --lib services::manager::tests:: -- --ignored --test-threads=1
+```
+
 ## Private PipeWire session
 
 Install the [build packages](setup.md), PipeWire, WirePlumber, `pw-cli`, `pw-loopback` and `pw-metadata`. The private tests use temporary runtime and configuration directories. They start their own servers and use no hardware.
