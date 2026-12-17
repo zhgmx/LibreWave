@@ -2550,6 +2550,38 @@ fn startup_range_must_include_the_running_queue_target() {
 }
 
 #[test]
+fn wave3_clocks_dampen_a_single_rate_jump_and_follow_sustained_drift() {
+    let parts = crate::audio_host::attempt::tests::wave3_bridge(epoch());
+    for mut estimator in [parts.graph.capture_estimator, parts.playback.estimator] {
+        let origin = clock(0, 0);
+        estimator.preview(origin, origin).expect("clock origin").commit();
+        let first = clock(48_000, NANOSECONDS_PER_SECOND);
+        estimator.preview(first, first).expect("first rate").commit();
+        assert_eq!(estimator.ratio(), Some(1.0));
+
+        let second = 2 * NANOSECONDS_PER_SECOND;
+        assert!(matches!(
+            estimator.preview(clock(96_000, second), clock(97_200, second)),
+            Err(ClockRateEstimatorError::RatioOutsideBounds { .. })
+        ));
+        assert_eq!(estimator.ratio(), Some(1.0));
+
+        for interval in 1..=10 {
+            let elapsed = (interval + 1) * NANOSECONDS_PER_SECOND;
+            let input = clock(48_000 + 48_000 * interval, elapsed);
+            let output = clock(48_000 + 48_048 * interval, elapsed);
+            let step = estimator.preview(input, output).expect("valid drift");
+            let ratio = step.ratio().expect("measured rate");
+            if interval == 1 {
+                assert!(ratio > 1.0 && ratio < 1.000_4, "single interval {ratio}");
+            }
+            step.commit();
+        }
+        assert!((estimator.ratio().expect("sustained rate") - 1.001).abs() < 0.000_1);
+    }
+}
+
+#[test]
 fn wave3_playback_rate_ignores_the_initial_pcm_burst() {
     let mut parts = crate::audio_host::attempt::tests::wave3_bridge(epoch());
     let mut positions = reach_playback_filter_delay(&mut parts, 256);
