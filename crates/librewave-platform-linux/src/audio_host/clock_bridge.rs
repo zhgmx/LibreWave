@@ -994,6 +994,7 @@ pub struct CaptureIngress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObservationPublication {
     CaptureWarmup,
+    BufferedCapture,
     Published,
     NotPublishedHandoffFull,
 }
@@ -1065,14 +1066,21 @@ impl CaptureReadBoundary<'_> {
         let clock = observation.clock();
         validate_observation_epoch(&ingress.shared, BridgeClockDomain::WaveCapture, clock)
             .map_err(|error| mark_fault(&ingress.shared, error))?;
-        validate_clock_progress(
-            BridgeClockDomain::WaveCapture,
-            ingress.last_observation,
-            clock,
-            true,
-        )
-        .map_err(|error| mark_fault(&ingress.shared, error))?;
         let hardware_frame_position = clock.frame_position().get();
+        let buffered = ingress.last_observation.is_some_and(|previous| {
+            previous.frame_position() == clock.frame_position()
+                && hardware_frame_position >= application_end_frame
+                && previous.monotonic_time().get() <= clock.monotonic_time().get()
+        });
+        if !buffered {
+            validate_clock_progress(
+                BridgeClockDomain::WaveCapture,
+                ingress.last_observation,
+                clock,
+                true,
+            )
+            .map_err(|error| mark_fault(&ingress.shared, error))?;
+        }
         if hardware_frame_position < application_end_frame {
             return fault(
                 &ingress.shared,
@@ -1112,11 +1120,10 @@ impl CaptureReadBoundary<'_> {
                 mark_fault(&ingress.shared, map_push(error, BridgeClockDomain::WaveCapture))
             })?;
         let fill = fifo_step.fill_after_commit();
-        let observation_step = ingress.observation_publisher.prepare_publish(observation).ok();
-
         fifo_step.commit();
-        let observation_publication = if let Some(step) = observation_step {
-            step.commit();
+        let observation_publication = if buffered {
+            ObservationPublication::BufferedCapture
+        } else if ingress.observation_publisher.try_publish(observation).is_ok() {
             ObservationPublication::Published
         } else {
             ObservationPublication::NotPublishedHandoffFull
