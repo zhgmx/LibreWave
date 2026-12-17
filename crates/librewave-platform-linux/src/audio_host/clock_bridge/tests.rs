@@ -964,6 +964,35 @@ fn capture_priming_leaves_room_for_a_full_hardware_buffer() {
 }
 
 #[test]
+fn buffered_capture_cannot_skip_again_after_the_first_filter_block() {
+    let mut parts = simulation_parts();
+    parts.control.warm_up_capture().expect("warmup");
+    let buffered = CaptureClockObservation::new(clock(8_192, scaled_frame_time(8_192, 0)));
+    let samples = packed_mono(1_024, 0.25);
+    for period in 0..8 {
+        if period == 1 {
+            parts.control.start_capture().expect("start capture");
+        }
+        let read = parts.capture_ingress.record_completed_read(1_024).expect("read");
+        read.publish(buffered, &samples).expect("buffered period");
+    }
+    let mut positions = Positions::new();
+    positions.capture_hardware = 8_192;
+    positions.capture_time = scaled_frame_time(8_192, 0);
+    let mut output = OutputStorage::new();
+    process_graph(&mut parts, &mut positions, 32, GraphInputSignal::unconnected(), &mut output);
+    assert_eq!(parts.control.state(), BridgeState::CaptureFilterDelay);
+    assert!(parts.graph.capture_estimator.latest_input().is_none());
+    for _ in 0..6 {
+        publish_capture(&mut parts, &mut positions, 1_024, -0.5);
+    }
+    let before = parts.graph.capture_consumer.read_sequence();
+    process_graph(&mut parts, &mut positions, 32, GraphInputSignal::unconnected(), &mut output);
+    let consumed = parts.graph.capture_consumer.read_sequence() - before;
+    assert!((31..=33).contains(&consumed), "consumed {consumed} frames");
+}
+
+#[test]
 fn late_first_graph_block_starts_with_the_recent_microphone_frames() {
     let mut parts = simulation_parts();
     parts.control.start_capture().expect("capture");

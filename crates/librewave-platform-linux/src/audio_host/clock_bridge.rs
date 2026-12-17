@@ -1564,7 +1564,7 @@ impl GraphClockProcessor {
             mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WaveCapture))
         })?;
         let skip_frames = if state == BridgeState::CaptureFilterDelay
-            && self.capture_estimator.latest_input().is_none()
+            && self.capture_consumer.read_sequence() == 0
             && fill > self.shared.capture_target + self.shared.capture_guard
         {
             fill - self.shared.capture_target
@@ -2012,7 +2012,7 @@ impl PlaybackEgress {
             mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WavePlayback))
         })?;
         let skip_frames = if state == BridgeState::PlaybackFilterDelay
-            && self.last_hardware_observation.is_none()
+            && self.consumer.read_sequence() == 0
             && fill > self.shared.playback_target + self.shared.playback_guard
         {
             fill - self.shared.playback_target

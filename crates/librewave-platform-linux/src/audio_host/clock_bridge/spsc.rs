@@ -129,7 +129,6 @@ pub(super) struct Consumer<const CHANNELS: usize> {
 }
 
 impl<const CHANNELS: usize> Consumer<CHANNELS> {
-    #[cfg(test)]
     pub(super) const fn read_sequence(&self) -> u64 {
         self.read_sequence
     }
