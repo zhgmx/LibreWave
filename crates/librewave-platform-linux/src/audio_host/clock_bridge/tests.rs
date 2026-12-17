@@ -2459,6 +2459,37 @@ fn independent_positive_and_negative_drift_drive_both_real_asrc_bridges() {
 }
 
 #[test]
+fn startup_range_must_include_the_running_queue_target() {
+    let capture = simulation_direction(1, SIMULATION_MAXIMUM_GRAPH_QUANTUM);
+    assert!(matches!(
+        DirectionBridgeConfig::try_with_startup_target(
+            capture.fifo_capacity_frames(),
+            4_096,
+            1_024,
+            capture.matcher,
+            capture.controller,
+            capture.estimator,
+        ),
+        Err(BridgeBuildError::InvalidStartupGuard { .. })
+    ));
+}
+
+#[test]
+fn wave3_monitor_drains_excess_delay_without_narrowing_the_startup_window() {
+    let mut parts = crate::audio_host::attempt::tests::wave3_bridge();
+    let shared = &parts.control.shared;
+    for (fill, accepted) in [(4_095, false), (4_096, true), (12_288, true), (12_289, false)] {
+        assert_eq!(shared.within_startup_guards(8_192, fill), accepted);
+    }
+    let controller = &mut parts.playback.controller;
+    assert!(controller.preview(5_120, 1.0).expect("rebuild reserve").ratio() > 1.0);
+    assert!(controller.preview(7_168, 1.0).expect("drain queued playback").ratio() < 1.0);
+    assert!(
+        parts.graph.capture_controller.preview(7_168, 1.0).expect("capture reserve").ratio() > 1.0
+    );
+}
+
+#[test]
 fn small_pipewire_blocks_track_a_slow_microphone_without_exhausting_the_rate_range() {
     const QUANTUM: usize = 32;
     const PERIOD: usize = 1_024;
