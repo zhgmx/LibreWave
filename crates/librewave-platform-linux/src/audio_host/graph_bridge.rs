@@ -26,6 +26,11 @@ impl ClockBridgeGraphProcessor {
         self
     }
 
+    pub(super) fn with_retained_endpoints(mut self) -> Self {
+        self.graph.resume_software();
+        self
+    }
+
     fn bridge_error(&mut self, error: BridgeError) -> ProcessFault {
         if let Some(reporter) = self.fault_reporter.as_mut() {
             let _ = reporter.try_publish(error);
@@ -50,10 +55,6 @@ impl GraphProcessor for ClockBridgeGraphProcessor {
             stream_left: block.stream.left,
             stream_right: block.stream.right,
         };
-        let silence = self.graph.try_silence_boundary(observation, &mut outputs);
-        if silence.map_err(|error| self.bridge_error(error))? {
-            return Ok(());
-        }
         let system = match block.system_state {
             SystemCycleState::Idle | SystemCycleState::Draining => GraphInputSignal::unconnected(),
             SystemCycleState::Priming | SystemCycleState::Active => {
@@ -79,7 +80,12 @@ impl GraphProcessor for ClockBridgeGraphProcessor {
             };
             inputs[index + 1] = GraphInput { source: input.source, signal };
         }
-        let result = self.graph.process(observation, &inputs[..=block.additional.len()], outputs);
+        let inputs = &inputs[..=block.additional.len()];
+        let idle = self.graph.try_idle_boundary(observation, inputs, &mut outputs);
+        if idle.map_err(|error| self.bridge_error(error))? {
+            return Ok(());
+        }
+        let result = self.graph.process(observation, inputs, outputs);
         result.map_err(|error| self.bridge_error(error))?;
         Ok(())
     }

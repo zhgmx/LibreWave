@@ -912,7 +912,6 @@ impl ClockBridgeParts {
                 capture_estimator: ClockRateEstimator::new(config.capture.estimator),
                 capture_matcher,
                 capture_controller: RateMatchController::new(config.capture.controller),
-                engine,
                 meter_publisher,
                 capture_input: allocate_zeroed(capture_input_samples)?,
                 capture_matched: allocate_zeroed(
@@ -921,19 +920,23 @@ impl ClockBridgeParts {
                         .checked_mul(2)
                         .ok_or(BridgeBuildError::Allocation)?,
                 )?,
-                microphone_input: allocate_zeroed(maximum_graph_samples)?,
-                software_sources: source_ids[1..].to_vec(),
-                software_input: {
-                    let mut buffers: Vec<Vec<f32>> = allocate_zeroed(source_ids.len() - 1)?;
-                    for buffer in &mut buffers {
-                        *buffer = allocate_zeroed(maximum_graph_samples)?;
-                    }
-                    buffers
+                retained_endpoints: false,
+                mixer: GraphMixer {
+                    engine,
+                    microphone_input: allocate_zeroed(maximum_graph_samples)?,
+                    software_sources: source_ids[1..].to_vec(),
+                    software_input: {
+                        let mut buffers: Vec<Vec<f32>> = allocate_zeroed(source_ids.len() - 1)?;
+                        for buffer in &mut buffers {
+                            *buffer = allocate_zeroed(maximum_graph_samples)?;
+                        }
+                        buffers
+                    },
+                    microphone_output: allocate_zeroed(maximum_graph_samples)?,
+                    monitor_output: allocate_zeroed(monitor_samples)?,
+                    silent_input: allocate_zeroed(maximum_graph_samples)?,
+                    stream_output: allocate_zeroed(maximum_graph_samples)?,
                 },
-                microphone_output: allocate_zeroed(maximum_graph_samples)?,
-                monitor_output: allocate_zeroed(monitor_samples)?,
-                silent_input: allocate_zeroed(maximum_graph_samples)?,
-                stream_output: allocate_zeroed(maximum_graph_samples)?,
                 maximum_quantum: config.maximum_graph_quantum_frames,
                 last_observation: None,
                 fixed_quantum: None,
@@ -1309,6 +1312,7 @@ pub enum GraphBoundaryDelivery {
     DiscardedFilterDelay,
     DiscardedEstimatorPriming,
     DiscardedStartup,
+    SoftwareOnly,
     Delivered,
 }
 
@@ -1320,10 +1324,19 @@ pub struct GraphClockProcessor {
     capture_estimator: ClockRateEstimator,
     capture_matcher: RateMatcher,
     capture_controller: RateMatchController,
-    engine: MixerEngine,
+    retained_endpoints: bool,
+    mixer: GraphMixer,
     meter_publisher: MeterPublisher,
     capture_input: Vec<f32>,
     capture_matched: Vec<f32>,
+    maximum_quantum: usize,
+    last_observation: Option<ClockObservation>,
+    fixed_quantum: Option<usize>,
+    shared: Arc<SharedAttempt>,
+}
+
+struct GraphMixer {
+    engine: MixerEngine,
     microphone_input: Vec<f32>,
     software_sources: Vec<librewave_core::SourceId>,
     software_input: Vec<Vec<f32>>,
@@ -1331,10 +1344,119 @@ pub struct GraphClockProcessor {
     monitor_output: Vec<f32>,
     silent_input: Vec<f32>,
     stream_output: Vec<f32>,
-    maximum_quantum: usize,
-    last_observation: Option<ClockObservation>,
-    fixed_quantum: Option<usize>,
-    shared: Arc<SharedAttempt>,
+}
+
+impl GraphMixer {
+    fn prepare(
+        &mut self,
+        shared: &SharedAttempt,
+        inputs: &[GraphInput<'_>],
+        outputs: &GraphOutputBuffers<'_>,
+        quantum_frames: usize,
+    ) -> Result<usize, BridgeError> {
+        let sample_count =
+            quantum_frames.checked_mul(WAVE3_PLAYBACK_CHANNELS).ok_or_else(|| {
+                mark_fault(
+                    shared,
+                    BridgeError::InvalidQuantum {
+                        actual: quantum_frames,
+                        maximum: self.engine.config().max_frames(),
+                    },
+                )
+            })?;
+        if inputs.len() != self.software_sources.len() {
+            return fault(shared, BridgeError::MissingSystemBuffer);
+        }
+        for ((input, expected), buffer) in
+            inputs.iter().zip(&self.software_sources).zip(&mut self.software_input)
+        {
+            if input.source != *expected {
+                return fault(shared, BridgeError::MissingSystemBuffer);
+            }
+            prepare_system_input(
+                shared,
+                input.signal,
+                quantum_frames,
+                &mut buffer[..sample_count],
+            )?;
+        }
+        validate_output_lengths(outputs, quantum_frames)
+            .map_err(|error| mark_fault(shared, error))?;
+        Ok(sample_count)
+    }
+
+    fn mix(
+        &mut self,
+        shared: &SharedAttempt,
+        inputs: &[GraphInput<'_>],
+        capture: Option<&[f32]>,
+        range: std::ops::Range<usize>,
+    ) -> Result<librewave_engine::ProcessReport, BridgeError> {
+        let sample_count = range.len();
+        let frames = sample_count / WAVE3_PLAYBACK_CHANNELS;
+        let microphone = if let Some(matched) = capture {
+            for (frame, sample) in matched.iter().copied().enumerate() {
+                self.microphone_input[frame * 2] = sample;
+                self.microphone_input[frame * 2 + 1] = sample;
+            }
+            &self.microphone_input[..sample_count]
+        } else {
+            &self.silent_input[..sample_count]
+        };
+        let mut engine_inputs = [InputBuffer::new(librewave_core::SourceId::new(0), &[]);
+            librewave_engine::MAX_SOURCES];
+        engine_inputs[0] = InputBuffer::new(MICROPHONE_SOURCE_ID, microphone);
+        for (index, &source) in self.software_sources.iter().enumerate() {
+            let samples = if inputs.get(index).is_some_and(|input| input.signal.connected) {
+                &self.software_input[index]
+            } else {
+                &self.silent_input
+            };
+            engine_inputs[index + 1] = InputBuffer::new(source, &samples[..sample_count]);
+        }
+        let monitor = &mut self.monitor_output[range];
+        let mut engine_outputs = [
+            OutputBuffer::new(EndpointId::Microphone, &mut self.microphone_output[..sample_count]),
+            OutputBuffer::new(EndpointId::MonitorMix, monitor),
+            OutputBuffer::new(EndpointId::StreamMix, &mut self.stream_output[..sample_count]),
+        ];
+        let engine_report = self
+            .engine
+            .process(frames, &engine_inputs[..=self.software_sources.len()], &mut engine_outputs)
+            .map_err(|error| mark_fault(shared, BridgeError::Engine(error)))?;
+        validate_graph_samples(shared, &self.microphone_output[..sample_count])?;
+        validate_graph_samples(shared, monitor)?;
+        validate_graph_samples(shared, &self.stream_output[..sample_count])?;
+
+        Ok(engine_report)
+    }
+
+    fn deliver(&self, outputs: &mut GraphOutputBuffers<'_>, range: std::ops::Range<usize>) {
+        let sample_count = range.len();
+        deinterleave(
+            &self.microphone_output[..sample_count],
+            outputs.microphone_left,
+            outputs.microphone_right,
+        );
+        deinterleave(&self.monitor_output[range], outputs.monitor_left, outputs.monitor_right);
+        deinterleave(
+            &self.stream_output[..sample_count],
+            outputs.stream_left,
+            outputs.stream_right,
+        );
+    }
+
+    fn deliver_software(
+        &mut self,
+        shared: &SharedAttempt,
+        inputs: &[GraphInput<'_>],
+        outputs: &mut GraphOutputBuffers<'_>,
+        sample_count: usize,
+    ) -> Result<bool, BridgeError> {
+        let report = self.mix(shared, inputs, None, 0..sample_count)?;
+        self.deliver(outputs, 0..sample_count);
+        Ok(report.control_update_applied())
+    }
 }
 
 impl fmt::Debug for GraphClockProcessor {
@@ -1351,12 +1473,17 @@ impl fmt::Debug for GraphClockProcessor {
 impl GraphClockProcessor {
     #[must_use]
     pub fn software_sources(&self) -> &[librewave_core::SourceId] {
-        &self.software_sources
+        &self.mixer.software_sources
     }
 
-    pub(super) fn try_silence_boundary(
+    pub(super) fn resume_software(&mut self) {
+        self.retained_endpoints = true;
+    }
+
+    pub(super) fn try_idle_boundary(
         &mut self,
         observation: GraphClockObservation,
+        inputs: &[GraphInput<'_>],
         outputs: &mut GraphOutputBuffers<'_>,
     ) -> Result<bool, BridgeError> {
         let _activity = ActivityGuard::enter(&self.shared.graph_in_flight);
@@ -1421,7 +1548,12 @@ impl GraphClockProcessor {
         }
         self.fixed_quantum.get_or_insert(quantum);
         self.last_observation = Some(clock);
-        silence_outputs(outputs);
+        if graph_delivery(state, self.retained_endpoints) == GraphBoundaryDelivery::SoftwareOnly {
+            let sample_count = self.mixer.prepare(&self.shared, inputs, outputs, quantum)?;
+            self.mixer.deliver_software(&self.shared, inputs, outputs, sample_count)?;
+        } else {
+            silence_outputs(outputs);
+        }
         Ok(true)
     }
 
@@ -1525,34 +1657,7 @@ impl GraphClockProcessor {
         let graph_end_frame =
             checked_end(BridgeClockDomain::PipeWireGraph, graph_start_frame, quantum_frames)
                 .map_err(|error| mark_fault(&self.shared, error))?;
-        let sample_count =
-            quantum_frames.checked_mul(WAVE3_PLAYBACK_CHANNELS).ok_or_else(|| {
-                mark_fault(
-                    &self.shared,
-                    BridgeError::InvalidQuantum {
-                        actual: quantum_frames,
-                        maximum: self.maximum_quantum,
-                    },
-                )
-            })?;
-        if inputs.len() != self.software_sources.len() {
-            return fault(&self.shared, BridgeError::MissingSystemBuffer);
-        }
-        for ((input, expected), buffer) in
-            inputs.iter().zip(&self.software_sources).zip(&mut self.software_input)
-        {
-            if input.source != *expected {
-                return fault(&self.shared, BridgeError::MissingSystemBuffer);
-            }
-            prepare_system_input(
-                &self.shared,
-                input.signal,
-                quantum_frames,
-                &mut buffer[..sample_count],
-            )?;
-        }
-        validate_output_lengths(&outputs, quantum_frames)
-            .map_err(|error| mark_fault(&self.shared, error))?;
+        let sample_count = self.mixer.prepare(&self.shared, inputs, &outputs, quantum_frames)?;
 
         let playback_frames = quantum_frames + missing_frames;
         if missing_frames != 0 {
@@ -1666,76 +1771,46 @@ impl GraphClockProcessor {
             let live = capture_start == missing_frames;
             let frames = if live { quantum_frames } else { missing_frames };
             let sample_count = frames * WAVE3_PLAYBACK_CHANNELS;
-            let matched = &self.capture_matched[capture_start..capture_start + frames];
-            for (frame, sample) in matched.iter().copied().enumerate() {
-                self.microphone_input[frame * 2] = sample;
-                self.microphone_input[frame * 2 + 1] = sample;
-            }
-            let mut engine_inputs = [InputBuffer::new(librewave_core::SourceId::new(0), &[]);
-                librewave_engine::MAX_SOURCES];
-            engine_inputs[0] =
-                InputBuffer::new(MICROPHONE_SOURCE_ID, &self.microphone_input[..sample_count]);
-            for (index, (input, buffer)) in inputs.iter().zip(&self.software_input).enumerate() {
-                let samples =
-                    if !live || !input.signal.connected { &self.silent_input } else { buffer };
-                engine_inputs[index + 1] = InputBuffer::new(input.source, &samples[..sample_count]);
-            }
-            let monitor = &mut self.monitor_output[monitor_start..monitor_start + sample_count];
-            let mut engine_outputs = [
-                OutputBuffer::new(
-                    EndpointId::Microphone,
-                    &mut self.microphone_output[..sample_count],
-                ),
-                OutputBuffer::new(EndpointId::MonitorMix, monitor),
-                OutputBuffer::new(EndpointId::StreamMix, &mut self.stream_output[..sample_count]),
-            ];
-            let engine_report = self
-                .engine
-                .process(
-                    frames,
-                    &engine_inputs[..=self.software_sources.len()],
-                    &mut engine_outputs,
-                )
-                .map_err(|error| mark_fault(&self.shared, BridgeError::Engine(error)))?;
-            validate_graph_samples(&self.shared, &self.microphone_output[..sample_count])?;
-            validate_graph_samples(&self.shared, monitor)?;
-            validate_graph_samples(&self.shared, &self.stream_output[..sample_count])?;
-
+            let engine_report = self.mixer.mix(
+                &self.shared,
+                if live { inputs } else { &[] },
+                Some(&self.capture_matched[capture_start..capture_start + frames]),
+                monitor_start..monitor_start + sample_count,
+            )?;
             control_update_applied |= engine_report.control_update_applied();
             if live {
                 break engine_report;
             }
             monitor_start = sample_count;
         };
-        let playback_fifo_step =
-            self.playback_producer.prepare_push(&self.monitor_output[..playback_samples]).map_err(
-                |error| mark_fault(&self.shared, map_push(error, BridgeClockDomain::WavePlayback)),
-            )?;
+        let playback_fifo_step = self
+            .playback_producer
+            .prepare_push(&self.mixer.monitor_output[..playback_samples])
+            .map_err(|error| {
+                mark_fault(&self.shared, map_push(error, BridgeClockDomain::WavePlayback))
+            })?;
         let playback_fill = playback_fifo_step.fill_after_commit();
         let (graph_observation_step, observation_publication) =
             match self.graph_observation_publisher.prepare_publish(observation) {
                 Ok(step) => (Some(step), ObservationPublication::Published),
                 Err(_) => (None, ObservationPublication::NotPublishedHandoffFull),
             };
-        let delivery = graph_delivery(state);
-        if delivery == GraphBoundaryDelivery::Delivered {
-            deinterleave(
-                &self.microphone_output[..sample_count],
-                outputs.microphone_left,
-                outputs.microphone_right,
-            );
-            deinterleave(
-                &self.monitor_output[monitor_start..playback_samples],
-                outputs.monitor_left,
-                outputs.monitor_right,
-            );
-            deinterleave(
-                &self.stream_output[..sample_count],
-                outputs.stream_left,
-                outputs.stream_right,
-            );
-        } else {
-            clear_graph_outputs(&mut outputs);
+        let delivery = graph_delivery(state, self.retained_endpoints);
+        match delivery {
+            GraphBoundaryDelivery::Delivered => {
+                self.mixer.deliver(&mut outputs, monitor_start..playback_samples);
+            }
+            GraphBoundaryDelivery::SoftwareOnly => {
+                control_update_applied |= self.mixer.deliver_software(
+                    &self.shared,
+                    inputs,
+                    &mut outputs,
+                    sample_count,
+                )?;
+            }
+            GraphBoundaryDelivery::DiscardedFilterDelay
+            | GraphBoundaryDelivery::DiscardedEstimatorPriming
+            | GraphBoundaryDelivery::DiscardedStartup => silence_outputs(&mut outputs),
         }
 
         capture_fifo_step.commit();
@@ -2338,23 +2413,24 @@ fn validate_estimator_freshness(
     Ok(())
 }
 
-fn graph_delivery(state: BridgeState) -> GraphBoundaryDelivery {
+fn graph_delivery(state: BridgeState, retained_endpoints: bool) -> GraphBoundaryDelivery {
     match state {
-        BridgeState::CaptureFilterDelay => GraphBoundaryDelivery::DiscardedFilterDelay,
-        BridgeState::CaptureEstimatorPriming => GraphBoundaryDelivery::DiscardedEstimatorPriming,
         BridgeState::Active => GraphBoundaryDelivery::Delivered,
         BridgeState::Allocated
-        | BridgeState::CaptureWarmup
+        | BridgeState::Faulted
+        | BridgeState::Quiescing
+        | BridgeState::Stopped => GraphBoundaryDelivery::DiscardedStartup,
+        _ if retained_endpoints => GraphBoundaryDelivery::SoftwareOnly,
+        BridgeState::CaptureFilterDelay => GraphBoundaryDelivery::DiscardedFilterDelay,
+        BridgeState::CaptureEstimatorPriming => GraphBoundaryDelivery::DiscardedEstimatorPriming,
+        BridgeState::CaptureWarmup
         | BridgeState::CapturePriming
         | BridgeState::PlaybackPriming
         | BridgeState::PlaybackFilterDelay
         | BridgeState::PlaybackEstimatorPriming
         | BridgeState::PlaybackStabilizing
         | BridgeState::PrimingCheck
-        | BridgeState::Primed
-        | BridgeState::Faulted
-        | BridgeState::Quiescing
-        | BridgeState::Stopped => GraphBoundaryDelivery::DiscardedStartup,
+        | BridgeState::Primed => GraphBoundaryDelivery::DiscardedStartup,
     }
 }
 
@@ -2378,15 +2454,6 @@ fn playback_delivery(state: BridgeState) -> PlaybackBoundaryDelivery {
         | BridgeState::Quiescing
         | BridgeState::Stopped => PlaybackBoundaryDelivery::DiscardedFilterDelay,
     }
-}
-
-fn clear_graph_outputs(outputs: &mut GraphOutputBuffers<'_>) {
-    outputs.microphone_left.fill(0.0);
-    outputs.microphone_right.fill(0.0);
-    outputs.monitor_left.fill(0.0);
-    outputs.monitor_right.fill(0.0);
-    outputs.stream_left.fill(0.0);
-    outputs.stream_right.fill(0.0);
 }
 
 fn checked_end(domain: BridgeClockDomain, start: u64, frames: usize) -> Result<u64, BridgeError> {
