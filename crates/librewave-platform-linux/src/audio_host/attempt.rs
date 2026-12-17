@@ -35,13 +35,19 @@ fn attempt_error(phase: &'static str, reason: impl ToString) -> LinuxAudioError 
     LinuxAudioError::AudioAttempt { phase, reason: reason.to_string() }
 }
 
+fn wave3_rate_estimator(
+    delta: ClockDeltaBounds,
+    bounds: RateMatchRatioBounds,
+) -> ClockRateEstimatorConfig {
+    ClockRateEstimatorConfig::new(delta, delta, 2_000_000_000, bounds).with_history_weight(3)
+}
+
 fn wave3_capture_rate_estimator(
     bounds: RateMatchRatioBounds,
 ) -> Result<ClockRateEstimatorConfig, LinuxAudioError> {
     let delta = ClockDeltaBounds::try_new(8_192, 1_000_000_000, 160_000_000, 60_000_000_000)
         .map_err(|error| attempt_error("policy", error))?;
-    Ok(ClockRateEstimatorConfig::new(delta, delta, 2_000_000_000, bounds)
-        .with_running_minimum(640_000_000))
+    Ok(wave3_rate_estimator(delta, bounds).with_running_minimum(640_000_000))
 }
 
 use super::input_layout::InputLayout;
@@ -252,8 +258,7 @@ impl AudioAttemptPolicy {
         let playback_delta =
             ClockDeltaBounds::try_new(32_768, 1_000_000_000, 640_000_000, 60_000_000_000)
                 .map_err(|error| attempt_error("policy", error))?;
-        let playback_estimator =
-            ClockRateEstimatorConfig::new(playback_delta, playback_delta, 2_000_000_000, bounds);
+        let playback_estimator = wave3_rate_estimator(playback_delta, bounds);
         let direction = |channels, output, estimator, target, capacity| {
             let matcher = RateMatcherConfig::try_new(output, channels, bounds)
                 .map_err(|error| attempt_error("policy", error))?;

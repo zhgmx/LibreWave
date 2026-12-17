@@ -165,6 +165,7 @@ pub struct ClockRateEstimatorConfig {
     maximum_observation_skew_nanoseconds: u64,
     ratio_bounds: RateMatchRatioBounds,
     running_minimum_ns: u64,
+    history_weight: u8,
 }
 
 impl ClockRateEstimatorConfig {
@@ -181,12 +182,19 @@ impl ClockRateEstimatorConfig {
             maximum_observation_skew_nanoseconds,
             ratio_bounds,
             running_minimum_ns: 0,
+            history_weight: 0,
         }
     }
 
     #[must_use]
     pub const fn with_running_minimum(mut self, nanoseconds: u64) -> Self {
         self.running_minimum_ns = nanoseconds;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_history_weight(mut self, weight: u8) -> Self {
+        self.history_weight = weight;
         self
     }
 
@@ -436,6 +444,12 @@ impl ClockRateEstimator {
                 output_nanoseconds: output_delta.nanoseconds,
             });
         }
+        let ratio = match (self.ratio, self.config.history_weight) {
+            (Some(previous), weight) if weight > 0 => {
+                previous + (ratio - previous) / (1.0 + f64::from(weight))
+            }
+            _ => ratio,
+        };
         Ok(ClockRateEstimatorStep {
             estimator: self,
             epoch: input.epoch,
