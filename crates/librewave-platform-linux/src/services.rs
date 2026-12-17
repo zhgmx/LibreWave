@@ -1,6 +1,9 @@
 use super::{HostAudioServices, HostServiceInvocations, ServiceAvailability, ServiceFailure};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use std::fmt;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::process::{Command, Output};
 use std::sync::{
     Arc,
@@ -8,6 +11,7 @@ use std::sync::{
 };
 use std::task::Poll;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 mod command;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,9 +51,38 @@ pub struct HostServiceObservation {
     pub invocations: HostServiceInvocations,
 }
 
+struct ServiceWatch {
+    pids: [Pid; 2],
+    handles: [OwnedFd; 2],
+    confirmed: Option<Instant>,
+}
+
+impl ServiceWatch {
+    fn observe(previous: Option<Self>, pids: [Pid; 2]) -> Option<Self> {
+        if let Some(mut watch) = previous
+            && watch.pids == pids
+            && watch.running()
+        {
+            watch.confirmed = Some(Instant::now());
+            return Some(watch);
+        }
+        let [pipewire, wireplumber] = pids;
+        let open = |pid| pidfd_open(pid, PidfdFlags::empty()).ok();
+        Some(Self { pids, handles: [open(pipewire)?, open(wireplumber)?], confirmed: None })
+    }
+
+    fn running(&self) -> bool {
+        let mut handles = self.handles.each_ref().map(|fd| PollFd::new(fd, PollFlags::IN));
+        matches!(poll(&mut handles, Some(&Timespec::default())), Ok(0))
+    }
+}
+
+type ServiceCheck = (HostServiceObservation, Option<ServiceWatch>);
+
 #[derive(Default)]
 pub struct ServiceProbe {
-    job: Option<JoinHandle<HostServiceObservation>>,
+    job: Option<JoinHandle<ServiceCheck>>,
+    watch: Option<ServiceWatch>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -60,12 +93,24 @@ impl ServiceProbe {
         if self.job.is_some() {
             return Ok(());
         }
-        self.start(|cancel| probe_services_with(&cancel))
+        let previous = self.watch.take();
+        self.start(move |cancel| {
+            let (observation, pids) = probe_services_with(&cancel);
+            (observation, pids.and_then(|pids| ServiceWatch::observe(previous, pids)))
+        })
+    }
+
+    #[must_use]
+    pub fn services_running(&self, now: Instant) -> bool {
+        self.watch.as_ref().is_some_and(|watch| {
+            watch.confirmed.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30))
+                && watch.running()
+        })
     }
 
     fn start(
         &mut self,
-        work: impl FnOnce(Arc<AtomicBool>) -> HostServiceObservation + Send + 'static,
+        work: impl FnOnce(Arc<AtomicBool>) -> ServiceCheck + Send + 'static,
     ) -> io::Result<()> {
         let cancel = Arc::clone(&self.cancel);
         self.job = Some(
@@ -80,7 +125,11 @@ impl ServiceProbe {
         if self.job.as_ref().is_some_and(|job| !job.is_finished()) {
             return Poll::Pending;
         }
-        Poll::Ready(self.job.take().map(|job| job.join().unwrap_or_else(|_| failed_observation())))
+        Poll::Ready(self.job.take().map(|job| {
+            let (observation, watch) = job.join().unwrap_or_else(|_| (failed_observation(), None));
+            self.watch = watch;
+            observation
+        }))
     }
 }
 
@@ -110,35 +159,57 @@ const WIREPLUMBER: &str = "wireplumber.service";
 struct UnitObservation {
     availability: ServiceAvailability,
     invocation: Option<String>,
+    main_pid: Option<Pid>,
+}
+
+impl UnitObservation {
+    fn running_pid(&self) -> Option<Pid> {
+        self.invocation.as_ref()?;
+        if self.availability != ServiceAvailability::Available {
+            return None;
+        }
+        self.main_pid
+    }
 }
 
 pub(super) fn probe_services() -> HostAudioServices {
-    probe_services_with(&AtomicBool::new(false)).services
+    probe_services_with(&AtomicBool::new(false)).0.services
 }
 
 pub(super) fn probe_invocations() -> HostServiceInvocations {
     probe_units(&AtomicBool::new(false)).1
 }
 
-fn probe_services_with(cancel: &AtomicBool) -> HostServiceObservation {
+fn probe_services_with(cancel: &AtomicBool) -> (HostServiceObservation, Option<[Pid; 2]>) {
     let pipewire = probe_pipewire(cancel);
-    let (wireplumber, invocations) = probe_units(cancel);
-    HostServiceObservation { services: HostAudioServices { pipewire, wireplumber }, invocations }
+    let (wireplumber, invocations, mut pids) = probe_units(cancel);
+    if pipewire != ServiceAvailability::Available {
+        pids = None;
+    }
+    (
+        HostServiceObservation {
+            services: HostAudioServices { pipewire, wireplumber },
+            invocations,
+        },
+        pids,
+    )
 }
 
-fn probe_units(cancel: &AtomicBool) -> (ServiceAvailability, HostServiceInvocations) {
+type UnitCheck = (ServiceAvailability, HostServiceInvocations, Option<[Pid; 2]>);
+
+fn probe_units(cancel: &AtomicBool) -> UnitCheck {
     match command::run(
         Command::new("systemctl").args([
             "--user",
             "show",
-            "--property=Names,ActiveState,InvocationID",
+            "--property=Names,ActiveState,InvocationID,MainPID",
             WIREPLUMBER,
             PIPEWIRE,
         ]),
         cancel,
     ) {
         Ok(output) => audio_units(&output),
-        Err(error) => (classify_spawn_error(&error), HostServiceInvocations::default()),
+        Err(error) => (classify_spawn_error(&error), HostServiceInvocations::default(), None),
     }
 }
 
@@ -152,7 +223,7 @@ fn audio_unit_name(record: &str) -> Option<&str> {
     unique(names.split_ascii_whitespace().filter(|&name| matches!(name, WIREPLUMBER | PIPEWIRE)))
 }
 
-fn audio_units(output: &Output) -> (ServiceAvailability, HostServiceInvocations) {
+fn audio_units(output: &Output) -> UnitCheck {
     let records = String::from_utf8_lossy(&output.stdout);
     let observe = |unit| {
         unique(records.split("\n\n").filter(|block| audio_unit_name(block) == Some(unit)))
@@ -165,13 +236,22 @@ fn audio_units(output: &Output) -> (ServiceAvailability, HostServiceInvocations)
             failed_wireplumber_query(&output.stderr)
         },
         invocation: None,
+        main_pid: None,
     });
+    let pipewire = observe(PIPEWIRE);
+    let pids = pipewire
+        .as_ref()
+        .and_then(UnitObservation::running_pid)
+        .zip(wireplumber.running_pid())
+        .filter(|(a, b)| a != b)
+        .map(|(pw, wp)| [pw, wp]);
     (
         wireplumber.availability,
         HostServiceInvocations {
-            pipewire: observe(PIPEWIRE).and_then(|unit| unit.invocation),
+            pipewire: pipewire.and_then(|unit| unit.invocation),
             wireplumber: wireplumber.invocation,
         },
+        pids,
     )
 }
 
@@ -201,6 +281,10 @@ fn unit_properties(stdout: &[u8]) -> UnitObservation {
     UnitObservation {
         availability: classify_probe(state == b"active", state, b""),
         invocation: unique_property(stdout, b"InvocationID=").and_then(parse_invocation),
+        main_pid: unique_property(stdout, b"MainPID=")
+            .and_then(|value| std::str::from_utf8(value).ok()?.parse::<i32>().ok())
+            .filter(|&pid| pid > 0)
+            .and_then(Pid::from_raw),
     }
 }
 
@@ -278,7 +362,7 @@ mod tests {
         probe
             .start(move |_| {
                 wait.recv().expect("release worker");
-                failed_observation()
+                (failed_observation(), None)
             })
             .expect("start");
         let stayed_pending = (0..100).all(|_| probe.poll().is_pending());
@@ -349,10 +433,48 @@ mod tests {
     #[test]
     fn service_queries_match_aliases_without_relying_on_output_order() {
         let reply = format!("{PIPEWIRE_RECORD}\n{WIREPLUMBER_RECORD}");
-        let (status, ids) = audio_units(&unit_reply(&reply));
+        let (status, ids, _) = audio_units(&unit_reply(&reply));
         assert_eq!(status, ServiceAvailability::Available);
         assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    }
+
+    #[test]
+    fn only_confirmed_live_services_defer_queries_until_the_next_audit() {
+        use std::process::Stdio;
+        for watch_pipewire in [true, false] {
+            let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().expect("hold child");
+            let (a, b) = (child.id(), std::process::id());
+            let (pw, wp) = if watch_pipewire { (a, b) } else { (b, a) };
+            let reply = format!(
+                "{}MainPID={pw}\n\n{WIREPLUMBER_RECORD}MainPID={wp}\n",
+                PIPEWIRE_RECORD.replace("inactive", "active")
+            );
+            let (_, _, pids) = audio_units(&unit_reply(&reply));
+            let pids = pids.expect("both active");
+            let mut probe = ServiceProbe::default();
+            probe.watch = ServiceWatch::observe(None, pids);
+            assert!(!probe.services_running(Instant::now()));
+            probe.watch = ServiceWatch::observe(probe.watch.take(), pids);
+            let now = Instant::now();
+            assert!(probe.services_running(now));
+            assert!(!probe.services_running(now + Duration::from_secs(30)));
+            assert!(child.wait().expect("exit").success());
+            assert!(!probe.services_running(now));
+        }
+    }
+
+    #[test]
+    fn unreliable_service_process_ids_require_a_fresh_check() {
+        let records = format!(
+            "{}MainPID=23\n\n{WIREPLUMBER_RECORD}MainPID=42\n",
+            PIPEWIRE_RECORD.replace("inactive", "active")
+        );
+        for invalid in ["0", "-1", "42", "2147483648", "23\nMainPID=23"] {
+            assert!(audio_units(&unit_reply(&records.replace("23", invalid))).2.is_none());
+        }
+        assert!(audio_units(&unit_reply(&records.replace("active", "inactive"))).2.is_none());
+        assert!(audio_units(&unit_reply(&records.replace("InvocationID=", ""))).2.is_none());
     }
 
     #[test]
@@ -363,12 +485,12 @@ mod tests {
             stderr: format!("Failed to get properties of {denied}: Access denied").into_bytes(),
             ..unit_reply(record)
         };
-        let (status, ids) = audio_units(&partial(WIREPLUMBER_RECORD, PIPEWIRE));
+        let (status, ids, _) = audio_units(&partial(WIREPLUMBER_RECORD, PIPEWIRE));
         assert_eq!(status, ServiceAvailability::Available);
         assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
         assert_eq!(ids.pipewire, None);
 
-        let (status, ids) = audio_units(&partial(PIPEWIRE_RECORD, WIREPLUMBER));
+        let (status, ids, _) = audio_units(&partial(PIPEWIRE_RECORD, WIREPLUMBER));
         assert_eq!(status, ServiceAvailability::Unavailable(ServiceFailure::PermissionDenied));
         assert_eq!(ids.wireplumber, None);
         assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
@@ -382,12 +504,12 @@ mod tests {
             "Names=wireplumber.service.other\nActiveState=active\n",
             "Names=pipewire.service wireplumber.service\nActiveState=active\n",
         ] {
-            let (status, ids) = audio_units(&unit_reply(&format!("{PIPEWIRE_RECORD}\n{other}")));
+            let (status, ids, _) = audio_units(&unit_reply(&format!("{PIPEWIRE_RECORD}\n{other}")));
             assert_eq!(status, ServiceAvailability::Unavailable(ServiceFailure::ProbeFailed));
             assert_eq!(ids.wireplumber, None);
             assert_eq!(ids.pipewire.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
         }
-        let (status, ids) = audio_units(&unit_reply(WIREPLUMBER_RECORD));
+        let (status, ids, _) = audio_units(&unit_reply(WIREPLUMBER_RECORD));
         assert_eq!(status, ServiceAvailability::Available);
         assert_eq!(ids.pipewire, None);
         assert_eq!(ids.wireplumber.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
