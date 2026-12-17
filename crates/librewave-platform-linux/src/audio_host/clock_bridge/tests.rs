@@ -706,7 +706,7 @@ fn align_startup_fifo_fills(parts: &mut ClockBridgeParts) {
     }
 }
 
-fn reach_playback_filter_delay(parts: &mut ClockBridgeParts) -> Positions {
+fn reach_playback_filter_delay(parts: &mut ClockBridgeParts, quantum: usize) -> Positions {
     parts.control.start_capture().expect("start capture priming");
     let mut positions = Positions::new();
     let mut output = OutputStorage::new();
@@ -718,11 +718,11 @@ fn reach_playback_filter_delay(parts: &mut ClockBridgeParts) -> Positions {
             BridgeState::CaptureFilterDelay
             | BridgeState::CaptureEstimatorPriming
             | BridgeState::PlaybackPriming => {
-                publish_capture(parts, &mut positions, SIMULATION_PLAYBACK_PERIOD, 0.25);
+                publish_capture(parts, &mut positions, quantum, 0.25);
                 process_graph(
                     parts,
                     &mut positions,
-                    SIMULATION_PLAYBACK_PERIOD,
+                    quantum,
                     GraphInputSignal::unconnected(),
                     &mut output,
                 );
@@ -1019,7 +1019,7 @@ fn late_first_graph_block_starts_with_the_recent_microphone_frames() {
 #[test]
 fn late_first_playback_block_catches_up_before_submitting_audio() {
     let mut parts = simulation_parts();
-    let mut positions = reach_playback_filter_delay(&mut parts);
+    let mut positions = reach_playback_filter_delay(&mut parts, SIMULATION_PLAYBACK_PERIOD);
     let mut output = OutputStorage::new();
     for _ in 0..24 {
         publish_capture(&mut parts, &mut positions, 256, 0.25);
@@ -1181,7 +1181,7 @@ fn parked_graph_rejects_a_position_gap() {
 #[allow(clippy::too_many_lines)]
 fn playback_worker_starts_pcm_only_after_a_complete_queued_period() {
     let mut parts = simulation_parts();
-    let positions = reach_playback_filter_delay(&mut parts);
+    let positions = reach_playback_filter_delay(&mut parts, SIMULATION_PLAYBACK_PERIOD);
     assert_eq!(parts.control.state(), BridgeState::PlaybackFilterDelay);
     assert!(parts.capture_ingress.worker_application_position() > 0);
 
@@ -1284,7 +1284,7 @@ fn playback_worker_starts_pcm_only_after_a_complete_queued_period() {
 #[test]
 fn playback_worker_shutdown_cancels_a_finite_wait_without_faulting() {
     let mut parts = simulation_parts();
-    let positions = reach_playback_filter_delay(&mut parts);
+    let positions = reach_playback_filter_delay(&mut parts, SIMULATION_PLAYBACK_PERIOD);
     let geometry = simulation_playback_geometry();
     let gate = Arc::new(WaitGate { released: Mutex::new(false), condition: Condvar::new() });
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -2554,8 +2554,31 @@ fn startup_range_must_include_the_running_queue_target() {
 }
 
 #[test]
+fn wave3_monitor_accepts_a_late_worker_at_the_largest_graph_quantum() {
+    let mut parts = crate::audio_host::attempt::tests::wave3_bridge(epoch());
+    let mut positions = reach_playback_filter_delay(&mut parts, 1_024);
+    let mut output = OutputStorage::new();
+    for _ in 0..8 {
+        publish_capture(&mut parts, &mut positions, 1_024, 0.25);
+        process_graph(
+            &mut parts,
+            &mut positions,
+            1_024,
+            GraphInputSignal::unconnected(),
+            &mut output,
+        );
+    }
+    let mut submitter = ExactSubmitter::new(256);
+    let report = process_playback(&mut parts, &mut positions, &mut submitter, 256);
+    assert_eq!(report.delivery, PlaybackBoundaryDelivery::DiscardedFilterDelay);
+    assert_eq!(submitter.calls, 0);
+    let fill = parts.playback.consumer.available_frames().expect("remaining monitor");
+    assert!(fill.abs_diff(8_192 - 256) < 16);
+}
+
+#[test]
 fn wave3_monitor_drains_excess_delay_without_narrowing_the_startup_window() {
-    let mut parts = crate::audio_host::attempt::tests::wave3_bridge();
+    let mut parts = crate::audio_host::attempt::tests::wave3_bridge(epoch());
     let shared = &parts.control.shared;
     for (fill, accepted) in [(4_095, false), (4_096, true), (12_288, true), (12_289, false)] {
         assert_eq!(shared.within_startup_guards(8_192, fill), accepted);
@@ -2573,7 +2596,7 @@ fn small_pipewire_blocks_track_a_slow_microphone_without_exhausting_the_rate_ran
     const QUANTUM: usize = 32;
     const PERIOD: usize = 1_024;
     const GRAPH_FRAMES: usize = 12 * 48_000;
-    let mut graph = crate::audio_host::attempt::tests::wave3_bridge().graph;
+    let mut graph = crate::audio_host::attempt::tests::wave3_bridge(epoch()).graph;
     let mut consumed = 0;
     let mut output = [0.0; QUANTUM];
     for position in (0..GRAPH_FRAMES).step_by(QUANTUM) {
