@@ -964,6 +964,85 @@ fn capture_priming_leaves_room_for_a_full_hardware_buffer() {
 }
 
 #[test]
+fn buffered_capture_cannot_skip_again_after_the_first_filter_block() {
+    let mut parts = simulation_parts();
+    parts.control.warm_up_capture().expect("warmup");
+    let buffered = CaptureClockObservation::new(clock(8_192, scaled_frame_time(8_192, 0)));
+    let samples = packed_mono(1_024, 0.25);
+    for period in 0..8 {
+        if period == 1 {
+            parts.control.start_capture().expect("start capture");
+        }
+        let read = parts.capture_ingress.record_completed_read(1_024).expect("read");
+        read.publish(buffered, &samples).expect("buffered period");
+    }
+    let mut positions = Positions::new();
+    positions.capture_hardware = 8_192;
+    positions.capture_time = scaled_frame_time(8_192, 0);
+    let mut output = OutputStorage::new();
+    process_graph(&mut parts, &mut positions, 32, GraphInputSignal::unconnected(), &mut output);
+    assert_eq!(parts.control.state(), BridgeState::CaptureFilterDelay);
+    assert!(parts.graph.capture_estimator.latest_input().is_none());
+    for _ in 0..6 {
+        publish_capture(&mut parts, &mut positions, 1_024, -0.5);
+    }
+    let before = parts.graph.capture_consumer.read_sequence();
+    process_graph(&mut parts, &mut positions, 32, GraphInputSignal::unconnected(), &mut output);
+    let consumed = parts.graph.capture_consumer.read_sequence() - before;
+    assert!((31..=33).contains(&consumed), "consumed {consumed} frames");
+}
+
+#[test]
+fn late_first_graph_block_starts_with_the_recent_microphone_frames() {
+    let mut parts = simulation_parts();
+    parts.control.start_capture().expect("capture");
+    let mut positions = Positions::new();
+    for period in 0..14 {
+        let sample = if period < 6 { -0.5 } else { 0.25 };
+        publish_capture(&mut parts, &mut positions, 1_024, sample);
+    }
+    let before = parts.graph.capture_consumer.available_frames().expect("queued capture");
+    let report = process_graph(
+        &mut parts,
+        &mut positions,
+        256,
+        GraphInputSignal::unconnected(),
+        &mut OutputStorage::new(),
+    );
+    assert_eq!(report.delivery, GraphBoundaryDelivery::DiscardedFilterDelay);
+    assert_eq!(parts.graph.capture_input[0], 0.25);
+    let after = parts.graph.capture_consumer.available_frames().expect("remaining capture");
+    assert_eq!(before - after, report.capture_input_frames);
+    assert!(after.abs_diff(8_192 - 256) < 16);
+}
+
+#[test]
+fn late_first_playback_block_catches_up_before_submitting_audio() {
+    let mut parts = simulation_parts();
+    let mut positions = reach_playback_filter_delay(&mut parts);
+    let mut output = OutputStorage::new();
+    for _ in 0..24 {
+        publish_capture(&mut parts, &mut positions, 256, 0.25);
+        process_graph(
+            &mut parts,
+            &mut positions,
+            256,
+            GraphInputSignal::unconnected(),
+            &mut output,
+        );
+    }
+    let before = parts.playback.consumer.available_frames().expect("queued monitor");
+    assert!(before > 12_288);
+    let mut submitter = ExactSubmitter::new(256);
+    let report = process_playback(&mut parts, &mut positions, &mut submitter, 256);
+    assert_eq!(report.delivery, PlaybackBoundaryDelivery::DiscardedFilterDelay);
+    assert_eq!(report.application_end_frame, 0);
+    let after = parts.playback.consumer.available_frames().expect("remaining monitor");
+    assert_eq!(before - after, report.input_frames);
+    assert!(after.abs_diff(8_192 - 256) < 16);
+}
+
+#[test]
 fn capture_periods_do_not_delay_activation_after_both_clocks_are_ready() {
     let mut parts = simulation_parts();
     parts.control.start_capture().expect("capture");

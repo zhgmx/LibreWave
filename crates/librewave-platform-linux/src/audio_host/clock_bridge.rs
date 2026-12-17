@@ -1563,6 +1563,14 @@ impl GraphClockProcessor {
         let fill = self.capture_consumer.available_frames().map_err(|error| {
             mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WaveCapture))
         })?;
+        let skip_frames = if state == BridgeState::CaptureFilterDelay
+            && self.capture_consumer.read_sequence() == 0
+            && fill > self.shared.capture_target + self.shared.capture_guard
+        {
+            fill - self.shared.capture_target
+        } else {
+            0
+        };
         let committed_ratio = self.capture_estimator.ratio();
         let capture_observation_step = self.capture_observation_reader.peek().ok();
         let mut candidate_ratio = committed_ratio;
@@ -1631,7 +1639,7 @@ impl GraphClockProcessor {
             capture_input_frames += cycle.input_frames();
             let capture_fifo_step = self
                 .capture_consumer
-                .peek_exact(&mut self.capture_input[..capture_input_frames])
+                .peek_after(skip_frames, &mut self.capture_input[..capture_input_frames])
                 .map_err(|error| {
                     mark_fault(&self.shared, map_peek(error, BridgeClockDomain::WaveCapture))
                 })?;
@@ -1753,7 +1761,7 @@ impl GraphClockProcessor {
             start_frame: graph_start_frame,
             end_frame: graph_end_frame,
             frames: quantum_frames,
-            capture_input_frames,
+            capture_input_frames: capture_input_frames + skip_frames,
             control_update_applied,
             delivery,
             observation_publication,
@@ -2003,6 +2011,14 @@ impl PlaybackEgress {
         let fill = self.consumer.available_frames().map_err(|error| {
             mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WavePlayback))
         })?;
+        let skip_frames = if state == BridgeState::PlaybackFilterDelay
+            && self.consumer.read_sequence() == 0
+            && fill > self.shared.playback_target + self.shared.playback_guard
+        {
+            fill - self.shared.playback_target
+        } else {
+            0
+        };
         let committed_ratio = self.estimator.ratio();
         let mut candidate_ratio = committed_ratio;
         // A prepared PCM has no playback clock. The first status after
@@ -2084,9 +2100,9 @@ impl PlaybackEgress {
             )
         })?;
         let fifo_step =
-            self.consumer.peek_exact(&mut self.input[..input_samples]).map_err(|error| {
-                mark_fault(&self.shared, map_peek(error, BridgeClockDomain::WavePlayback))
-            })?;
+            self.consumer.peek_after(skip_frames, &mut self.input[..input_samples]).map_err(
+                |error| mark_fault(&self.shared, map_peek(error, BridgeClockDomain::WavePlayback)),
+            )?;
         cycle.process(&self.input[..input_samples]).map_err(|error| {
             mark_fault(
                 &self.shared,
@@ -2192,7 +2208,7 @@ impl PlaybackEgress {
             application_end_frame,
             hardware_frame_position: hardware_position,
             output_frames: self.period_frames,
-            input_frames,
+            input_frames: input_frames + skip_frames,
             delivery: playback_delivery(state),
         })
     }
