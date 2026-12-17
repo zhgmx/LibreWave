@@ -21,6 +21,7 @@ pub(crate) struct Control {
     admission_error: RefCell<Option<LinuxAudioError>>,
     physical_error: Cell<bool>,
     pub(crate) progress_error: Cell<bool>,
+    quantum_changed: Cell<bool>,
     pub(crate) claim: Option<Rc<Cell<usize>>>,
     pub(crate) admission_reads: Option<Rc<Cell<usize>>>,
 }
@@ -136,6 +137,9 @@ impl SupervisedAudioHost for FakeHost {
         self.0.meters.borrow_mut().pop_front()
     }
     fn poll(&mut self) -> Result<(), LinuxAudioError> {
+        if self.0.quantum_changed.replace(false) {
+            return Err(LinuxAudioError::PipeWireQuantumChanged { previous: 256, requested: 128 });
+        }
         if self.0.progress_error.get() { Err(LinuxAudioError::TeardownFailed) } else { Ok(()) }
     }
     fn prepare_profile(&mut self, profile: &MixerProfile) -> Result<(), LinuxAudioError> {
@@ -429,6 +433,31 @@ fn service_identities_learned_after_startup_detect_restarts() {
         assert_eq!(audio.runtime(), MixerRuntimeState::Active);
         assert_eq!(control.creates.get(), 2);
     }
+}
+
+#[test]
+fn a_session_quantum_change_rebuilds_after_cleanup_and_backs_off_on_failure() {
+    let device = candidate();
+    let (mut audio, control) = supervisor();
+    tick(&mut audio, Some(&device), true);
+    control.quantum_changed.set(true);
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(reason(&audio), MixerInactiveReason::AudioAttemptFailed);
+    assert_eq!(control.events.borrow().last(), Some(&"cleanup"));
+    tick(&mut audio, Some(&device), false);
+    assert_eq!(control.creates.get(), 1);
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(audio.runtime(), MixerRuntimeState::Active);
+    assert_eq!(control.creates.get(), 2);
+
+    control.quantum_changed.set(true);
+    tick(&mut audio, Some(&device), false);
+    *control.admission_error.borrow_mut() =
+        Some(LinuxAudioError::DeviceAdmission(AdmissionError::PermissionDenied));
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(reason(&audio), MixerInactiveReason::DeviceAccessDenied);
+    tick(&mut audio, Some(&device), true);
+    assert_eq!(control.creates.get(), 3);
 }
 
 #[test]

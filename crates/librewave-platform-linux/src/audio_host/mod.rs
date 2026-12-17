@@ -157,6 +157,7 @@ pub enum LinuxAudioError {
     PcmTimestampConfigurationAdjusted { direction: PcmDirection },
     PlaybackStartThresholdAdjusted,
     PipeWire(String),
+    PipeWireQuantumChanged { previous: u32, requested: u32 },
     PhysicalNodeExposed,
     InvalidHiddenPhysicalNodeContract,
     EndpointNotAllowed(EndpointId),
@@ -199,6 +200,10 @@ impl fmt::Display for LinuxAudioError {
                 formatter.write_str("ALSA adjusted the playback start threshold")
             }
             Self::PipeWire(message) => write!(formatter, "PipeWire failed: {message}"),
+            Self::PipeWireQuantumChanged { previous, requested } => write!(
+                formatter,
+                "PipeWire block size changed from {previous} to {requested} frames"
+            ),
             Self::PhysicalNodeExposed => {
                 formatter.write_str("PipeWire exposes the admitted physical Wave card")
             }

@@ -6,6 +6,7 @@ use super::clock_bridge::{
 };
 use super::graph_bridge::ClockBridgeGraphProcessor;
 use super::pipewire::RealPipeWireFacade;
+use super::pipewire_filter_ffi::ProcessFault;
 use super::pipewire_graph::{ActiveGraph, AdapterPortMode, InactiveGraph};
 use super::worker::{
     CaptureWorker, ParkedPlaybackWorker, PcmIoError, PlaybackWorker, WorkerIoPolicy, WorkerPhase,
@@ -84,7 +85,7 @@ trait GraphRuntime {
     }
     fn iterate(&mut self, timeout: Duration);
     fn cycles(&self) -> u64;
-    fn fault_reason(&self) -> Option<String>;
+    fn fault(&self, phase: &'static str) -> Option<LinuxAudioError>;
     fn startup_note(&self) -> Option<String> {
         None
     }
@@ -182,14 +183,26 @@ impl GraphRuntime for RealGraphRuntime {
     fn cycles(&self) -> u64 {
         self.0.diagnostics().process_cycles
     }
-    fn fault_reason(&self) -> Option<String> {
+    fn fault(&self, phase: &'static str) -> Option<LinuxAudioError> {
         let diagnostics = self.0.diagnostics();
-        diagnostics.failed.then(|| {
-            diagnostics.faults.into_iter().flatten().next().map_or_else(
-                || "PipeWire callback faulted without a record".to_owned(),
-                |record| format!("PipeWire callback fault: {record:?}; complete cycles {}, observed System link generation {}", diagnostics.process_cycles, diagnostics.system_link_word),
-            )
-        })
+        if !diagnostics.failed {
+            return None;
+        }
+        let Some(record) = diagnostics.faults.into_iter().flatten().next() else {
+            return Some(attempt_error(phase, "PipeWire callback faulted without a record"));
+        };
+        if matches!(record.fault, ProcessFault::Pause | ProcessFault::InvalidQuantum)
+            && let Some((previous, requested)) = self.0.changed_quantum()
+        {
+            return Some(LinuxAudioError::PipeWireQuantumChanged { previous, requested });
+        }
+        Some(attempt_error(
+            phase,
+            format!(
+                "PipeWire callback fault: {record:?}; complete cycles {}, observed System link generation {}",
+                diagnostics.process_cycles, diagnostics.system_link_word
+            ),
+        ))
     }
     fn startup_note(&self) -> Option<String> {
         let diagnostics = self.0.diagnostics();
@@ -456,13 +469,14 @@ impl ComposedAudioHost {
     ) -> Result<BridgeState, LinuxAudioError> {
         let graph = self.graph.as_mut().ok_or_else(|| attempt_error(phase, "graph is absent"))?;
         graph.iterate(timeout);
-        if let Some(reason) = graph.fault_reason() {
-            let reason = self
-                .graph_fault_reader
-                .as_mut()
-                .and_then(|reader| reader.try_take().ok())
-                .map_or(reason.clone(), |error| format!("{reason}; bridge: {error:?}"));
-            return Err(attempt_error(phase, reason));
+        if let Some(mut fault) = graph.fault(phase) {
+            if let LinuxAudioError::AudioAttempt { reason, .. } = &mut fault
+                && let Some(error) =
+                    self.graph_fault_reader.as_mut().and_then(|reader| reader.try_take().ok())
+            {
+                *reason = format!("{reason}; bridge: {error:?}");
+            }
+            return Err(fault);
         }
         let state = self
             .control
