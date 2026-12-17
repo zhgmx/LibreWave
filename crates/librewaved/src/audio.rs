@@ -146,6 +146,13 @@ pub(super) struct AudioSupervisor<H = ComposedAudioHost> {
 }
 
 impl AudioSupervisor {
+    pub(super) fn graph_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        if !self.enabled || self.runtime() != MixerRuntimeState::Active {
+            return None;
+        }
+        self.attempt.as_ref()?.host.graph_fd()
+    }
+
     pub(super) fn new(daemon_epoch: [u8; 16]) -> Self {
         let mut supervisor = Self::with_factory(|epoch, profile| {
             AudioAttemptPolicy::conservative(epoch)

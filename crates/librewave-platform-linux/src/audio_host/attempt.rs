@@ -89,6 +89,9 @@ trait GraphRuntime {
     ) -> Result<(), String> {
         Err("Application routing is unavailable on this graph.".into())
     }
+    fn loop_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
+    }
     fn iterate(&mut self, timeout: Duration);
     fn cycles(&self) -> u64;
     fn fault(&self, phase: &'static str) -> Option<LinuxAudioError>;
@@ -182,6 +185,9 @@ impl GraphRuntime for RealGraphRuntime {
         source: librewave_core::SourceId,
     ) -> Result<(), String> {
         self.0.route_application(revision, application, source)
+    }
+    fn loop_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        Some(self.0.loop_fd())
     }
     fn iterate(&mut self, timeout: Duration) {
         self.0.iterate(timeout);
@@ -395,6 +401,10 @@ impl ComposedAudioHost {
             .as_mut()
             .ok_or_else(|| "The audio graph is inactive.".to_owned())?
             .route_application(revision, application, source)
+    }
+    #[must_use]
+    pub fn graph_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.graph.as_ref()?.loop_fd()
     }
     pub fn take_meters(&mut self) -> Option<librewave_engine::BlockMeters> {
         self.meters.as_mut().and_then(MeterReader::try_take).map(|mut meters| {
