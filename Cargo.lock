@@ -3178,7 +3178,9 @@ name = "librewave-platform-linux"
 version = "0.1.0-alpha.1"
 dependencies = [
  "alsa",
+ "async-io",
  "cc",
+ "futures-lite",
  "libc",
  "librewave-core",
  "librewave-device",
@@ -3191,6 +3193,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "zbus 5.19.0",
 ]
 
 [[package]]

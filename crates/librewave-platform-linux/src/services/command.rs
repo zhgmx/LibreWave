@@ -99,19 +99,22 @@ fn read_pipe(pipe: &mut impl Read, output: &mut Vec<u8>) -> io::Result<bool> {
     }
 }
 
-pub(super) fn run(command: &mut Command, cancel: &AtomicBool) -> io::Result<Output> {
-    run_with_timeout(command, cancel, PROBE_TIMEOUT)
-}
-
 pub(super) fn run_with_timeout(
     command: &mut Command,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> io::Result<Output> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "service probe cancelled"));
+    run_until(command, cancel, Instant::now() + timeout)
+}
+
+pub(super) fn run_until(
+    command: &mut Command,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<Output> {
+    if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "service probe cancelled or expired"));
     }
-    let deadline = Instant::now() + timeout;
     let child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     collect(child, deadline, cancel)
 }
@@ -197,18 +200,20 @@ mod tests {
 
     #[test]
     fn captures_completed_output_and_bounds_a_flooding_probe() {
-        let output = run(
+        let output = run_with_timeout(
             Command::new("/bin/sh").args(["-c", "printf active; printf warning >&2"]),
             &AtomicBool::new(false),
+            PROBE_TIMEOUT,
         )
         .expect("completed probe");
         assert!(output.status.success());
         assert_eq!(output.stdout, b"active");
         assert_eq!(output.stderr, b"warning");
-        let error = run(
+        let error = run_with_timeout(
             Command::new("/bin/sh")
                 .args(["-c", "while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done"]),
             &AtomicBool::new(false),
+            PROBE_TIMEOUT,
         )
         .expect_err("bounded output");
         assert!(matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::TimedOut));
