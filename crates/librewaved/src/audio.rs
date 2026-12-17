@@ -345,6 +345,10 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
                     self.retry_at = now;
                 } else {
                     self.attempt = None;
+                    if matches!(error, LinuxAudioError::PipeWireQuantumChanged { .. }) {
+                        self.retry_at = now;
+                        return None;
+                    }
                     self.retry_at = now + RETRY_INTERVAL;
                 }
             } else {

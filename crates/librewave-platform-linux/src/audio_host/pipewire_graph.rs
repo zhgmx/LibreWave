@@ -292,6 +292,7 @@ impl TeardownState {
 }
 
 pub(super) struct InactiveGraph<P: GraphProcessor> {
+    session_quantum: Option<SessionQuantum>,
     _core_listener: pw::core::Listener,
     main_loop: pw::main_loop::MainLoopRc,
     core: pw::core::CoreRc,
@@ -394,8 +395,16 @@ impl<P: GraphProcessor> InactiveGraph<P> {
             .global_remove(move |id| removed.borrow_mut().remove(id))
             .register();
         roundtrip(&main_loop, &core)?;
-        let quantum = forced_quantum(&main_loop, &core, &registry, &registry_state)?
-            .unwrap_or(requested_quantum);
+        let session_quantum =
+            watch_quantum(&main_loop, &core, &registry, &registry_state, requested_quantum)?;
+        let quantum = session_quantum
+            .as_ref()
+            .map_or(Some(requested_quantum), |session| session.frames.get())
+            .ok_or_else(|| {
+                GraphError::PipeWire(format!(
+                    "clock.force-quantum must be 0 or 32 to {MAX_GRAPH_QUANTUM} frames"
+                ))
+            })?;
         let system = create_adapter(&core, &endpoints[0], true, requested_quantum, port_mode)?;
         let microphone = create_adapter(&core, &endpoints[1], false, quantum, port_mode)?;
         let monitor = create_adapter(&core, &endpoints[2], false, quantum, port_mode)?;
@@ -520,6 +529,7 @@ impl<P: GraphProcessor> InactiveGraph<P> {
         Ok(Self {
             main_loop,
             core,
+            session_quantum,
             _core_listener: core_listener,
             peer_disconnected,
             registry,
@@ -657,6 +667,13 @@ impl<P: GraphProcessor> InactiveGraph<P> {
 }
 
 impl<P: GraphProcessor> ActiveGraph<P> {
+    pub(super) fn changed_quantum(&self) -> Option<(u32, u32)> {
+        let current = self.inner.quantum.get();
+        let requested = self.inner.session_quantum.as_ref()?.frames.get()?.get();
+        (current != requested && !self.inner.peer_disconnected.get())
+            .then_some((current, requested))
+    }
+
     pub(super) fn usable(&self) -> bool {
         let d = self.diagnostics();
         !self.inner.peer_disconnected.get()
@@ -752,12 +769,19 @@ fn validate_endpoints(endpoints: &[EndpointPlan]) -> Result<(), GraphError> {
     Ok(())
 }
 
-fn forced_quantum(
+struct SessionQuantum {
+    frames: Rc<Cell<Option<NonZeroU32>>>,
+    _listener: pw::metadata::MetadataListener,
+    _settings: pw::metadata::Metadata,
+}
+
+fn watch_quantum(
     main_loop: &pw::main_loop::MainLoop,
     core: &pw::core::Core,
     registry: &pw::registry::Registry,
     state: &RefCell<RegistryState>,
-) -> Result<Option<NonZeroU32>, GraphError> {
+    requested: NonZeroU32,
+) -> Result<Option<SessionQuantum>, GraphError> {
     let settings = {
         let state = state.borrow();
         let mut candidates = state.objects.values().filter(|object| {
@@ -770,25 +794,23 @@ fn forced_quantum(
         }
         registry.bind::<pw::metadata::Metadata, _>(global).map_err(pipewire_error)?
     };
-    let frames = Rc::new(Cell::new(Some(0)));
+    let frames = Rc::new(Cell::new(Some(requested)));
     let observed = Rc::clone(&frames);
-    let _listener = settings
+    let listener = settings
         .add_listener_local()
         .property(move |subject, key, _, value| {
             if subject == 0 && (key.is_none() || key == Some("clock.force-quantum")) {
-                observed.set(value.unwrap_or("0").parse::<u32>().ok());
+                observed.set(match value.unwrap_or("0").parse::<u32>() {
+                    Ok(0) => Some(requested),
+                    Ok(n @ 32..=MAX_GRAPH_QUANTUM) => NonZeroU32::new(n),
+                    _ => None,
+                });
             }
             0
         })
         .register();
     roundtrip(main_loop, core)?;
-    match frames.get() {
-        Some(0) => Ok(None),
-        Some(n @ 32..=MAX_GRAPH_QUANTUM) => Ok(NonZeroU32::new(n)),
-        _ => Err(GraphError::PipeWire(format!(
-            "clock.force-quantum must be 0 or 32 to {MAX_GRAPH_QUANTUM} frames"
-        ))),
-    }
+    Ok(Some(SessionQuantum { frames, _listener: listener, _settings: settings }))
 }
 
 fn create_adapter(
@@ -2977,7 +2999,7 @@ context.modules = [
             assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
             let server = PrivatePipeWire::start(256, 95);
             let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoint plans");
-            for frames in [128, 512, 0] {
+            for (frames, expected) in [(128, 128), (512, 512), (0, 256)] {
                 server.force_quantum(frames);
                 let cycles = Arc::new(AtomicU64::new(0));
                 let mut graph = InactiveGraph::construct(
@@ -2992,6 +3014,7 @@ context.modules = [
                 .expect("activate graph");
                 run_cycles(&mut graph, 8);
                 assert!(!graph.diagnostics().failed, "forced {frames} frames");
+                assert_eq!(graph.inner.quantum.get(), expected);
                 assert!(cycles.load(Ordering::Relaxed) >= 8);
                 graph.teardown().expect("remove graph");
             }
@@ -3014,6 +3037,7 @@ context.modules = [
             .activate()
             .expect("activate forced-change graph");
             run_cycles(&mut graph, 8);
+            assert_eq!(graph.changed_quantum(), None);
             server.force_quantum(64);
             let deadline = Instant::now() + Duration::from_secs(3);
             while !graph.diagnostics().failed {
@@ -3029,6 +3053,7 @@ context.modules = [
                 Some(ProcessFault::Pause),
                 "the observed forced-change pause must fault before invalid delivery"
             );
+            assert_eq!(graph.changed_quantum(), Some((128, 64)));
             graph.teardown().expect("tear down forced-change graph");
             graph.teardown().expect("repeat successful forced-change teardown");
             let nodes = server
