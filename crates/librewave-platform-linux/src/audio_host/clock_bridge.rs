@@ -91,6 +91,7 @@ impl BridgeState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionBridgeConfig {
     fifo_capacity_frames: usize,
+    startup_target_frames: usize,
     startup_guard_frames: usize,
     matcher: RateMatcherConfig,
     controller: RateMatchControllerConfig,
@@ -108,6 +109,24 @@ impl DirectionBridgeConfig {
         controller: RateMatchControllerConfig,
         estimator: ClockRateEstimatorConfig,
     ) -> Result<Self, BridgeBuildError> {
+        Self::try_with_startup_target(
+            fifo_capacity_frames,
+            controller.target_fill_frames(),
+            startup_guard_frames,
+            matcher,
+            controller,
+            estimator,
+        )
+    }
+
+    pub(super) fn try_with_startup_target(
+        fifo_capacity_frames: usize,
+        startup_target_frames: usize,
+        startup_guard_frames: usize,
+        matcher: RateMatcherConfig,
+        controller: RateMatchControllerConfig,
+        estimator: ClockRateEstimatorConfig,
+    ) -> Result<Self, BridgeBuildError> {
         if fifo_capacity_frames == 0 {
             return Err(BridgeBuildError::ZeroFifoCapacity);
         }
@@ -117,19 +136,34 @@ impl DirectionBridgeConfig {
         if matcher.ratio_bounds() != estimator.ratio_bounds() {
             return Err(BridgeBuildError::EstimatorRatioBoundsDiffer);
         }
-        let target = controller.target_fill_frames();
-        if target <= startup_guard_frames
-            || target
+        if startup_target_frames <= startup_guard_frames
+            || !within_guard(
+                controller.target_fill_frames(),
+                startup_target_frames,
+                startup_guard_frames,
+            )
+            || startup_target_frames
                 .checked_add(startup_guard_frames)
                 .is_none_or(|maximum| maximum > fifo_capacity_frames)
         {
             return Err(BridgeBuildError::InvalidStartupGuard {
-                target_fill_frames: target,
+                target_fill_frames: startup_target_frames,
                 startup_guard_frames,
                 fifo_capacity_frames,
             });
         }
-        Ok(Self { fifo_capacity_frames, startup_guard_frames, matcher, controller, estimator })
+        Ok(Self {
+            fifo_capacity_frames,
+            startup_target_frames,
+            startup_guard_frames,
+            matcher,
+            controller,
+            estimator,
+        })
+    }
+
+    fn minimum_startup_fill(self) -> usize {
+        self.startup_target_frames - self.startup_guard_frames
     }
 
     #[must_use]
@@ -750,14 +784,14 @@ impl ClockBridgeParts {
         require_producer_headroom(
             BridgeClockDomain::WaveCapture,
             config.capture.fifo_capacity_frames,
-            config.capture.controller.target_fill_frames(),
+            config.capture.startup_target_frames,
             config.capture.startup_guard_frames,
             capture_period,
         )?;
         require_producer_headroom(
             BridgeClockDomain::WavePlayback,
             config.playback.fifo_capacity_frames,
-            config.playback.controller.target_fill_frames(),
+            config.playback.startup_target_frames,
             config.playback.startup_guard_frames,
             config.maximum_graph_quantum_frames,
         )?;
@@ -782,11 +816,7 @@ impl ClockBridgeParts {
                 actual: config.playback.fifo_capacity_frames,
             });
         }
-        let capture_minimum_fill = config
-            .capture
-            .controller
-            .target_fill_frames()
-            .saturating_sub(config.capture.startup_guard_frames);
+        let capture_minimum_fill = config.capture.minimum_startup_fill();
         if capture_minimum_fill < capture_matcher.maximum_input_frames() {
             return Err(BridgeBuildError::FifoOperatingRange {
                 domain: BridgeClockDomain::WaveCapture,
@@ -794,11 +824,7 @@ impl ClockBridgeParts {
                 maximum_input_frames: capture_matcher.maximum_input_frames(),
             });
         }
-        let playback_minimum_fill = config
-            .playback
-            .controller
-            .target_fill_frames()
-            .saturating_sub(config.playback.startup_guard_frames);
+        let playback_minimum_fill = config.playback.minimum_startup_fill();
         if playback_minimum_fill < playback_matcher.maximum_input_frames() {
             return Err(BridgeBuildError::FifoOperatingRange {
                 domain: BridgeClockDomain::WavePlayback,
@@ -845,9 +871,9 @@ impl ClockBridgeParts {
             capture_in_flight: AtomicUsize::new(0),
             graph_in_flight: AtomicUsize::new(0),
             playback_in_flight: AtomicUsize::new(0),
-            capture_target: config.capture.controller.target_fill_frames(),
+            capture_target: config.capture.startup_target_frames,
             capture_guard: config.capture.startup_guard_frames,
-            playback_target: config.playback.controller.target_fill_frames(),
+            playback_target: config.playback.startup_target_frames,
             playback_guard: config.playback.startup_guard_frames,
         });
         let maximum_graph_samples = config

@@ -237,9 +237,11 @@ impl AudioAttemptPolicy {
     /// Returns a construction error if any checked resource contract changes.
     pub fn conservative(epoch: ClockAttemptEpoch) -> Result<Self, LinuxAudioError> {
         const FIFO: usize = 16_384;
-        const TARGET: usize = 8_192;
+        const STARTUP_TARGET: usize = 8_192;
+        const MONITOR_TARGET: usize = 6_144;
         const GUARD: usize = 4_096;
         const INTEGRAL_LIMIT: f64 = 10_000.0;
+        const MAX_INTEGRAL_TRIM: f64 = 0.000_5;
         const MAX_QUANTUM: usize = super::pipewire_graph::MAX_GRAPH_QUANTUM as usize;
         let physical = Wave3PhysicalIoConfig::try_new(1_024, 8_192, 256, 2_048)
             .map_err(|error| attempt_error("policy", error))?;
@@ -251,26 +253,33 @@ impl AudioAttemptPolicy {
                 .map_err(|error| attempt_error("policy", error))?;
         let playback_estimator =
             ClockRateEstimatorConfig::new(playback_delta, playback_delta, 2_000_000_000, bounds);
-        let direction = |channels, output, estimator, max_integral_trim| {
+        let direction = |channels, output, estimator, target| {
             let matcher = RateMatcherConfig::try_new(output, channels, bounds)
                 .map_err(|error| attempt_error("policy", error))?;
             let controller = RateMatchControllerConfig::try_new(
-                TARGET,
+                target,
                 0.002,
-                max_integral_trim / INTEGRAL_LIMIT,
+                MAX_INTEGRAL_TRIM / INTEGRAL_LIMIT,
                 INTEGRAL_LIMIT,
                 0.000_05,
                 bounds,
             )
             .map_err(|error| attempt_error("policy", error))?;
-            super::DirectionBridgeConfig::try_new(FIFO, GUARD, matcher, controller, estimator)
-                .map_err(|error| attempt_error("policy", error))
+            super::DirectionBridgeConfig::try_with_startup_target(
+                FIFO,
+                STARTUP_TARGET,
+                GUARD,
+                matcher,
+                controller,
+                estimator,
+            )
+            .map_err(|error| attempt_error("policy", error))
         };
         let bridge = super::ClockBridgeConfig::try_new(
             epoch,
             MAX_QUANTUM,
-            direction(1, MAX_QUANTUM, capture_estimator, 0.000_5)?,
-            direction(2, 256, playback_estimator, 0.02)?,
+            direction(1, MAX_QUANTUM, capture_estimator, STARTUP_TARGET)?,
+            direction(2, 256, playback_estimator, MONITOR_TARGET)?,
         )
         .map_err(|error| attempt_error("policy", error))?;
         let worker =
