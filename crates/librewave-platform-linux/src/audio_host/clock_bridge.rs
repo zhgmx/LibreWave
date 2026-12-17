@@ -19,7 +19,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-const METER_WINDOW_BLOCKS: NonZeroUsize = NonZeroUsize::new(64).expect("nonempty meter window");
+const METER_WINDOW_BLOCKS: NonZeroUsize = NonZeroUsize::new(256).expect("nonempty meter window");
 
 pub(super) mod observation;
 mod spsc;
