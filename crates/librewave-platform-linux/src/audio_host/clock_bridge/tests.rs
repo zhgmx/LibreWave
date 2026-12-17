@@ -2458,6 +2458,29 @@ fn independent_positive_and_negative_drift_drive_both_real_asrc_bridges() {
     assert!(playback_ratio > 1.0);
 }
 
+#[test]
+fn small_pipewire_blocks_track_a_slow_microphone_without_exhausting_the_rate_range() {
+    const QUANTUM: usize = 32;
+    const PERIOD: usize = 1_024;
+    const GRAPH_FRAMES: usize = 12 * 48_000;
+    let mut graph = crate::audio_host::attempt::tests::wave3_bridge().graph;
+    let mut consumed = 0;
+    let mut output = [0.0; QUANTUM];
+    for position in (0..GRAPH_FRAMES).step_by(QUANTUM) {
+        let delivered = position * 99 / 100 / PERIOD * PERIOD;
+        let fill = 4 * PERIOD + delivered - consumed;
+        let step = graph.capture_controller.preview(fill, 100.0 / 99.0).expect("clock correction");
+        let cycle =
+            graph.capture_matcher.prepare(QUANTUM, step.ratio(), &mut output).expect("prepare");
+        let needed = cycle.input_frames();
+        assert!(needed <= fill);
+        cycle.process(&graph.capture_input[..needed]).expect("resample");
+        consumed += needed;
+        step.commit();
+    }
+    assert!(consumed.abs_diff(GRAPH_FRAMES * 99 / 100) < 2 * PERIOD);
+}
+
 fn ledger_controller() -> RateMatchController {
     let config = RateMatchControllerConfig::try_new(
         SIMULATION_TARGET_FILL,

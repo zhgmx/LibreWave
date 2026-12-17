@@ -239,6 +239,7 @@ impl AudioAttemptPolicy {
         const FIFO: usize = 16_384;
         const TARGET: usize = 8_192;
         const GUARD: usize = 4_096;
+        const INTEGRAL_LIMIT: f64 = 10_000.0;
         const MAX_QUANTUM: usize = super::pipewire_graph::MAX_GRAPH_QUANTUM as usize;
         let physical = Wave3PhysicalIoConfig::try_new(1_024, 8_192, 256, 2_048)
             .map_err(|error| attempt_error("policy", error))?;
@@ -250,11 +251,16 @@ impl AudioAttemptPolicy {
                 .map_err(|error| attempt_error("policy", error))?;
         let playback_estimator =
             ClockRateEstimatorConfig::new(playback_delta, playback_delta, 2_000_000_000, bounds);
-        let direction = |channels, output, estimator| {
+        let direction = |channels, output, estimator, max_integral_trim| {
             let matcher = RateMatcherConfig::try_new(output, channels, bounds)
                 .map_err(|error| attempt_error("policy", error))?;
             let controller = RateMatchControllerConfig::try_new(
-                TARGET, 0.002, 0.000_002, 10_000.0, 0.000_05, bounds,
+                TARGET,
+                0.002,
+                max_integral_trim / INTEGRAL_LIMIT,
+                INTEGRAL_LIMIT,
+                0.000_05,
+                bounds,
             )
             .map_err(|error| attempt_error("policy", error))?;
             super::DirectionBridgeConfig::try_new(FIFO, GUARD, matcher, controller, estimator)
@@ -263,8 +269,8 @@ impl AudioAttemptPolicy {
         let bridge = super::ClockBridgeConfig::try_new(
             epoch,
             MAX_QUANTUM,
-            direction(1, MAX_QUANTUM, capture_estimator)?,
-            direction(2, 256, playback_estimator)?,
+            direction(1, MAX_QUANTUM, capture_estimator, 0.000_5)?,
+            direction(2, 256, playback_estimator, 0.02)?,
         )
         .map_err(|error| attempt_error("policy", error))?;
         let worker =
@@ -1358,13 +1364,12 @@ pub(in crate::audio_host) mod tests {
         );
     }
 
-    #[test]
-    fn checked_policy_builds_a_complete_bridge() {
+    pub(in crate::audio_host) fn wave3_bridge() -> ClockBridgeParts {
         let policy =
             AudioAttemptPolicy::conservative(ClockAttemptEpoch::try_new(5).expect("epoch"))
                 .expect("policy");
         ClockBridgeParts::new(policy.physical, &MixerProfile::default(), policy.bridge)
-            .expect("bridge policy fits physical geometry");
+            .expect("bridge policy fits physical geometry")
     }
 
     #[test]
