@@ -90,7 +90,7 @@ enum AdmissionPurpose {
 }
 
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(1);
-const SERVICE_RECHECK_AFTER_LOSS: Duration = Duration::from_millis(250);
+const SERVICE_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 const PREVIEW_RETRY: Duration = Duration::from_millis(250);
 
@@ -440,7 +440,7 @@ impl Daemon {
                         || reason == MixerInactiveReason::HostServicesUnavailable =>
                 {
                     self.next_service_probe =
-                        self.next_service_probe.min(now + SERVICE_RECHECK_AFTER_LOSS);
+                        self.next_service_probe.min(now + SERVICE_RECHECK_INTERVAL);
                 }
                 MixerRuntimeState::Inactive { .. } => {}
             }
@@ -1515,6 +1515,14 @@ impl Daemon {
     }
 
     fn poll_services(&mut self) {
+        let stable = matches!(
+            self.snapshot().mixer.runtime,
+            MixerRuntimeState::Active
+                | MixerRuntimeState::Inactive {
+                    reason: MixerInactiveReason::AudioHostEngineNotConnected
+                        | MixerInactiveReason::NoSingleDevice
+                }
+        );
         let Some(probe) = self.service_probe.as_mut() else {
             return;
         };
@@ -1523,10 +1531,14 @@ impl Daemon {
         };
         let now = Instant::now();
         if now >= self.next_service_probe {
-            self.next_service_probe = now + Duration::from_secs(1);
-            if let Err(error) = probe.request() {
-                eprintln!("librewaved: service probe could not start: {error}");
-                observation = Some(librewave_platform_linux::failed_observation());
+            if stable && probe.services_running(now) {
+                self.next_service_probe = now + SERVICE_RECHECK_INTERVAL;
+            } else {
+                self.next_service_probe = now + Duration::from_secs(1);
+                if let Err(error) = probe.request() {
+                    eprintln!("librewaved: service probe could not start: {error}");
+                    observation = Some(librewave_platform_linux::failed_observation());
+                }
             }
         }
         if let Some(observation) = observation {

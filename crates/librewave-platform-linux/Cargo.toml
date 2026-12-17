@@ -17,6 +17,7 @@ librewave-ipc = { path = "../librewave-ipc" }
 librewave-protocol = { path = "../librewave-protocol" }
 pipewire = "=0.10.1"
 rusb = "0.9.4"
+rustix = { version = "1.1.6", features = ["event", "process"] }
 serde_json.workspace = true
 serde.workspace = true
 

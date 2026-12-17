@@ -3188,6 +3188,7 @@ dependencies = [
  "pipewire",
  "pkg-config",
  "rusb",
+ "rustix",
  "serde",
  "serde_json",
 ]
