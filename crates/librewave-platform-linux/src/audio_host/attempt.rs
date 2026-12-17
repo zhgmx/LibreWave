@@ -226,7 +226,7 @@ impl AudioAttemptPolicy {
         const FIFO: usize = 16_384;
         const TARGET: usize = 8_192;
         const GUARD: usize = 4_096;
-        const MAX_QUANTUM: usize = 1_024;
+        const MAX_QUANTUM: usize = super::pipewire_graph::MAX_GRAPH_QUANTUM as usize;
         let physical = Wave3PhysicalIoConfig::try_new(1_024, 8_192, 256, 2_048)
             .map_err(|error| attempt_error("policy", error))?;
         let bounds = RateMatchRatioBounds::try_new(2.0, 0.98, 1.02)

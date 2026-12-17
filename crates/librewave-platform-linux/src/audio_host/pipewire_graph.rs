@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
+pub(super) const MAX_GRAPH_QUANTUM: u32 = 1_024;
 const ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(2);
 const LOOP_ITERATION: Duration = Duration::from_millis(10);
 const FILTER_NODE_NAME: &str = "librewave.internal.mixer";
@@ -349,7 +350,7 @@ impl<P: GraphProcessor> InactiveGraph<P> {
     pub(super) fn construct_with_layout(
         remote_name: &str,
         endpoints: &[EndpointPlan],
-        quantum: NonZeroU32,
+        requested_quantum: NonZeroU32,
         port_mode: AdapterPortMode,
         processor: P,
         input_layout: Option<InputLayout>,
@@ -393,7 +394,9 @@ impl<P: GraphProcessor> InactiveGraph<P> {
             .global_remove(move |id| removed.borrow_mut().remove(id))
             .register();
         roundtrip(&main_loop, &core)?;
-        let system = create_adapter(&core, &endpoints[0], true, quantum, port_mode)?;
+        let quantum = forced_quantum(&main_loop, &core, &registry, &registry_state)?
+            .unwrap_or(requested_quantum);
+        let system = create_adapter(&core, &endpoints[0], true, requested_quantum, port_mode)?;
         let microphone = create_adapter(&core, &endpoints[1], false, quantum, port_mode)?;
         let monitor = create_adapter(&core, &endpoints[2], false, quantum, port_mode)?;
         let stream = create_adapter(&core, &endpoints[3], false, quantum, port_mode)?;
@@ -747,6 +750,45 @@ fn validate_endpoints(endpoints: &[EndpointPlan]) -> Result<(), GraphError> {
         }
     }
     Ok(())
+}
+
+fn forced_quantum(
+    main_loop: &pw::main_loop::MainLoop,
+    core: &pw::core::Core,
+    registry: &pw::registry::Registry,
+    state: &RefCell<RegistryState>,
+) -> Result<Option<NonZeroU32>, GraphError> {
+    let settings = {
+        let state = state.borrow();
+        let mut candidates = state.objects.values().filter(|object| {
+            object.type_ == ObjectType::Metadata
+                && object.props.as_ref().is_some_and(|p| p.get("metadata.name") == Some("settings"))
+        });
+        let Some(global) = candidates.next() else { return Ok(None) };
+        if candidates.next().is_some() {
+            return Err(GraphError::PipeWire("ambiguous PipeWire settings".to_owned()));
+        }
+        registry.bind::<pw::metadata::Metadata, _>(global).map_err(pipewire_error)?
+    };
+    let frames = Rc::new(Cell::new(Some(0)));
+    let observed = Rc::clone(&frames);
+    let _listener = settings
+        .add_listener_local()
+        .property(move |subject, key, _, value| {
+            if subject == 0 && (key.is_none() || key == Some("clock.force-quantum")) {
+                observed.set(value.unwrap_or("0").parse::<u32>().ok());
+            }
+            0
+        })
+        .register();
+    roundtrip(main_loop, core)?;
+    match frames.get() {
+        Some(0) => Ok(None),
+        Some(n @ 32..=MAX_GRAPH_QUANTUM) => Ok(NonZeroU32::new(n)),
+        _ => Err(GraphError::PipeWire(format!(
+            "clock.force-quantum must be 0 or 32 to {MAX_GRAPH_QUANTUM} frames"
+        ))),
+    }
 }
 
 fn create_adapter(
@@ -2168,6 +2210,23 @@ mod tests {
                 Self { child, root, prior_environment }
             }
 
+            fn force_quantum(&self, frames: u32) {
+                let status = self
+                    .command("pw-metadata")
+                    .args([
+                        "--remote",
+                        REMOTE,
+                        "--name",
+                        "settings",
+                        "0",
+                        "clock.force-quantum",
+                        &frames.to_string(),
+                    ])
+                    .status()
+                    .expect("request forced quantum change");
+                assert!(status.success(), "pw-metadata rejected forced quantum change");
+            }
+
             fn disable_stream_moves(&self) {
                 let status = self
                     .command("pw-metadata")
@@ -2912,6 +2971,32 @@ context.modules = [
             );
         }
 
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and a private PipeWire server"]
+        fn private_graph_starts_at_the_session_forced_quantum() {
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let server = PrivatePipeWire::start(256, 95);
+            let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoint plans");
+            for frames in [128, 512, 0] {
+                server.force_quantum(frames);
+                let cycles = Arc::new(AtomicU64::new(0));
+                let mut graph = InactiveGraph::construct(
+                    REMOTE,
+                    &plans,
+                    NonZeroU32::new(256).expect("requested quantum"),
+                    AdapterPortMode::SelfConfigured,
+                    LayoutProbe { sources: 1, cycles: Arc::clone(&cycles) },
+                )
+                .expect("construct graph")
+                .activate()
+                .expect("activate graph");
+                run_cycles(&mut graph, 8);
+                assert!(!graph.diagnostics().failed, "forced {frames} frames");
+                assert!(cycles.load(Ordering::Relaxed) >= 8);
+                graph.teardown().expect("remove graph");
+            }
+        }
+
         fn run_forced_quantum_fault(cycle: u32) {
             let server = PrivatePipeWire::start(128, cycle);
             let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("deliberate endpoints");
@@ -2929,12 +3014,7 @@ context.modules = [
             .activate()
             .expect("activate forced-change graph");
             run_cycles(&mut graph, 8);
-            let status = server
-                .command("pw-metadata")
-                .args(["--remote", REMOTE, "--name", "settings", "0", "clock.force-quantum", "64"])
-                .status()
-                .expect("request forced quantum change");
-            assert!(status.success(), "pw-metadata rejected forced quantum change");
+            server.force_quantum(64);
             let deadline = Instant::now() + Duration::from_secs(3);
             while !graph.diagnostics().failed {
                 assert!(
