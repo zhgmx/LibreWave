@@ -118,6 +118,15 @@ impl ParkedPlaybackWorker {
                 }
                 _ => {}
             }
+            if self.submitter.pcm_started {
+                match self.submitter.wait_writable(0) {
+                    Ok(()) => {}
+                    Err(PlaybackWriteError::Stopped { .. }) => {
+                        return PlaybackWorkerTerminal::Stopped;
+                    }
+                    Err(error) => return PlaybackWorkerTerminal::Observe(error),
+                }
+            }
             let status = match self.observe_progress() {
                 Ok(status) => status,
                 Err(terminal) => return terminal,
@@ -285,6 +294,7 @@ pub(super) struct PlaybackSubmitter {
     policy: WorkerIoPolicy,
     signals: Arc<WorkerSignals>,
     pcm_started: bool,
+    write_retry: TransientBudget,
 }
 
 impl PlaybackSubmitter {
@@ -298,11 +308,28 @@ impl PlaybackSubmitter {
             policy,
             signals: Arc::new(WorkerSignals::new(attempt_epoch)),
             pcm_started: false,
+            write_retry: TransientBudget::new(policy.transient_retry_limit()),
         }
     }
 
     fn stopped(&self) -> bool {
         self.signals.stopped()
+    }
+
+    fn wait_writable(&mut self, accepted_frames: usize) -> Result<(), PlaybackWriteError> {
+        loop {
+            if self.stopped() {
+                return Err(PlaybackWriteError::Stopped { accepted_frames });
+            }
+            match self.pcm.wait(self.policy.wait_timeout_millis()) {
+                Ok(PcmWait::TimedOut) => {}
+                Ok(PcmWait::Ready) => return Ok(()),
+                Err(error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
+                    record_playback_retry(&mut self.write_retry, error, accepted_frames)?;
+                }
+                Err(error) => return Err(playback_error(error, accepted_frames)),
+            }
+        }
     }
 
     fn status(&mut self) -> Result<super::PcmStatusSnapshot, PlaybackWriteError> {
@@ -375,20 +402,12 @@ impl PlaybackPeriodSubmitter for PlaybackSubmitter {
             return Err(PlaybackWriteError::InvalidProgress { accepted_frames: 0 });
         }
         let mut accepted_frames = 0;
-        let mut retry = TransientBudget::new(self.policy.transient_retry_limit());
+        let mut ready = self.pcm_started;
         while accepted_frames < complete_frame_count {
-            if self.stopped() {
-                return Err(PlaybackWriteError::Stopped { accepted_frames });
+            if !ready {
+                self.wait_writable(accepted_frames)?;
             }
-            match self.pcm.wait(self.policy.wait_timeout_millis()) {
-                Ok(PcmWait::TimedOut) => continue,
-                Ok(PcmWait::Ready) => {}
-                Err(error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
-                    record_playback_retry(&mut retry, error, accepted_frames)?;
-                    continue;
-                }
-                Err(error) => return Err(playback_error(error, accepted_frames)),
-            }
+            ready = false;
             if self.stopped() {
                 return Err(PlaybackWriteError::Stopped { accepted_frames });
             }
@@ -399,11 +418,11 @@ impl PlaybackPeriodSubmitter for PlaybackSubmitter {
                 Ok(0) => return Err(PlaybackWriteError::InvalidProgress { accepted_frames }),
                 Ok(frames) if frames <= complete_frame_count - accepted_frames => {
                     accepted_frames += frames;
-                    retry.reset();
+                    self.write_retry.reset();
                 }
                 Ok(_) => return Err(PlaybackWriteError::InvalidProgress { accepted_frames }),
                 Err(error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
-                    record_playback_retry(&mut retry, error, accepted_frames)?;
+                    record_playback_retry(&mut self.write_retry, error, accepted_frames)?;
                 }
                 Err(error) => return Err(playback_error(error, accepted_frames)),
             }

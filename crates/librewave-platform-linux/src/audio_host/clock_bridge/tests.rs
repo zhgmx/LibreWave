@@ -1263,6 +1263,7 @@ fn playback_worker_starts_pcm_only_after_a_complete_queued_period() {
             Ok(PcmWait::Ready),
             Ok(PcmWait::Ready),
             Ok(PcmWait::Ready),
+            Ok(PcmWait::Ready),
         ]),
         writes: VecDeque::from([
             Ok(100),
@@ -1345,7 +1346,18 @@ fn playback_worker_starts_pcm_only_after_a_complete_queued_period() {
         .filter(|call| matches!(call, PlaybackWorkerCall::Write { .. }))
         .count();
     assert_eq!(writes_before_start, 3);
-    assert!(matches!(calls.last(), Some(PlaybackWorkerCall::DropStream)));
+    assert!(matches!(
+        calls[start..],
+        [
+            PlaybackWorkerCall::StartPcm,
+            PlaybackWorkerCall::Wait,
+            PlaybackWorkerCall::Status,
+            PlaybackWorkerCall::Write { .. },
+            PlaybackWorkerCall::Wait,
+            PlaybackWorkerCall::Status,
+            PlaybackWorkerCall::DropStream,
+        ]
+    ));
 }
 
 #[test]
