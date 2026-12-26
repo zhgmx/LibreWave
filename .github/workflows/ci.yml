@@ -12,8 +12,12 @@ env:
 
 jobs:
   linux:
-    name: Linux
+    name: Linux (${{ matrix.check }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [headless, all-features, clippy, gpui]
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -21,6 +25,7 @@ jobs:
           fetch-depth: 0
 
       - name: Check new source comments
+        if: matrix.check == 'headless'
         env:
           COMMENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 .github/scripts/comments.py
@@ -54,30 +59,37 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          key: ubuntu-24.04
+          key: ubuntu-24.04-${{ matrix.check }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Check repository contracts
+        if: matrix.check == 'headless'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 .github/scripts/check.py ${BASE:+"$BASE..$HEAD"}
 
       - name: Check formatting
+        if: matrix.check == 'headless'
         run: cargo fmt --all -- --check
 
       - name: Test headless workspace
+        if: matrix.check == 'headless'
         run: cargo test --workspace --exclude librewave
 
+      - name: Build headless applications
+        if: matrix.check == 'headless'
+        run: cargo build --package librewaved --package librewavectl
+
       - name: Test workspace with all features
+        if: matrix.check == 'all-features'
         run: cargo test --workspace --all-features
 
       - name: Run strict Clippy
+        if: matrix.check == 'clippy'
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Build headless applications
-        run: cargo build --package librewaved --package librewavectl
-
       - name: Build GPUI application
+        if: matrix.check == 'gpui'
         run: cargo build --package librewave
