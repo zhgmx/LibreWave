@@ -95,12 +95,7 @@ impl<const CHANNELS: usize> Producer<CHANNELS> {
             }
             remaining_frames = rest;
         }
-        let fill_after_commit = self
-            .shared
-            .capacity_frames()
-            .checked_sub(remaining)
-            .and_then(|fill| fill.checked_add(frames))
-            .ok_or(RingPushError::Sequence(RingSequenceError::Overflow))?;
+        let fill_after_commit = self.shared.capacity_frames() - remaining + frames;
         Ok(PreparedPush { producer: self, next_write_sequence, fill_after_commit })
     }
 }

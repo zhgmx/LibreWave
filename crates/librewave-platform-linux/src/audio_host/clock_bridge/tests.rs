@@ -13,8 +13,9 @@ use librewave_engine::{
     RateMatcherConfig,
 };
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 const EPOCH_VALUE: u64 = 7;
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
@@ -60,8 +61,6 @@ struct Positions {
     playback_clock_started: bool,
     capture_ppm: i64,
     playback_ppm: i64,
-    graph_boundaries: usize,
-    playback_boundaries: usize,
 }
 
 impl Positions {
@@ -77,8 +76,6 @@ impl Positions {
             playback_clock_started: false,
             capture_ppm: 0,
             playback_ppm: 0,
-            graph_boundaries: 0,
-            playback_boundaries: 0,
         }
     }
 
@@ -202,24 +199,18 @@ struct ScriptedPlaybackPcm {
     calls: Arc<Mutex<Vec<PlaybackWorkerCall>>>,
 }
 
-struct WaitGate {
-    released: Mutex<bool>,
-    condition: Condvar,
-}
-
 struct CancellablePlaybackPcm {
     first_status: Option<PcmStatusSnapshot>,
-    gate: Arc<WaitGate>,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
     calls: Arc<Mutex<Vec<PlaybackWorkerCall>>>,
 }
 
 impl PlaybackPcm for CancellablePlaybackPcm {
     fn wait(&mut self, _timeout_millis: u32) -> Result<PcmWait, PcmIoError> {
         self.calls.lock().expect("playback calls").push(PlaybackWorkerCall::Wait);
-        let mut released = self.gate.released.lock().expect("wait gate");
-        while !*released {
-            released = self.gate.condition.wait(released).expect("wait gate notification");
-        }
+        self.entered.send(()).expect("wait entered");
+        self.release.recv_timeout(Duration::from_secs(5)).expect("release wait");
         Ok(PcmWait::TimedOut)
     }
 
@@ -323,15 +314,6 @@ fn scaled_frame_time(frames: usize, ppm: i64) -> u64 {
     u64::try_from(numerator / (i128::from(WAVE3_PCM_RATE_HZ) * rate)).expect("positive scaled time")
 }
 
-fn simulation_bounds() -> RateMatchRatioBounds {
-    RateMatchRatioBounds::try_new(
-        SIMULATION_DEPENDENCY_RATIO_LIMIT,
-        SIMULATION_MINIMUM_RATIO,
-        SIMULATION_MAXIMUM_RATIO,
-    )
-    .expect("simulation ratio bounds")
-}
-
 fn estimator_config(bounds: RateMatchRatioBounds) -> ClockRateEstimatorConfig {
     let delta = ClockDeltaBounds::try_new(
         1,
@@ -402,14 +384,18 @@ fn simulation_parts() -> ClockBridgeParts {
     simulation_parts_for(&MixerProfile::default())
 }
 
-fn simulation_parts_for(profile: &MixerProfile) -> ClockBridgeParts {
-    let physical = Wave3PhysicalIoConfig::try_new(
+fn simulation_geometry() -> Wave3PhysicalIoConfig {
+    Wave3PhysicalIoConfig::try_new(
         u32::try_from(SIMULATION_CAPTURE_PERIOD).expect("capture period"),
         SIMULATION_CAPTURE_BUFFER,
         u32::try_from(SIMULATION_PLAYBACK_PERIOD).expect("playback period"),
         SIMULATION_PLAYBACK_BUFFER,
     )
-    .expect("simulation physical geometry");
+    .expect("simulation physical geometry")
+}
+
+fn simulation_parts_for(profile: &MixerProfile) -> ClockBridgeParts {
+    let physical = simulation_geometry();
     let config = ClockBridgeConfig::try_new(
         epoch(),
         SIMULATION_MAXIMUM_GRAPH_QUANTUM,
@@ -519,7 +505,6 @@ fn process_graph(
     positions.graph = report.end_frame;
     positions.graph_time =
         positions.graph_time.checked_add(scaled_frame_time(quantum, 0)).expect("graph time");
-    positions.graph_boundaries += 1;
     report
 }
 
@@ -545,28 +530,35 @@ fn process_playback(
     if report.delivery != PlaybackBoundaryDelivery::DiscardedFilterDelay {
         positions.playback_hardware = report.application_end_frame;
     }
-    positions.playback_boundaries += 1;
     report
 }
 
-fn prime_with_quantum(
+fn drive_startup(
     parts: &mut ClockBridgeParts,
     quantum: usize,
     capture_period: usize,
     playback_period: usize,
+    stop: BridgeState,
 ) -> Positions {
     parts.control.start_capture().expect("start capture priming");
     let mut positions = Positions::new();
     let mut output = OutputStorage::new();
     let mut submitter = ExactSubmitter::new(playback_period);
     for _ in 0..SIMULATION_FIFO_CAPACITY {
-        match parts.control.state() {
+        let state = parts.control.state();
+        if state == stop {
+            return positions;
+        }
+        match state {
             BridgeState::CapturePriming => {
                 publish_capture(parts, &mut positions, capture_period, 0.25);
             }
             BridgeState::CaptureFilterDelay
             | BridgeState::CaptureEstimatorPriming
-            | BridgeState::PlaybackPriming => {
+            | BridgeState::PlaybackPriming
+            | BridgeState::PlaybackFilterDelay
+            | BridgeState::PlaybackEstimatorPriming
+            | BridgeState::PlaybackStabilizing => {
                 publish_capture(parts, &mut positions, quantum, 0.25);
                 let report = process_graph(
                     parts,
@@ -576,28 +568,32 @@ fn prime_with_quantum(
                     &mut output,
                 );
                 assert_ne!(report.delivery, GraphBoundaryDelivery::Delivered);
-            }
-            BridgeState::PlaybackFilterDelay
-            | BridgeState::PlaybackEstimatorPriming
-            | BridgeState::PlaybackStabilizing => {
-                publish_capture(parts, &mut positions, quantum, 0.25);
-                process_graph(
-                    parts,
-                    &mut positions,
-                    quantum,
-                    GraphInputSignal::unconnected(),
-                    &mut output,
-                );
-                process_playback(parts, &mut positions, &mut submitter, playback_period);
+                if matches!(
+                    state,
+                    BridgeState::PlaybackFilterDelay
+                        | BridgeState::PlaybackEstimatorPriming
+                        | BridgeState::PlaybackStabilizing
+                ) {
+                    assert_ne!(stop, BridgeState::PlaybackFilterDelay);
+                    process_playback(parts, &mut positions, &mut submitter, playback_period);
+                }
             }
             BridgeState::PrimingCheck => {
                 parts.control.progress_priming_check().expect("finish priming gate");
             }
-            BridgeState::Primed => return positions,
-            state => panic!("unexpected priming state: {state:?}"),
+            state => panic!("unexpected priming state {state:?} before {stop:?}"),
         }
     }
-    panic!("simulation did not reach Primed")
+    panic!("simulation did not reach {stop:?}")
+}
+
+fn prime_with_quantum(
+    parts: &mut ClockBridgeParts,
+    quantum: usize,
+    capture_period: usize,
+    playback_period: usize,
+) -> Positions {
+    drive_startup(parts, quantum, capture_period, playback_period, BridgeState::Primed)
 }
 
 fn prime(parts: &mut ClockBridgeParts) -> Positions {
@@ -624,8 +620,8 @@ pub(in crate::audio_host) fn primed_worker_fixture() -> PrimedWorkerFixture {
     let positions = prime(&mut parts);
     PrimedWorkerFixture {
         parts,
-        capture_geometry: simulation_capture_geometry(),
-        playback_geometry: simulation_playback_geometry(),
+        capture_geometry: simulation_geometry().parameters(PcmDirection::Capture),
+        playback_geometry: simulation_geometry().parameters(PcmDirection::Playback),
         capture_time: positions.capture_time,
         playback_time: positions.playback_time,
         graph_position: positions.graph,
@@ -634,43 +630,13 @@ pub(in crate::audio_host) fn primed_worker_fixture() -> PrimedWorkerFixture {
 }
 
 fn reach_playback_stabilizing(parts: &mut ClockBridgeParts) -> Positions {
-    parts.control.start_capture().expect("start capture priming");
-    let mut positions = Positions::new();
-    let mut output = OutputStorage::new();
-    let mut submitter = ExactSubmitter::new(SIMULATION_PLAYBACK_PERIOD);
-    for _ in 0..SIMULATION_FIFO_CAPACITY {
-        match parts.control.state() {
-            BridgeState::CapturePriming => {
-                publish_capture(parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.25);
-            }
-            BridgeState::CaptureFilterDelay
-            | BridgeState::CaptureEstimatorPriming
-            | BridgeState::PlaybackPriming => {
-                publish_capture(parts, &mut positions, SIMULATION_PLAYBACK_PERIOD, 0.25);
-                process_graph(
-                    parts,
-                    &mut positions,
-                    SIMULATION_PLAYBACK_PERIOD,
-                    GraphInputSignal::unconnected(),
-                    &mut output,
-                );
-            }
-            BridgeState::PlaybackFilterDelay | BridgeState::PlaybackEstimatorPriming => {
-                publish_capture(parts, &mut positions, SIMULATION_PLAYBACK_PERIOD, 0.25);
-                process_graph(
-                    parts,
-                    &mut positions,
-                    SIMULATION_PLAYBACK_PERIOD,
-                    GraphInputSignal::unconnected(),
-                    &mut output,
-                );
-                process_playback(parts, &mut positions, &mut submitter, SIMULATION_PLAYBACK_PERIOD);
-            }
-            BridgeState::PlaybackStabilizing => return positions,
-            state => panic!("unexpected state before playback stabilization: {state:?}"),
-        }
-    }
-    panic!("simulation did not reach PlaybackStabilizing")
+    drive_startup(
+        parts,
+        SIMULATION_PLAYBACK_PERIOD,
+        SIMULATION_CAPTURE_PERIOD,
+        SIMULATION_PLAYBACK_PERIOD,
+        BridgeState::PlaybackStabilizing,
+    )
 }
 
 fn align_startup_fifo_fills(parts: &mut ClockBridgeParts) {
@@ -714,31 +680,13 @@ fn align_startup_fifo_fills(parts: &mut ClockBridgeParts) {
 }
 
 fn reach_playback_filter_delay(parts: &mut ClockBridgeParts, quantum: usize) -> Positions {
-    parts.control.start_capture().expect("start capture priming");
-    let mut positions = Positions::new();
-    let mut output = OutputStorage::new();
-    for _ in 0..SIMULATION_FIFO_CAPACITY {
-        match parts.control.state() {
-            BridgeState::CapturePriming => {
-                publish_capture(parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.25);
-            }
-            BridgeState::CaptureFilterDelay
-            | BridgeState::CaptureEstimatorPriming
-            | BridgeState::PlaybackPriming => {
-                publish_capture(parts, &mut positions, quantum, 0.25);
-                process_graph(
-                    parts,
-                    &mut positions,
-                    quantum,
-                    GraphInputSignal::unconnected(),
-                    &mut output,
-                );
-            }
-            BridgeState::PlaybackFilterDelay => return positions,
-            state => panic!("unexpected state before playback worker activation: {state:?}"),
-        }
-    }
-    panic!("simulation did not queue Monitor Mix")
+    drive_startup(
+        parts,
+        quantum,
+        SIMULATION_CAPTURE_PERIOD,
+        SIMULATION_PLAYBACK_PERIOD,
+        BridgeState::PlaybackFilterDelay,
+    )
 }
 
 fn playback_worker_status(
@@ -757,28 +705,6 @@ fn playback_worker_status(
         state_raw: state as i32,
         geometry,
     }
-}
-
-fn simulation_playback_geometry() -> super::super::pcm::PhysicalPcmParameters {
-    Wave3PhysicalIoConfig::try_new(
-        u32::try_from(SIMULATION_CAPTURE_PERIOD).expect("capture period"),
-        SIMULATION_CAPTURE_BUFFER,
-        u32::try_from(SIMULATION_PLAYBACK_PERIOD).expect("playback period"),
-        SIMULATION_PLAYBACK_BUFFER,
-    )
-    .expect("simulation physical geometry")
-    .parameters(PcmDirection::Playback)
-}
-
-fn simulation_capture_geometry() -> super::super::pcm::PhysicalPcmParameters {
-    Wave3PhysicalIoConfig::try_new(
-        u32::try_from(SIMULATION_CAPTURE_PERIOD).expect("capture period"),
-        SIMULATION_CAPTURE_BUFFER,
-        u32::try_from(SIMULATION_PLAYBACK_PERIOD).expect("playback period"),
-        SIMULATION_PLAYBACK_BUFFER,
-    )
-    .expect("simulation physical geometry")
-    .parameters(PcmDirection::Capture)
 }
 
 fn activate(parts: &mut ClockBridgeParts) -> Positions {
@@ -807,18 +733,10 @@ fn active_cycle(
 }
 
 #[test]
-fn bridge_uses_independent_capture_and_playback_estimators_and_matchers() {
+fn bridge_matches_mono_capture_and_stereo_playback() {
     let parts = simulation_parts();
     assert_eq!(parts.graph.capture_matcher.config().channels(), WAVE3_CAPTURE_CHANNELS);
     assert_eq!(parts.playback.matcher.config().channels(), WAVE3_PLAYBACK_CHANNELS);
-    assert_ne!(
-        std::ptr::addr_of!(parts.graph.capture_estimator),
-        std::ptr::addr_of!(parts.playback.estimator)
-    );
-    assert_ne!(
-        std::ptr::addr_of!(parts.graph.capture_controller),
-        std::ptr::addr_of!(parts.playback.controller)
-    );
 }
 
 #[test]
@@ -1104,10 +1022,8 @@ fn startup_is_state_driven_and_ready_requires_both_measured_clocks() {
     assert_eq!(parts.control.state(), BridgeState::Primed);
     assert!(parts.graph.capture_estimator.ratio().is_some());
     assert!(parts.playback.estimator.ratio().is_some());
-    assert!(positions.graph_boundaries > 0);
-    assert!(positions.playback_boundaries > 0);
-    assert_eq!(parts.shared_delay(BridgeClockDomain::WaveCapture), 0);
-    assert_eq!(parts.shared_delay(BridgeClockDomain::WavePlayback), 0);
+    assert_eq!(parts.control.shared.capture_delay_remaining.load(Ordering::Acquire), 0);
+    assert_eq!(parts.control.shared.playback_delay_remaining.load(Ordering::Acquire), 0);
 
     parts.control.shared.playback_in_flight.store(1, Ordering::SeqCst);
     assert_eq!(
@@ -1162,19 +1078,17 @@ fn retained_endpoints_mix_software_without_publishing_the_priming_microphone() {
     let mut submitter = ExactSubmitter::new(period);
     process_playback(&mut parts, &mut positions, &mut submitter, period);
     assert_eq!(parts.control.progress_priming_check().expect("check"), BridgeState::Primed);
-    assert!(
-        parts
-            .graph
-            .try_idle_boundary(
-                graph_observation(positions.graph, positions.graph_time, period),
-                &[GraphInput {
-                    source: SYSTEM_SOURCE_ID,
-                    signal: GraphInputSignal::connected(&right, &left)
-                }],
-                &mut output.buffers(period),
-            )
-            .expect("waiting for activation")
-    );
+    parts
+        .graph
+        .process_callback(
+            graph_observation(positions.graph, positions.graph_time, period),
+            &[GraphInput {
+                source: SYSTEM_SOURCE_ID,
+                signal: GraphInputSignal::connected(&right, &left),
+            }],
+            output.buffers(period),
+        )
+        .expect("waiting for activation");
     assert_eq!(output.stream_left[..period], right);
     assert_eq!(output.stream_right[..period], left);
     assert_eq!(output.monitor_right[..period], [0.0; SIMULATION_PLAYBACK_PERIOD]);
@@ -1198,16 +1112,14 @@ fn parked_graph_clock_stays_continuous_without_mixer_or_fifo_work() {
     let period = SIMULATION_PLAYBACK_PERIOD;
     let mut output = OutputStorage::new();
     for _ in 0..3 {
-        assert!(
-            parts
-                .graph
-                .try_idle_boundary(
-                    graph_observation(positions.graph, positions.graph_time, period),
-                    &[],
-                    &mut output.buffers(period),
-                )
-                .expect("parked graph boundary")
-        );
+        parts
+            .graph
+            .process_callback(
+                graph_observation(positions.graph, positions.graph_time, period),
+                &[],
+                output.buffers(period),
+            )
+            .expect("parked graph boundary");
         positions.graph += period as u64;
         positions.graph_time += scaled_frame_time(period, 0);
     }
@@ -1215,19 +1127,16 @@ fn parked_graph_clock_stays_continuous_without_mixer_or_fifo_work() {
     assert_eq!(parts.playback.consumer.available_frames(), Ok(playback_fill));
     assert_eq!(parts.control.state(), BridgeState::Primed);
     parts.control.activate().expect("activate after parked boundaries");
-    assert!(
-        !parts
-            .graph
-            .try_idle_boundary(
-                graph_observation(positions.graph, positions.graph_time, period),
-                &[],
-                &mut output.buffers(period),
-            )
-            .expect("active boundary must reach the mixer")
-    );
-    let mut submitter = ExactSubmitter::new(period);
-    let (graph, _) = active_cycle(&mut parts, &mut positions, 0.25, &mut output, &mut submitter);
-    assert_eq!(graph.delivery, GraphBoundaryDelivery::Delivered);
+    publish_capture(&mut parts, &mut positions, period, 0.25);
+    parts
+        .graph
+        .process_callback(
+            graph_observation(positions.graph, positions.graph_time, period),
+            &[GraphInput { source: SYSTEM_SOURCE_ID, signal: GraphInputSignal::unconnected() }],
+            output.buffers(period),
+        )
+        .expect("active boundary reaches the mixer");
+    assert!(output.microphone_left[..period].iter().all(|sample| (*sample - 0.25).abs() < 0.001));
 }
 
 #[test]
@@ -1237,10 +1146,10 @@ fn parked_graph_rejects_a_position_gap() {
     let expected = positions.graph;
     let mut output = OutputStorage::new();
     assert_eq!(
-        parts.graph.try_idle_boundary(
+        parts.graph.process_callback(
             graph_observation(expected + 1, positions.graph_time, SIMULATION_PLAYBACK_PERIOD,),
             &[],
-            &mut output.buffers(SIMULATION_PLAYBACK_PERIOD),
+            output.buffers(SIMULATION_PLAYBACK_PERIOD),
         ),
         Err(BridgeError::Discontinuity {
             domain: BridgeClockDomain::PipeWireGraph,
@@ -1259,7 +1168,7 @@ fn playback_worker_starts_pcm_only_after_a_complete_queued_period() {
     assert_eq!(parts.control.state(), BridgeState::PlaybackFilterDelay);
     assert!(parts.capture_ingress.worker_application_position() > 0);
 
-    let geometry = simulation_playback_geometry();
+    let geometry = simulation_geometry().parameters(PcmDirection::Playback);
     let buffer_frames = i64::from(geometry.buffer_frames);
     let period_time = scaled_frame_time(SIMULATION_PLAYBACK_PERIOD, 0);
     let first_time = positions.graph_time;
@@ -1371,8 +1280,9 @@ fn playback_worker_starts_pcm_only_after_a_complete_queued_period() {
 fn playback_worker_shutdown_cancels_a_finite_wait_without_faulting() {
     let mut parts = simulation_parts();
     let positions = reach_playback_filter_delay(&mut parts, SIMULATION_PLAYBACK_PERIOD);
-    let geometry = simulation_playback_geometry();
-    let gate = Arc::new(WaitGate { released: Mutex::new(false), condition: Condvar::new() });
+    let geometry = simulation_geometry().parameters(PcmDirection::Playback);
+    let (entered, waiting) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let pcm = CancellablePlaybackPcm {
         first_status: Some(playback_worker_status(
@@ -1381,7 +1291,8 @@ fn playback_worker_shutdown_cancels_a_finite_wait_without_faulting() {
             i64::from(geometry.buffer_frames),
             alsa::pcm::State::Prepared,
         )),
-        gate: Arc::clone(&gate),
+        entered,
+        release,
         calls: Arc::clone(&calls),
     };
     let parked = ParkedPlaybackWorker::new(
@@ -1394,17 +1305,22 @@ fn playback_worker_shutdown_cancels_a_finite_wait_without_faulting() {
     let mut worker =
         parked.activate_thread_after_monitor_mix_queued().expect("playback thread activation");
     assert!(!next_playback_boundary(&mut worker).pcm_started);
+    waiting.recv_timeout(Duration::from_secs(5)).expect("worker waiting for playback");
     worker.request_stop();
-    {
-        let mut released = gate.released.lock().expect("wait gate");
-        *released = true;
-        gate.condition.notify_all();
-    }
+    resume.send(()).expect("release worker");
     let shutdown = worker.park_and_join().expect("playback worker join");
     assert_eq!(shutdown.terminal, PlaybackWorkerTerminal::Stopped);
     assert_eq!(shutdown.drop_stream_result, Ok(()));
     assert_ne!(parts.control.state(), BridgeState::Faulted);
-    assert_eq!(calls.lock().expect("playback calls").last(), Some(&PlaybackWorkerCall::DropStream));
+    assert_eq!(
+        *calls.lock().expect("playback calls"),
+        [
+            PlaybackWorkerCall::Status,
+            PlaybackWorkerCall::Status,
+            PlaybackWorkerCall::Wait,
+            PlaybackWorkerCall::DropStream
+        ]
+    );
 }
 
 #[test]
@@ -1418,7 +1334,7 @@ fn filter_delay_and_estimator_priming_use_nominal_without_controller_history() {
         publish_capture(&mut parts, &mut positions, SIMULATION_DELAY_CAPTURE_PERIOD, 0.25);
     }
 
-    let capture_delay = parts.shared_delay(BridgeClockDomain::WaveCapture);
+    let capture_delay = parts.control.shared.capture_delay_remaining.load(Ordering::Acquire);
     let capture_history =
         (parts.graph.capture_controller.integral(), parts.graph.capture_controller.ratio());
     let mut capture_delay_boundaries = 0;
@@ -1452,7 +1368,7 @@ fn filter_delay_and_estimator_priming_use_nominal_without_controller_history() {
             &mut output,
         );
     }
-    let playback_delay = parts.shared_delay(BridgeClockDomain::WavePlayback);
+    let playback_delay = parts.control.shared.playback_delay_remaining.load(Ordering::Acquire);
     let playback_history =
         (parts.playback.controller.integral(), parts.playback.controller.ratio());
     let mut playback_delay_boundaries = 0;
@@ -1698,15 +1614,39 @@ fn graph_boundary_overlap_does_not_reopen_priming_gate() {
         GraphInputSignal::unconnected(),
         &mut output,
     );
-    parts.control.shared.graph_in_flight.store(1, Ordering::SeqCst);
-    let mut submitter = ExactSubmitter::new(SIMULATION_PLAYBACK_PERIOD);
-    process_playback(&mut parts, &mut positions, &mut submitter, SIMULATION_PLAYBACK_PERIOD);
-    assert_eq!(parts.control.state(), BridgeState::PrimingCheck);
-    assert_eq!(
-        parts.control.progress_priming_check().expect("graph boundary still owns its token"),
-        BridgeState::PrimingCheck,
+    let period = SIMULATION_PLAYBACK_PERIOD;
+    publish_capture(&mut parts, &mut positions, period, 0.25);
+    let observation = graph_observation(positions.graph, positions.graph_time, period);
+    parts.graph.with_graph_boundary(|graph, state| {
+        assert_eq!(state, BridgeState::PlaybackStabilizing);
+        let mut submitter = ExactSubmitter::new(period);
+        parts
+            .playback
+            .process(positions.playback_observation(), &mut submitter)
+            .expect("complete playback");
+        assert_eq!(parts.control.state(), BridgeState::PrimingCheck);
+        assert_eq!(
+            parts.control.progress_priming_check().expect("graph boundary still owns its token"),
+            BridgeState::PrimingCheck,
+        );
+        let report = graph
+            .process_running(
+                state,
+                observation,
+                &[GraphInput { source: SYSTEM_SOURCE_ID, signal: GraphInputSignal::unconnected() }],
+                output.buffers(period),
+            )
+            .expect("admitted graph completes across the transition");
+        assert_eq!(report.delivery, GraphBoundaryDelivery::DiscardedStartup);
+        assert_eq!(report.end_frame, positions.graph + period as u64);
+    });
+    let next = graph_observation(
+        positions.graph + period as u64,
+        positions.graph_time + scaled_frame_time(period, 0),
+        period,
     );
-    parts.control.shared.graph_in_flight.store(0, Ordering::SeqCst);
+    parts.graph.process_callback(next, &[], output.buffers(period)).expect("next callback parks");
+    assert_eq!(parts.graph.last_observation, Some(next.clock()));
     assert_ne!(
         parts.control.progress_priming_check().expect("finish after graph boundary"),
         BridgeState::PrimingCheck,
@@ -1863,6 +1803,7 @@ fn cross_epoch_repeated_regressing_and_fixed_quantum_observations_fault() {
         ),
         Err(BridgeError::FixedQuantumChanged { expected: SIMULATION_PLAYBACK_PERIOD, actual: 128 })
     ));
+    assert_eq!(parts.control.state(), BridgeState::Faulted);
 
     let mut parts = simulation_parts();
     let positions = activate(&mut parts);
@@ -2572,7 +2513,7 @@ fn assert_rejected_graph_boundary(missed_period: bool) {
 
 #[test]
 fn each_supported_quantum_is_valid_per_attempt_but_changes_are_terminal() {
-    for quantum in 64..=SIMULATION_MAXIMUM_GRAPH_QUANTUM {
+    for quantum in 32..=SIMULATION_MAXIMUM_GRAPH_QUANTUM {
         let mut parts = simulation_parts();
         parts.control.start_capture().expect("start capture");
         let mut positions = Positions::new();
@@ -2596,17 +2537,21 @@ fn each_supported_quantum_is_valid_per_attempt_but_changes_are_terminal() {
     );
 }
 
-fn run_real_asrc_drift(capture_ppm: i64, playback_ppm: i64) -> (f64, f64) {
+fn run_real_asrc_drift(capture_ppm: i32, playback_ppm: i32) -> (f64, f64) {
     const BOUNDARIES: usize = 400;
     let mut parts = simulation_parts();
     let mut positions = activate(&mut parts);
-    positions.capture_ppm = capture_ppm;
-    positions.playback_ppm = playback_ppm;
+    positions.capture_ppm = i64::from(capture_ppm);
+    positions.playback_ppm = i64::from(playback_ppm);
     let mut output = OutputStorage::new();
     let mut submitter = ExactSubmitter::new(SIMULATION_PLAYBACK_PERIOD);
     for _ in 0..BOUNDARIES {
         active_cycle(&mut parts, &mut positions, 0.25, &mut output, &mut submitter);
     }
+    let capture = parts.graph.capture_estimator.ratio().expect("measured capture");
+    let playback = parts.playback.estimator.ratio().expect("measured playback");
+    assert!((capture - 1.0 / (1.0 + f64::from(capture_ppm) / 1_000_000.0)).abs() < 0.0001);
+    assert!((playback - (1.0 + f64::from(playback_ppm) / 1_000_000.0)).abs() < 0.0001);
     (parts.graph.capture_controller.ratio(), parts.playback.controller.ratio())
 }
 
@@ -2771,19 +2716,6 @@ fn small_pipewire_blocks_track_a_slow_microphone_without_exhausting_the_rate_ran
     assert!(consumed.abs_diff(GRAPH_FRAMES * 99 / 100) < 2 * PERIOD);
 }
 
-fn ledger_controller() -> RateMatchController {
-    let config = RateMatchControllerConfig::try_new(
-        SIMULATION_TARGET_FILL,
-        SIMULATION_PROPORTIONAL_GAIN,
-        SIMULATION_INTEGRAL_GAIN,
-        SIMULATION_INTEGRAL_LIMIT,
-        SIMULATION_SLEW_LIMIT,
-        simulation_bounds(),
-    )
-    .expect("ledger controller");
-    RateMatchController::new(config)
-}
-
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)]
 fn run_checked_ledger(drift_ppm: i64) -> f64 {
     const HOURS: u64 = 24;
@@ -2792,7 +2724,9 @@ fn run_checked_ledger(drift_ppm: i64) -> f64 {
         u64::from(WAVE3_PCM_RATE_HZ).checked_mul(60 * 60 * HOURS).expect("24-hour frame ledger");
     let source_rate = PPM_SCALE + i128::from(drift_ppm);
     let measured_feed_forward = PPM_SCALE as f64 / source_rate as f64;
-    let mut controller = ledger_controller();
+    let mut controller = RateMatchController::new(
+        simulation_direction(WAVE3_CAPTURE_CHANNELS, SIMULATION_MAXIMUM_GRAPH_QUANTUM).controller,
+    );
     let mut elapsed = 0_u64;
     let mut source_total = 0_u64;
     let mut fill = SIMULATION_TARGET_FILL;
@@ -2810,12 +2744,12 @@ fn run_checked_ledger(drift_ppm: i64) -> f64 {
         fill = fill
             .checked_add(usize::try_from(produced).expect("produced frames"))
             .expect("fill addition");
+        assert!(fill <= SIMULATION_FIFO_CAPACITY, "no overflow before consumption");
         let step = controller.preview(fill, measured_feed_forward).expect("controller preview");
         let exact_consumption = block as f64 / step.ratio() + consumer_fraction;
         let consumed = exact_consumption.floor() as usize;
         consumer_fraction = exact_consumption - consumed as f64;
         fill = fill.checked_sub(consumed).expect("no shortage");
-        assert!(fill <= SIMULATION_FIFO_CAPACITY, "no overflow");
         step.commit();
     }
     assert!(fill.abs_diff(SIMULATION_TARGET_FILL) <= SIMULATION_STARTUP_GUARD);
@@ -2829,7 +2763,7 @@ fn measured_controller_ledgers_cover_24_hours_in_both_directions() {
 }
 
 struct BlockingSubmitter {
-    entered: mpsc::SyncSender<()>,
+    entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
 }
 
@@ -2840,7 +2774,7 @@ impl PlaybackPeriodSubmitter for BlockingSubmitter {
         _bytes: &[u8],
     ) -> Result<PlaybackSubmissionProgress, PlaybackWriteError> {
         self.entered.send(()).expect("report submitter entry");
-        self.release.recv().expect("release submitter");
+        self.release.recv_timeout(Duration::from_secs(5)).expect("release submitter");
         Ok(PlaybackSubmissionProgress { frames_submitted: complete_frame_count })
     }
 }
@@ -2880,38 +2814,64 @@ fn admitted_capture_boundary_finishes_during_teardown() {
 fn teardown_finishes_only_after_in_flight_worker_quiescence() {
     let mut parts = simulation_parts();
     let positions = activate(&mut parts);
+    let (playback, result) = submit_during_teardown(parts, positions);
+    let report = result.expect("active period finishes");
+    assert_eq!(report.application_end_frame, playback.submitted_position);
+    assert_eq!(
+        playback.submitted_position,
+        positions.playback_application + SIMULATION_PLAYBACK_PERIOD as u64
+    );
+}
+
+#[test]
+fn accepted_stabilizing_period_advances_only_submitted_position_during_teardown() {
+    let mut parts = simulation_parts();
+    let positions = reach_playback_stabilizing(&mut parts);
+    align_startup_fifo_fills(&mut parts);
+    let before = |playback: &PlaybackEgress| {
+        (
+            playback.consumer.read_sequence(),
+            playback.last_hardware_observation,
+            playback.estimator.latest_input(),
+            playback.estimator.latest_output(),
+            playback.controller.integral(),
+            playback.controller.ratio(),
+        )
+    };
+    let state = before(&parts.playback);
+    let (playback, result) = submit_during_teardown(parts, positions);
+    assert!(matches!(result, Err(BridgeError::State { actual: BridgeState::Quiescing })));
+    assert_eq!(
+        playback.submitted_position,
+        positions.playback_application + SIMULATION_PLAYBACK_PERIOD as u64
+    );
+    assert_eq!(before(&playback), state);
+}
+
+fn submit_during_teardown(
+    mut parts: ClockBridgeParts,
+    positions: Positions,
+) -> (PlaybackEgress, Result<PlaybackProcessReport, BridgeError>) {
     let observation = positions.playback_observation();
-    let (entered_tx, entered_rx) = mpsc::sync_channel(0);
-    let (release_tx, release_rx) = mpsc::sync_channel(0);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let mut playback = parts.playback;
     let worker = thread::spawn(move || {
         let mut submitter = BlockingSubmitter { entered: entered_tx, release: release_rx };
-        playback.process(observation, &mut submitter)
+        let result = playback.process(observation, &mut submitter);
+        (playback, result)
     });
-    entered_rx.recv().expect("submitter entered");
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("submitter entered");
     parts.control.begin_teardown();
     assert!(matches!(
         parts.control.finish_teardown(),
         Err(BridgeError::TeardownNotQuiescent { playback: 1, .. })
     ));
     release_tx.send(()).expect("release submitter");
-    assert!(worker.join().expect("join worker").is_ok());
+    let outcome = worker.join().expect("join worker");
     parts.control.finish_teardown().expect("quiescent teardown");
     assert_eq!(parts.control.state(), BridgeState::Stopped);
-}
-
-impl ClockBridgeParts {
-    fn shared_delay(&self, domain: BridgeClockDomain) -> usize {
-        match domain {
-            BridgeClockDomain::WaveCapture => {
-                self.control.shared.capture_delay_remaining.load(Ordering::Acquire)
-            }
-            BridgeClockDomain::WavePlayback => {
-                self.control.shared.playback_delay_remaining.load(Ordering::Acquire)
-            }
-            BridgeClockDomain::PipeWireGraph => 0,
-        }
-    }
+    outcome
 }
 
 #[test]
@@ -2927,21 +2887,7 @@ fn additional_software_input_reaches_independent_mixes_and_meters() {
             librewave_core::MixRoute::new(false, librewave_core::FaderGain::UNITY),
         )
         .expect("stream mute");
-    let physical = Wave3PhysicalIoConfig::try_new(
-        u32::try_from(SIMULATION_CAPTURE_PERIOD).expect("capture period"),
-        SIMULATION_CAPTURE_BUFFER,
-        u32::try_from(SIMULATION_PLAYBACK_PERIOD).expect("playback period"),
-        SIMULATION_PLAYBACK_BUFFER,
-    )
-    .expect("physical fake geometry");
-    let config = ClockBridgeConfig::try_new(
-        epoch(),
-        SIMULATION_MAXIMUM_GRAPH_QUANTUM,
-        simulation_direction(WAVE3_CAPTURE_CHANNELS, SIMULATION_MAXIMUM_GRAPH_QUANTUM),
-        simulation_direction(WAVE3_PLAYBACK_CHANNELS, SIMULATION_PLAYBACK_PERIOD),
-    )
-    .expect("bridge config");
-    let mut parts = ClockBridgeParts::new(physical, &profile, config).expect("three-source bridge");
+    let mut parts = simulation_parts_for(&profile);
     let mut positions = prime(&mut parts);
     parts.control.activate().expect("activate");
     let frames = SIMULATION_PLAYBACK_PERIOD;
@@ -3093,7 +3039,6 @@ fn game_reaches_headphones_early_once_but_stays_aligned_in_both_virtual_mixes() 
                         .expect("graph");
                     positions.graph = report.end_frame;
                     positions.graph_time += scaled_frame_time(frames, 0);
-                    positions.graph_boundaries += 1;
                     (report, process_playback(&mut parts, &mut positions, &mut submitter, frames))
                 });
             assert_eq!(allocations, 0);
