@@ -11,10 +11,31 @@ TOKEN = re.compile(
     r'r(?P<hash>#*)".*?"(?P=hash)'
     r'|"(?:[^"\\]|\\.)*"'
     r"|'(?:[^'\\\n]|\\.)'"
-    r'|(?P<comment>//[^\n]*|/\*.*?\*/)'
+    r'|(?P<comment>//[^\n]*|/\*)'
     r'|(?P<doc>#!?\s*\[\s*doc\s*=)',
     re.DOTALL,
 )
+RUST_DELIMITER = re.compile(r"/\*|\*/")
+BLOCK_END = re.compile(r"\*/")
+
+
+def comment_tokens(source, rust):
+    cursor = 0
+    delimiters = RUST_DELIMITER if rust else BLOCK_END
+    while match := TOKEN.search(source, cursor):
+        cursor = match.end()
+        if match.lastgroup not in ("comment", "doc"):
+            continue
+        if match[0] == "/*":
+            depth = 1
+            for delimiter in delimiters.finditer(source, cursor):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    cursor = delimiter.end()
+                    break
+            else:
+                cursor = len(source)
+        yield match.start(), source[match.start():cursor]
 
 
 def precedes_unsafe(lines, line):
@@ -62,12 +83,9 @@ def comments(path, source):
     allowed = None
     line = 1
     offset = 0
-    for match in TOKEN.finditer(source):
-        if match.lastgroup not in ("comment", "doc"):
-            continue
-        line += source.count("\n", offset, match.start())
-        offset = match.start()
-        text = match[0]
+    for start, text in comment_tokens(source, rust):
+        line += source.count("\n", offset, start)
+        offset = start
         prefix = source[source.rfind("\n", 0, offset) + 1:offset]
         if not rust or prefix.strip() or not text.startswith("//"):
             yield line, text

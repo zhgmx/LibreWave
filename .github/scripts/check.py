@@ -6,6 +6,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from comments import comments
+
 
 def output(*args):
     return subprocess.check_output(args, text=True)
@@ -24,6 +26,15 @@ def valid_title(title):
 
 
 class Contracts(unittest.TestCase):
+    def test_nested_rust_comments(self):
+        block = '/* outer\n/* inner /* deeper */ */ changed */'
+        source = f'r#"/* literal */"#\n{block}\n// next'
+        self.assertEqual(list(comments(Path("lib.rs"), source)), [(2, block), (4, "// next")])
+        self.assertEqual(
+            list(comments(Path("lib.c"), "/* a /*/ // next")),
+            [(1, "/* a /*/"), (1, "// next")],
+        )
+
     def test_titles(self):
         for title in ("audio/alsa: wait for capture", "deps: update alsa", "ui: " + "x" * 61):
             self.assertTrue(valid_title(title), title)
