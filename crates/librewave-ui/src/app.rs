@@ -203,8 +203,8 @@ impl Shell {
         }
         command
     }
-    fn new(cx: &mut Context<Self>) -> Self {
-        let mut shell = Self {
+    fn with_socket(socket: std::path::PathBuf) -> Self {
+        Self {
             snapshot: None,
             applications: None,
             applications_received: None,
@@ -233,7 +233,7 @@ impl Shell {
             window_visibility: gpui::WindowVisibility::Visible,
             visibility_subscription: None,
             wake_subscription: None,
-            socket: configured_socket_path(),
+            socket,
             poll_in_flight: false,
             request_epoch: 0,
             action_error: None,
@@ -249,7 +249,11 @@ impl Shell {
             preview: None,
             release: None,
             preview_in_flight: None,
-        };
+        }
+    }
+
+    fn new(cx: &mut Context<Self>) -> Self {
+        let mut shell = Self::with_socket(configured_socket_path());
         shell.send(Command::GetStatus, cx);
         let woken = cx.weak_entity();
         shell.wake_subscription = Some(cx.on_system_wake(move |cx| {
@@ -574,6 +578,13 @@ impl Shell {
         .detach();
     }
 
+    fn clear_snapshot(&mut self) {
+        self.snapshot = None;
+        self.meters = None;
+        self.meter_error = None;
+        self.meters_received = None;
+    }
+
     fn apply_poll_result(&mut self, epoch: u64, result: Result<Response, ClientError>) -> bool {
         self.poll_in_flight = false;
         if self.pending || self.request_epoch != epoch {
@@ -595,18 +606,12 @@ impl Shell {
                 return changed;
             }
             Ok(_) => {
-                self.snapshot = None;
-                self.meters = None;
-                self.meter_error = None;
-                self.meters_received = None;
+                self.clear_snapshot();
                 self.connection_error =
                     Some("The daemon returned an unexpected status response.".to_owned());
             }
             Err(error) => {
-                self.snapshot = None;
-                self.meters = None;
-                self.meter_error = None;
-                self.meters_received = None;
+                self.clear_snapshot();
                 self.connection_error = if self.session_expectation == SessionExpectation::Stopped {
                     None
                 } else {
@@ -619,12 +624,7 @@ impl Shell {
 
     fn apply_response(&mut self, command: Command, response: Response) {
         match (command, response) {
-            (Command::RouteApplication { .. }, Response::Applications { applications }) => {
-                self.applications = Some(applications);
-                self.applications_received = Some(std::time::Instant::now());
-            }
-            (Command::GetStatus, Response::Status { snapshot })
-            | (Command::Refresh, Response::Refreshed { snapshot }) => {
+            (Command::GetStatus, Response::Status { snapshot }) => {
                 self.snapshot = Some(snapshot);
                 self.hardware_state_stale = false;
             }
@@ -638,8 +638,7 @@ impl Shell {
                 }
                 self.hardware_state_stale = false;
             }
-            (Command::GetMixer, Response::Mixer { mixer })
-            | (
+            (
                 Command::SetMixerRoute { .. }
                 | Command::SetMixerLowLatency { .. }
                 | Command::SetMixerFaders { .. }
@@ -683,10 +682,7 @@ impl Shell {
                 return true;
             }
         } else {
-            self.snapshot = None;
-            self.meters = None;
-            self.meter_error = None;
-            self.meters_received = None;
+            self.clear_snapshot();
             self.action_error = None;
             self.connection_error = if self.session_expectation == SessionExpectation::Stopped {
                 None
@@ -776,10 +772,7 @@ impl Shell {
                 self.lifecycle_message = Some(message);
                 if stopped {
                     self.session_expectation = SessionExpectation::Stopped;
-                    self.snapshot = None;
-                    self.meters = None;
-                    self.meter_error = None;
-                    self.meters_received = None;
+                    self.clear_snapshot();
                     self.connection_error = None;
                 } else if starting {
                     self.session_expectation = SessionExpectation::Connect;
@@ -831,12 +824,6 @@ mod tests {
     pub(super) fn shell_with(snapshot: Snapshot) -> Shell {
         Shell {
             snapshot: Some(snapshot),
-            applications: None,
-            applications_received: None,
-            application_error: None,
-            application_request_epoch: None,
-            channel: None,
-            picked_rule: None,
             installed_applications: applications::Installed::Ready(vec![
                 librewave_platform_linux::desktop_entries::InstalledApplication {
                     id: "org.test.Player".to_owned(),
@@ -846,42 +833,7 @@ mod tests {
                     categories: Vec::new(),
                 },
             ]),
-            meters: None,
-            meter_error: None,
-            meter_request_epoch: None,
-            meters_received: None,
-            pending: false,
-            lifecycle_pending: None,
-            in_flight_fader: None,
-            queued_fader: None,
-            linked_faders: std::collections::BTreeSet::new(),
-            level_gesture: None,
-            wheel_control: None,
-            wheel_travel: 0.,
-            wheel_at: None,
-            scrolled_at: None,
-            input_scroll: gpui::ScrollHandle::new(),
-            scrollbar_grab: None,
-            glow_area: std::rc::Rc::default(),
-            window_visibility: gpui::WindowVisibility::Visible,
-            visibility_subscription: None,
-            wake_subscription: None,
-            socket: std::env::temp_dir().join("librewave-ui-tests-no-daemon.sock"),
-            poll_in_flight: false,
-            request_epoch: 0,
-            action_error: None,
-            connection_error: None,
-            hardware_state_stale: false,
-            suspend_config: None,
-            lifecycle_message: None,
-            session_expectation: SessionExpectation::Connect,
-            settings_modal: None,
-            settings_pane: SettingsPane::Audio,
-            settings_trigger_focus: None,
-            confirmation: None,
-            preview: None,
-            release: None,
-            preview_in_flight: None,
+            ..Shell::with_socket(PathBuf::from("/dev/null/librewave-test.sock"))
         }
     }
 
@@ -1449,16 +1401,19 @@ mod tests {
                 message: "daemon stopped".to_owned(),
             }),
         ));
+        assert!(!shell.poll_in_flight);
         assert!(shell.snapshot.is_none());
         assert!(shell.connection_error.is_some());
 
         shell.poll_in_flight = true;
         shell.request_epoch = 1;
         assert!(!shell.apply_poll_result(0, Ok(Response::Status { snapshot: Snapshot::empty() }),));
+        assert!(!shell.poll_in_flight);
         assert!(shell.snapshot.is_none());
 
         shell.poll_in_flight = true;
         assert!(shell.apply_poll_result(1, Ok(Response::Status { snapshot: Snapshot::empty() }),));
+        assert!(!shell.poll_in_flight);
         assert!(shell.snapshot.is_some());
         assert!(shell.connection_error.is_none());
     }
@@ -1467,9 +1422,12 @@ mod tests {
     fn unchanged_status_does_not_redraw_and_changed_status_does() {
         let snapshot = Snapshot::empty();
         let mut shell = shell_with(snapshot.clone());
+        shell.poll_in_flight = true;
         assert!(!shell.apply_poll_result(0, Ok(Response::Status { snapshot: snapshot.clone() })));
+        assert!(!shell.poll_in_flight);
         let mut changed = snapshot;
         changed.generation = 1;
+        shell.poll_in_flight = true;
         assert!(shell.apply_poll_result(0, Ok(Response::Status { snapshot: changed.clone() })));
         assert_eq!(shell.snapshot, Some(changed));
         assert!(!shell.poll_in_flight);
@@ -1566,13 +1524,16 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-tests")]
+    fn stalled_preview() -> Shell {
+        let mut shell = shell_with(Snapshot::empty());
+        shell.preview_in_flight = Some(std::time::Instant::now());
+        shell
+    }
+
+    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_level_drag_follows_the_pointer_and_ends_on_release(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut shell = shell_with(Snapshot::empty());
-            shell.preview_in_flight = Some(std::time::Instant::now());
-            shell
-        });
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
         let fader = cx.debug_bounds("fader-1-monitor").expect("Microphone Monitor fader");
         let top = gpui::point(fader.center().x, fader.top() + gpui::px(1.));
         let control =
@@ -1708,11 +1669,7 @@ mod tests {
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_new_press_keeps_the_commit_of_a_released_drag(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut shell = shell_with(Snapshot::empty());
-            shell.preview_in_flight = Some(std::time::Instant::now());
-            shell
-        });
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
         press_and_release(cx, "fader-1-monitor");
         let fader = cx.debug_bounds("fader-2-stream").expect("second fader");
         cx.simulate_mouse_down(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
@@ -1733,11 +1690,7 @@ mod tests {
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_cancelled_drag_is_never_committed_later(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut shell = shell_with(Snapshot::empty());
-            shell.preview_in_flight = Some(std::time::Instant::now());
-            shell
-        });
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
         let fader = cx.debug_bounds("fader-1-monitor").expect("fader");
         cx.simulate_mouse_down(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_settings(window, cx)));
@@ -1833,7 +1786,9 @@ mod tests {
         cx.simulate_event(gpui::KeyUpEvent { keystroke: enter.clone() });
         assert!(!linked(cx), "a press and release toggles once");
         press(cx, false);
+        assert!(linked(cx));
         press(cx, true);
+        assert!(linked(cx), "the first held event must not toggle");
         press(cx, true);
         assert!(linked(cx), "held repeats do not toggle again");
     }
