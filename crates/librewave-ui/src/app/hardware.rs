@@ -20,6 +20,18 @@ type Toggle = fn(bool) -> Wave3Control;
 
 const READ_CAUTION: &str = "Reading may restore saved device settings.";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DeviceSession {
+    id: DeviceId,
+    epoch: [u8; 16],
+}
+
+impl DeviceSession {
+    pub(super) const fn new(id: DeviceId, generation: DeviceGeneration) -> Self {
+        Self { id, epoch: generation.epoch() }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Target {
     id: DeviceId,
@@ -45,6 +57,24 @@ struct Level {
 }
 
 impl Shell {
+    pub(super) fn discard_stale_hardware_edits(&mut self) {
+        let current =
+            self.snapshot.as_ref().and_then(writable_device).map(|(session, _, _)| session);
+        let expired = |control| matches!(control, LevelControl::Hardware(session, _) if Some(session) != current);
+        if self.level_gesture.is_some_and(|drag| expired(drag.control)) {
+            self.level_gesture = None;
+        }
+        if self.wheel_control.is_some_and(expired) {
+            self.wheel_control = None;
+        }
+        let stale =
+            |edit| matches!(edit, MixerEdit::Hardware { session, .. } if Some(session) != current);
+        if self.preview.as_ref().is_some_and(|preview| stale(preview.edit)) {
+            self.preview = None;
+        }
+        self.level_commits.retain(|commit| !stale(commit.edit));
+    }
+
     pub(super) fn hardware_writable(&self, access: DeviceWriteAccess) -> bool {
         matches!(access, DeviceWriteAccess::Ready)
             && !self.busy()
@@ -108,15 +138,11 @@ impl Shell {
                     generation: *generation,
                     writable: self.hardware_writable(*write_access) && connected,
                 };
-                let slidable = connected
-                    && matches!(write_access, DeviceWriteAccess::Ready)
-                    && !self.hardware_state_stale
-                    && self.settings_modal.is_none()
-                    && !self.busy();
+                let current = DeviceSession::new(device.id, *generation);
                 let shown = |kind: fn(Wave3Control) -> Option<FixedPointValue>, value| {
                     self.shown_edits()
                         .find_map(|edit| match edit {
-                            MixerEdit::Hardware { device: id, control } if id == device.id => {
+                            MixerEdit::Hardware { session, control } if session == current => {
                                 kind(control)
                             }
                             _ => None,
@@ -128,7 +154,7 @@ impl Shell {
                     shown(headphone_of, config.headphone_volume),
                 );
                 panel
-                    .child(levels(config, shown, target, slidable, self.level_gesture, cx))
+                    .child(levels(config, shown, target, self.level_gesture, cx))
                     .child(processing(config, target, cx))
                     .when_some(
                         match write_access {
@@ -164,7 +190,6 @@ fn levels(
     config: &Wave3ConfigSnapshot,
     (gain, headphone): (FixedPointValue, FixedPointValue),
     target: Target,
-    slidable: bool,
     gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Div {
@@ -190,7 +215,6 @@ fn levels(
                 mute_control: Wave3Control::MicrophoneMute,
             },
             target,
-            slidable,
             gesture,
             cx,
         ))
@@ -212,7 +236,6 @@ fn levels(
                 mute_control: Wave3Control::HeadphoneMute,
             },
             target,
-            slidable,
             gesture,
             cx,
         ))
@@ -221,7 +244,6 @@ fn levels(
 fn level_row(
     level: &Level,
     target: Target,
-    slidable: bool,
     gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Div {
@@ -269,7 +291,7 @@ fn level_row(
                                 .child(format!("{} dB", decibels(level.shown))),
                         ),
                 )
-                .child(level_slider(level, ink, target, slidable, gesture, cx)),
+                .child(level_slider(level, ink, target, gesture, cx)),
         )
         .child(
             div()
@@ -286,18 +308,19 @@ fn level_slider(
     level: &Level,
     ink: u32,
     target: Target,
-    enabled: bool,
     gesture: Option<LevelDrag>,
     cx: &mut Context<Shell>,
 ) -> Stateful<Div> {
     let (minimum, maximum, control, key) = (level.minimum, level.maximum, level.control, level.key);
+    let enabled = target.writable;
+    let session = DeviceSession::new(target.id, target.generation);
     let current = level.value;
     let shown = level.shown;
     let fraction = span_fraction(shown, minimum, maximum);
     let edit = move |raw: Option<FixedPointValue>| {
-        raw.map(|value| MixerEdit::Hardware { device: target.id, control: control(value) })
+        raw.map(|value| MixerEdit::Hardware { session, control: control(value) })
     };
-    let gesture_control = LevelControl::Hardware(key);
+    let gesture_control = LevelControl::Hardware(session, key);
     let at = move |position: gpui::Point<gpui::Pixels>, area: gpui::Bounds<gpui::Pixels>| {
         edit(level_at_pixel(
             f32::from(position.x),
@@ -420,25 +443,45 @@ fn level_at_pixel(
     Some(FixedPointValue { raw: raw.clamp(minimum, maximum), ..current })
 }
 
-pub(super) fn level_command(
+fn writable_device(
     snapshot: &librewave_core::Snapshot,
-    device: DeviceId,
-    control: Wave3Control,
-) -> Option<Command> {
-    let device = snapshot.devices.iter().find(|candidate| candidate.id == device)?;
-    let DeviceAdmissionSnapshot::Admitted { generation, config: Some(config), .. } =
-        &device.admission
+) -> Option<(DeviceSession, DeviceGeneration, &Wave3ConfigSnapshot)> {
+    let device = snapshot.devices.first()?;
+    let DeviceAdmissionSnapshot::Admitted {
+        generation,
+        config: Some(config),
+        write_access: DeviceWriteAccess::Ready,
+        ..
+    } = &device.admission
     else {
         return None;
     };
-    let current = match control {
-        Wave3Control::InputGain(_) => config.input_gain,
-        Wave3Control::HeadphoneLevel(_) => config.headphone_volume,
-        _ => return None,
+    (device.connection == DeviceConnection::Connected).then_some((
+        DeviceSession::new(device.id, *generation),
+        *generation,
+        config,
+    ))
+}
+
+pub(super) fn level_command(
+    snapshot: &librewave_core::Snapshot,
+    session: DeviceSession,
+    control: Wave3Control,
+) -> Option<Command> {
+    let (current_session, generation, config) = writable_device(snapshot)?;
+    if session != current_session {
+        return None;
+    }
+    let changed = match control {
+        Wave3Control::InputGain(value) => config.input_gain != value,
+        Wave3Control::HeadphoneLevel(value) => config.headphone_volume != value,
+        _ => false,
     };
-    (gain_of(control).or_else(|| headphone_of(control)) != Some(current)).then_some(
-        Command::SetWave3Control { id: device.id, expected_generation: *generation, control },
-    )
+    changed.then_some(Command::SetWave3Control {
+        id: session.id,
+        expected_generation: generation,
+        control,
+    })
 }
 
 const fn gain_of(control: Wave3Control) -> Option<FixedPointValue> {
@@ -658,17 +701,20 @@ mod tests {
             panic!("admitted fixture");
         };
         let id = snapshot.devices[0].id;
+        let session = DeviceSession::new(id, DeviceGeneration::new([1; 16], 6));
         let raised = FixedPointValue { raw: config.input_gain.raw + 128, ..config.input_gain };
         assert_eq!(
-            level_command(&snapshot, id, Wave3Control::InputGain(raised)),
+            level_command(&snapshot, session, Wave3Control::InputGain(raised)),
             Some(Command::SetWave3Control {
                 id,
                 expected_generation: generation,
                 control: Wave3Control::InputGain(raised),
             })
         );
-        assert!(level_command(&snapshot, id, Wave3Control::InputGain(config.input_gain)).is_none());
-        assert!(level_command(&snapshot, id, Wave3Control::LowCut(true)).is_none());
+        assert!(
+            level_command(&snapshot, session, Wave3Control::InputGain(config.input_gain)).is_none()
+        );
+        assert!(level_command(&snapshot, session, Wave3Control::LowCut(true)).is_none());
     }
 
     #[test]

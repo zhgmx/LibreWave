@@ -30,7 +30,7 @@ pub(super) struct FaderEdit {
 pub(super) enum MixerEdit {
     Input(FaderEdit),
     Output { target: MixTarget, fader: FaderGain },
-    Hardware { device: librewave_core::DeviceId, control: librewave_core::Wave3Control },
+    Hardware { session: super::hardware::DeviceSession, control: librewave_core::Wave3Control },
 }
 impl From<FaderEdit> for MixerEdit {
     fn from(edit: FaderEdit) -> Self {
@@ -49,8 +49,8 @@ impl MixerEdit {
                     route: MixRoute::new(route.enabled(), fader),
                 })
             }
-            Self::Hardware { device, control } => {
-                super::hardware::level_command(snapshot, device, control)
+            Self::Hardware { session, control } => {
+                super::hardware::level_command(snapshot, session, control)
             }
         }
     }

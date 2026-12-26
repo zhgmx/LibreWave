@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub(super) enum LevelControl {
     Fader(SourceId, MixTarget),
     Output(MixTarget),
-    Hardware(&'static str),
+    Hardware(super::hardware::DeviceSession, &'static str),
 }
 
 impl LevelControl {
@@ -54,10 +54,12 @@ pub(super) fn edit_control(edit: MixerEdit) -> Option<LevelControl> {
     match edit {
         MixerEdit::Input(input) => Some(LevelControl::Fader(input.source, input.target)),
         MixerEdit::Output { target, .. } => Some(LevelControl::Output(target)),
-        MixerEdit::Hardware { control, .. } => match control {
-            librewave_core::Wave3Control::InputGain(_) => Some(LevelControl::Hardware("gain")),
+        MixerEdit::Hardware { session, control } => match control {
+            librewave_core::Wave3Control::InputGain(_) => {
+                Some(LevelControl::Hardware(session, "gain"))
+            }
             librewave_core::Wave3Control::HeadphoneLevel(_) => {
-                Some(LevelControl::Hardware("headphone"))
+                Some(LevelControl::Hardware(session, "headphone"))
             }
             _ => None,
         },
@@ -168,7 +170,7 @@ pub(super) fn level_gesture(
     let active = gesture.filter(|drag| drag.control == control);
     let axis = match control {
         LevelControl::Fader(..) => Axis::Vertical,
-        LevelControl::Output(_) | LevelControl::Hardware(_) => Axis::Horizontal,
+        LevelControl::Output(_) | LevelControl::Hardware(..) => Axis::Horizontal,
     };
     canvas(
         move |bounds, window, _| {

@@ -12,6 +12,11 @@ impl DeviceGeneration {
     pub const fn new(epoch: [u8; 16], revision: u64) -> Self {
         Self { epoch, revision }
     }
+
+    #[must_use]
+    pub const fn epoch(self) -> [u8; 16] {
+        self.epoch
+    }
 }
 
 impl fmt::Display for DeviceGeneration {
