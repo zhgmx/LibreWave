@@ -470,6 +470,17 @@ fn separator() -> Div {
     div().mx(px(SPACE_LG)).h(px(1.)).bg(rgb(LINE))
 }
 
+fn row_text(title: &str, detail: Option<String>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title.to_owned()))
+        .when_some(detail, |view, detail| view.child(caption(detail)))
+}
+
 fn row(title: &str, detail: String) -> Div {
     div()
         .min_h(px(56.))
@@ -478,16 +489,7 @@ fn row(title: &str, detail: String) -> Div {
         .flex()
         .items_center()
         .gap(px(SPACE_SM))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title.to_owned()))
-                .when(!detail.is_empty(), |view| view.child(caption(detail))),
-        )
+        .child(row_text(title, (!detail.is_empty()).then_some(detail)))
 }
 
 fn status_row(color: u32, title: &str, detail: String) -> Div {
@@ -499,16 +501,7 @@ fn status_row(color: u32, title: &str, detail: String) -> Div {
         .items_center()
         .gap(px(SPACE_SM))
         .child(div().w(px(20.)).flex().justify_center().child(dot(color)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title.to_owned()))
-                .child(caption(detail)),
-        )
+        .child(row_text(title, Some(detail)))
 }
 
 fn code(text: &str) -> Div {
