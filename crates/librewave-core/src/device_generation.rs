@@ -14,8 +14,8 @@ impl DeviceGeneration {
     }
 
     #[must_use]
-    pub const fn epoch(self) -> [u8; 16] {
-        self.epoch
+    pub fn same_epoch(self, other: Self) -> bool {
+        self.epoch == other.epoch
     }
 }
 

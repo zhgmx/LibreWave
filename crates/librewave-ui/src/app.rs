@@ -634,7 +634,7 @@ impl Shell {
                 self.session_expectation = SessionExpectation::Connect;
                 self.connection_error = None;
                 self.hardware_state_stale = false;
-                self.discard_stale_hardware_edits();
+                self.reconcile_hardware_edits(None);
                 return changed;
             }
             Ok(_) => {
@@ -660,8 +660,10 @@ impl Shell {
                 self.snapshot = Some(snapshot);
                 self.hardware_state_stale = false;
             }
-            (Command::InspectDevice { .. }, Response::DeviceInspection { device })
-            | (Command::SetWave3Control { .. }, Response::ControlChanged { device }) => {
+            (Command::InspectDevice { id }, Response::DeviceInspection { device })
+            | (Command::SetWave3Control { id, .. }, Response::ControlChanged { device })
+                if device.id == id =>
+            {
                 if let Some(snapshot) = &mut self.snapshot
                     && let Some(current) =
                         snapshot.devices.iter_mut().find(|current| current.id == device.id)
@@ -692,7 +694,12 @@ impl Shell {
                 return false;
             }
         }
-        self.discard_stale_hardware_edits();
+        self.reconcile_hardware_edits(match command {
+            Command::SetWave3Control { id, expected_generation, .. } => {
+                Some(hardware::DeviceSession::new(id, expected_generation))
+            }
+            _ => None,
+        });
         if let Some(snapshot) = &self.snapshot {
             self.linked_faders.retain(|id| snapshot.mixer.profile.source(*id).is_some());
         }
@@ -1531,6 +1538,7 @@ mod tests {
         use librewave_core::{DeviceConnection, DeviceWriteLockReason};
         let ready = || snapshot_with_controls(DeviceWriteAccess::Ready);
         let restarted = observed_controls(2, 7);
+        let changed = observed_controls(1, 8);
         let mut replaced = ready();
         replaced.devices[0].id = DeviceId(2);
         let mut unplugged = ready();
@@ -1538,7 +1546,7 @@ mod tests {
         let locked = snapshot_with_controls(DeviceWriteAccess::Locked {
             reason: DeviceWriteLockReason::NoOwnedConnection,
         });
-        for snapshot in [restarted, replaced, unplugged, locked, Snapshot::empty()] {
+        for snapshot in [restarted, changed, replaced, unplugged, locked, Snapshot::empty()] {
             let (view, cx) = cx.add_window_view(|_, _| shell_with(ready()));
             let gain = cx.debug_bounds("gain-slider").expect("gain");
             let start = gpui::point(gain.right() - px(2.), gain.center().y);
@@ -1565,16 +1573,18 @@ mod tests {
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
-    fn queued_gain_only_rebases_in_its_original_session(cx: &mut gpui::TestAppContext) {
+    fn held_and_queued_gain_only_follow_acknowledged_writes(cx: &mut gpui::TestAppContext) {
         use librewave_core::Wave3Control;
-        for epoch in [1, 2] {
+        for (epoch, held) in [(1, false), (2, false), (1, true), (2, true)] {
             let mut next = observed_controls(epoch, 8);
+            fixture_config(&mut next).input_mute = true;
             let mut shell = shell_with(snapshot_with_controls(DeviceWriteAccess::Ready));
             shell.pending = true;
             let server = (epoch == 1).then(|| {
                 let mut applied = observed_controls(1, 9);
                 let changed = FixedPointValue { raw: 20 * 256, fractional_bits: 8 };
                 fixture_config(&mut applied).input_gain = changed;
+                fixture_config(&mut applied).input_mute = true;
                 respond_to_levels(&mut shell, 1, move |command| {
                     assert_eq!(
                         command,
@@ -1588,16 +1598,49 @@ mod tests {
                 })
             });
             let (view, cx) = cx.add_window_view(|_, _| shell);
-            press_and_release(cx, "gain-slider");
+            let slider = cx.debug_bounds("gain-slider").expect("gain");
+            if held {
+                let start = gpui::point(slider.right() - px(2.), slider.center().y);
+                cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+            } else {
+                press_and_release(cx, "gain-slider");
+            }
             view.update(cx, |view, cx| {
-                assert_eq!(view.level_commits.len(), 1);
+                assert_eq!(view.level_gesture.is_some(), held);
+                assert_eq!(view.level_commits.len(), usize::from(!held));
                 assert_eq!(view.request_epoch, 0);
                 view.finish_command(
-                    Command::InspectDevice { id: DeviceId(1) },
-                    Ok(Response::DeviceInspection { device: next.devices.remove(0) }),
+                    Command::SetWave3Control {
+                        id: DeviceId(1),
+                        expected_generation: DeviceGeneration::new([1; 16], 7),
+                        control: Wave3Control::MicrophoneMute(true),
+                    },
+                    Ok(Response::ControlChanged { device: next.devices.remove(0) }),
                     cx,
                 );
+                if held {
+                    assert_eq!(view.level_gesture.is_some(), epoch == 1);
+                    assert_eq!(
+                        view.preview
+                            .as_ref()
+                            .and_then(|preview| view.edit_command(preview.edit))
+                            .is_some(),
+                        epoch == 1
+                    );
+                }
             });
+            if held {
+                cx.simulate_mouse_move(
+                    slider.center(),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::none(),
+                );
+                cx.simulate_mouse_up(
+                    slider.center(),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::none(),
+                );
+            }
             cx.run_until_parked();
             view.read_with(cx, |view, _| {
                 assert!(view.level_commits.is_empty() && !view.pending);
