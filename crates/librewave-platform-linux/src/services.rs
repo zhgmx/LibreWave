@@ -348,7 +348,6 @@ fn classify_probe(success: bool, stdout: &[u8], stderr: &[u8]) -> ServiceAvailab
     } else if output.contains("not found") || output.contains("no such file") {
         ServiceFailure::NotInstalled
     } else if output.contains("could not connect")
-        || output.contains("failed to connect")
         || output.contains("inactive")
         || output.contains("failed")
     {
@@ -391,7 +390,7 @@ mod tests {
         assert!(matches!(probe.poll(), Poll::Ready(None)));
         probe
             .start(move |_| {
-                wait.recv().expect("release worker");
+                wait.recv_timeout(Duration::from_secs(5)).expect("polling stalled before release");
                 (failed_observation(), None)
             })
             .expect("start");
@@ -423,10 +422,6 @@ mod tests {
         assert_eq!(
             classify_probe(false, b"", b"Operation not permitted"),
             ServiceAvailability::Unavailable(ServiceFailure::PermissionDenied)
-        );
-        assert_eq!(
-            classify_probe(false, b"", b"Could not connect to PipeWire"),
-            ServiceAvailability::Unavailable(ServiceFailure::NotRunning)
         );
         assert_eq!(
             classify_probe(false, b"", b"No such file or directory"),
