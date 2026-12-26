@@ -22,9 +22,11 @@ const LOOP_ITERATION: Duration = Duration::from_millis(10);
 const FILTER_NODE_NAME: &str = "librewave.internal.mixer";
 mod application_observer;
 mod applications;
+mod input_adapter;
 mod input_edit;
 use application_observer::MetadataBinding;
 use applications::Router;
+use input_adapter::InputAdapter;
 
 #[derive(Clone, Debug)]
 struct ObservedPort {
@@ -308,7 +310,7 @@ pub(super) struct InactiveGraph<P: GraphProcessor> {
     links: Vec<pw::link::Link>,
     teardown: TeardownState,
     endpoints: Vec<EndpointPlan>,
-    additional_nodes: HashMap<librewave_core::SourceId, pw::node::Node>,
+    additional_nodes: HashMap<librewave_core::SourceId, InputAdapter>,
     additional_links: HashMap<librewave_core::SourceId, Vec<pw::link::Link>>,
     input_layout: Option<InputLayout>,
     port_mode: AdapterPortMode,
@@ -414,8 +416,7 @@ impl<P: GraphProcessor> InactiveGraph<P> {
             let librewave_core::EndpointId::Input { source } = plan.endpoint else {
                 return Err(GraphError::InvalidEndpointContract);
             };
-            additional_nodes
-                .insert(source, create_adapter(&core, plan, false, quantum, port_mode)?);
+            additional_nodes.insert(source, InputAdapter::new(&core, plan, quantum, port_mode)?);
         }
         roundtrip(&main_loop, &core)?;
         roundtrip(&main_loop, &core)?;
@@ -824,6 +825,16 @@ fn create_adapter(
     quantum: NonZeroU32,
     port_mode: AdapterPortMode,
 ) -> Result<pw::node::Node, GraphError> {
+    let properties = adapter_properties(plan, driver, quantum, port_mode);
+    core.create_object::<pw::node::Node>("adapter", &properties).map_err(pipewire_error)
+}
+
+fn adapter_properties(
+    plan: &EndpointPlan,
+    driver: bool,
+    quantum: NonZeroU32,
+    port_mode: AdapterPortMode,
+) -> pw::properties::PropertiesBox {
     let mut properties = pw::properties::properties! {
         *pw::keys::FACTORY_NAME => "support.null-audio-sink",
         *pw::keys::NODE_NAME => plan.node_name.as_str(),
@@ -856,7 +867,7 @@ fn create_adapter(
         properties.insert(*pw::keys::PRIORITY_DRIVER, "200001");
         properties.insert("node.force-quantum", quantum.get().to_string());
     }
-    core.create_object::<pw::node::Node>("adapter", &properties).map_err(pipewire_error)
+    properties
 }
 
 fn software_sources(endpoints: &[EndpointPlan]) -> Vec<librewave_core::SourceId> {

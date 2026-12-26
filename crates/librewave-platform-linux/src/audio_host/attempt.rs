@@ -271,7 +271,7 @@ impl ComposedAudioHost {
     }
 
     /// # Errors
-    /// Returns an error for invalid policy or a changed endpoint layout.
+    /// Returns an error for invalid controls, a changed endpoint layout or a failed rename.
     pub fn prepare_retry(
         &mut self,
         epoch: ClockAttemptEpoch,
@@ -280,8 +280,9 @@ impl ComposedAudioHost {
         if self.cleanup != AttemptCleanup::Retain || self.layout.updated(profile) != self.layout {
             return Err(attempt_error("retry", "endpoint layout changed"));
         }
+        profile.validate().map_err(|error| attempt_error("retry", error))?;
+        self.replace_profile(profile.clone())?;
         self.policy.bridge = self.policy.bridge.with_epoch(epoch);
-        self.replace_profile(profile.clone());
         Ok(())
     }
 
@@ -586,7 +587,7 @@ impl ComposedAudioHost {
     }
 
     /// # Errors
-    /// Returns an error if the graph stops before it acknowledges the edit.
+    /// Returns an error if the graph cannot publish an input or acknowledge the edit.
     pub fn commit_profile(&mut self) -> Result<(), LinuxAudioError> {
         let pending = self
             .prepared_profile
@@ -603,8 +604,7 @@ impl ComposedAudioHost {
             pending.controls.commit();
         }
         self.layout = pending.layout;
-        self.replace_profile(pending.profile);
-        Ok(())
+        self.replace_profile(pending.profile)
     }
 
     fn stop_graph(&mut self) -> Result<(), LinuxAudioError> {
@@ -626,14 +626,29 @@ impl ComposedAudioHost {
         Ok(())
     }
 
-    fn replace_profile(&mut self, profile: MixerProfile) {
-        if self.profile.assignments != profile.assignments
-            && let Some(graph) = self.graph.as_mut()
-        {
-            graph.assignments_changed(&profile.assignments);
+    fn replace_profile(&mut self, profile: MixerProfile) -> Result<(), LinuxAudioError> {
+        if let Some(graph) = self.graph.as_mut() {
+            for input in
+                profile.sources.iter().filter(|s| s.role == librewave_core::SourceRole::Software)
+            {
+                let id = input.controls.source();
+                if self.profile.source(id).is_some_and(|previous| previous.name != input.name) {
+                    graph
+                        .rename_input(id, input_description(&input.name))
+                        .map_err(|error| attempt_error("rename input", error))?;
+                }
+            }
+            if self.profile.assignments != profile.assignments {
+                graph.assignments_changed(&profile.assignments);
+            }
         }
         self.profile = profile;
+        Ok(())
     }
+}
+
+fn input_description(name: &str) -> String {
+    format!("LibreWave {name}")
 }
 
 pub(super) fn profile_plans(profile: &MixerProfile) -> Result<Vec<EndpointPlan>, LinuxAudioError> {
@@ -643,7 +658,7 @@ pub(super) fn profile_plans(profile: &MixerProfile) -> Result<Vec<EndpointPlan>,
             let input = profile
                 .source(source)
                 .ok_or_else(|| attempt_error("input plan", "source is absent"))?;
-            plan.node_description = format!("LibreWave {}", input.name);
+            plan.node_description = input_description(&input.name);
         }
     }
     Ok(plans)
