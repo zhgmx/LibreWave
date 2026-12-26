@@ -76,8 +76,9 @@ where
             write_help(output)?;
             Ok(0)
         }
-        [command] if command == "status" => request_status(socket_path, output, errors),
-        [command] if command == "refresh" => request_refresh(socket_path, output, errors),
+        [command] if matches!(command.as_str(), "status" | "refresh") => {
+            request_status(socket_path, command, output, errors)
+        }
         [audio, options @ ..] if audio == "audio" => {
             let command = match options {
                 [start] if start == "start" => librewave_core::Command::StartAudio,
@@ -171,13 +172,9 @@ where
         [mixer, set, source, generation, target, enabled, level]
             if mixer == "mixer" && set == "set" =>
         {
-            request_mixer_change(
+            request_software_control(
                 socket_path,
-                source,
-                generation,
-                target,
-                enabled,
-                level,
+                parse_mixer_change(source, generation, target, enabled, level),
                 output,
                 errors,
             )
@@ -273,7 +270,12 @@ fn request_input_change<O: Write, E: Write>(
             Ok(0)
         }
         Ok(_) => {
-            writeln!(errors, "error: daemon returned an unexpected input response")?;
+            let kind = if matches!(command, librewave_core::Command::SetMixerRoute { .. }) {
+                "mixer"
+            } else {
+                "input"
+            };
+            writeln!(errors, "error: daemon returned an unexpected {kind} response")?;
             Ok(1)
         }
         Err(error) => write_client_error(error, errors),
@@ -332,11 +334,7 @@ fn parse_output(
         "stream" => MixTarget::Stream,
         _ => return Err("target must be monitor or stream".into()),
     };
-    let enabled = match enabled {
-        "on" => true,
-        "off" => false,
-        _ => return Err("output state must be on or off".into()),
-    };
+    let enabled = parse_switch(enabled).map_err(|_| "output state must be on or off")?;
     Ok(librewave_core::Command::SetMixerOutput {
         expected_generation: MixerGeneration(
             generation.parse().map_err(|_| "invalid mixer generation")?,
@@ -501,41 +499,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn request_mixer_change<O, E>(
-    socket_path: &Path,
-    source: &str,
-    generation: &str,
-    target: &str,
-    enabled: &str,
-    level: &str,
-    output: &mut O,
-    errors: &mut E,
-) -> io::Result<i32>
-where
-    O: Write,
-    E: Write,
-{
-    let command = match parse_mixer_change(source, generation, target, enabled, level) {
-        Ok(command) => command,
-        Err(message) => {
-            writeln!(errors, "error: {message}")?;
-            return Ok(2);
-        }
-    };
-    match request(socket_path, command) {
-        Ok(Response::MixerChanged { mixer }) => {
-            write_mixer(output, &mixer)?;
-            Ok(0)
-        }
-        Ok(_) => {
-            writeln!(errors, "error: daemon returned an unexpected mixer response")?;
-            Ok(1)
-        }
-        Err(error) => write_client_error(error, errors),
-    }
-}
-
 fn parse_mixer_change(
     source: &str,
     generation: &str,
@@ -654,20 +617,23 @@ fn parse_switch(value: &str) -> Result<bool, String> {
 }
 
 fn parse_half_decibels(value: &str) -> Result<FixedPointValue, String> {
-    let (negative, magnitude) =
-        value.strip_prefix('-').map_or((false, value), |value| (true, value));
+    let magnitude = value.strip_prefix(['-', '+']).unwrap_or(value);
     let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, "0"));
+    if !whole.bytes().all(|digit| digit.is_ascii_digit()) {
+        return Err("level must use 0.5 dB steps".to_owned());
+    }
     let whole = whole.parse::<i32>().map_err(|_| "level must use 0.5 dB steps".to_owned())?;
     let half = match fraction {
         "0" | "00" => 0,
         "5" | "50" => 128,
         _ => return Err("level must use 0.5 dB steps".to_owned()),
     };
-    let magnitude = whole
+    let raw = whole
         .checked_mul(256)
         .and_then(|whole| whole.checked_add(half))
+        .and_then(|raw| if value.starts_with('-') { raw.checked_neg() } else { Some(raw) })
         .ok_or_else(|| "level is outside the supported numeric range".to_owned())?;
-    Ok(FixedPointValue { raw: if negative { -magnitude } else { magnitude }, fractional_bits: 8 })
+    Ok(FixedPointValue { raw, fractional_bits: 8 })
 }
 
 fn parse_percent(value: &str) -> Result<FixedPointValue, String> {
@@ -713,40 +679,25 @@ where
     run(arguments, &socket_path, output, errors)
 }
 
-fn request_status<O, E>(socket_path: &Path, output: &mut O, errors: &mut E) -> io::Result<i32>
-where
-    O: Write,
-    E: Write,
-{
-    let response = request(socket_path, librewave_core::Command::GetStatus);
-    match response {
-        Ok(Response::Status { snapshot }) => {
+fn request_status(
+    socket_path: &Path,
+    verb: &str,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+) -> io::Result<i32> {
+    use librewave_core::Command;
+    let command = if verb == "status" { Command::GetStatus } else { Command::Refresh };
+    match (command, request(socket_path, command)) {
+        (Command::GetStatus, Ok(Response::Status { snapshot }))
+        | (Command::Refresh, Ok(Response::Refreshed { snapshot })) => {
             write_status(output, &snapshot)?;
             Ok(0)
         }
-        Ok(_) => {
-            writeln!(errors, "error: daemon returned an unexpected status response")?;
+        (_, Ok(_)) => {
+            writeln!(errors, "error: daemon returned an unexpected {verb} response")?;
             Ok(1)
         }
-        Err(error) => write_client_error(error, errors),
-    }
-}
-
-fn request_refresh<O, E>(socket_path: &Path, output: &mut O, errors: &mut E) -> io::Result<i32>
-where
-    O: Write,
-    E: Write,
-{
-    match request(socket_path, librewave_core::Command::Refresh) {
-        Ok(Response::Refreshed { snapshot }) => {
-            write_status(output, &snapshot)?;
-            Ok(0)
-        }
-        Ok(_) => {
-            writeln!(errors, "error: daemon returned an unexpected refresh response")?;
-            Ok(1)
-        }
-        Err(error) => write_client_error(error, errors),
+        (_, Err(error)) => write_client_error(error, errors),
     }
 }
 
@@ -866,12 +817,7 @@ fn write_mix_route<W: Write>(output: &mut W, name: &str, route: MixRoute) -> io:
 }
 
 fn format_fader(fader: FaderGain) -> String {
-    let steps = i32::from(fader.half_decibel_steps());
-    if steps % 2 == 0 {
-        return (steps / 2).to_string();
-    }
-    let sign = if steps < 0 { "-" } else { "" };
-    format!("{sign}{}.5", steps.abs() / 2)
+    fader.decibels().to_string()
 }
 
 fn write_service<W: Write>(output: &mut W, name: &str, state: &ServiceState) -> io::Result<()> {
@@ -887,19 +833,7 @@ fn write_devices<W: Write>(output: &mut W, devices: &[DeviceSnapshot]) -> io::Re
     }
     writeln!(output, "ID  MODEL  CONNECTION  AUDIO CARDS")?;
     for device in devices {
-        let cards = if device.audio_cards.is_empty() {
-            "none".to_owned()
-        } else {
-            device
-                .audio_cards
-                .iter()
-                .map(|card| match &card.name {
-                    Some(name) => format!("card {} ({name})", card.number),
-                    None => format!("card {}", card.number),
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let cards = format_audio_cards(device);
         writeln!(output, "{}  {}  {}  {cards}", device.id, device.model, device.connection)?;
     }
     Ok(())
@@ -1259,21 +1193,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hardware_control_rejects_a_numeric_generation_before_connecting() {
+    fn rejection<const N: usize>(args: [&str; N]) -> String {
         let mut output = Vec::new();
         let mut errors = Vec::new();
-        let exit = run(
-            ["librewavectl", "devices", "set", "1", "1", "lowcut", "on"].map(str::to_owned),
-            Path::new("unused.sock"),
-            &mut output,
-            &mut errors,
-        )
-        .expect("parse command");
-        assert_eq!(exit, 2);
+        let command = std::iter::once("librewavectl").chain(args).map(str::to_owned);
+        let exit =
+            run(command, Path::new("/unused"), &mut output, &mut errors).expect("reject command");
+        assert_eq!(exit, 2, "{args:?}");
         assert_eq!(output, [] as [u8; 0]);
+        String::from_utf8(errors).expect("diagnostic")
+    }
+
+    #[test]
+    fn repeated_level_signs_are_rejected_before_connecting() {
+        for control in ["microphone-gain", "headphone-level"] {
+            for value in ["--2.5", "--8388608", "-+1", "+-1", "++0"] {
+                assert_eq!(
+                    rejection([
+                        "devices",
+                        "set",
+                        "1",
+                        "00000000000000000000000000000000:1",
+                        control,
+                        value
+                    ]),
+                    "error: level must use 0.5 dB steps\n"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_control_rejects_a_numeric_generation_before_connecting() {
         assert_eq!(
-            String::from_utf8(errors).expect("diagnostic"),
+            rejection(["devices", "set", "1", "1", "lowcut", "on"]),
             "error: use the device generation token shown by inspection\n"
         );
     }
@@ -1342,37 +1295,15 @@ mod tests {
 
     #[test]
     fn invalid_mixer_level_exits_before_ipc_through_the_public_run_path() {
-        let mut output = Vec::new();
-        let mut errors = Vec::new();
-        let exit = run(
-            ["librewavectl", "mixer", "set", "1", "0", "monitor", "on", "0.25"].map(str::to_owned),
-            Path::new("/unused"),
-            &mut output,
-            &mut errors,
-        )
-        .expect("render invalid mixer command");
-        assert_eq!(exit, 2);
-        assert_eq!(output, [] as [u8; 0]);
         assert_eq!(
-            String::from_utf8(errors).expect("UTF-8"),
+            rejection(["mixer", "set", "1", "0", "monitor", "on", "0.25"]),
             "error: fader gain must use exact 0.5 dB steps\n"
         );
     }
 
     #[test]
     fn mixer_reset_rejects_a_bad_generation_before_ipc() {
-        let mut output = Vec::new();
-        let mut errors = Vec::new();
-        let exit = run(
-            ["librewavectl", "mixer", "reset", "seven"].map(str::to_owned),
-            Path::new("/unused"),
-            &mut output,
-            &mut errors,
-        )
-        .expect("render invalid reset");
-        assert_eq!(exit, 2);
-        assert_eq!(output, [] as [u8; 0]);
-        assert_eq!(String::from_utf8(errors).expect("UTF-8"), "error: invalid mixer generation\n");
+        assert_eq!(rejection(["mixer", "reset", "seven"]), "error: invalid mixer generation\n");
     }
 
     #[test]
@@ -1399,6 +1330,7 @@ mod tests {
             ("microphone-gain", "0"),
             ("microphone-gain", "40"),
             ("microphone-gain", "0.5"),
+            ("microphone-gain", "+2.5"),
             ("headphone-level", "-60"),
             ("headphone-level", "0"),
             ("headphone-level", "-59.5"),
@@ -1445,18 +1377,10 @@ mod tests {
 
     #[test]
     fn audio_start_rejects_unknown_options() {
-        let mut output = Vec::new();
-        let mut errors = Vec::new();
-        let exit = run(
-            ["librewavectl", "audio", "start", "--now"].map(str::to_owned),
-            Path::new("/does-not-exist"),
-            &mut output,
-            &mut errors,
-        )
-        .expect("valid CLI test operation");
-        assert_eq!(exit, 2);
-        assert_eq!(output, [] as [u8; 0]);
-        assert!(String::from_utf8(errors).expect("valid CLI test operation").contains("start"));
+        assert_eq!(
+            rejection(["audio", "start", "--now"]),
+            "error: use `audio start` or `audio stop`\n"
+        );
     }
 
     #[test]
