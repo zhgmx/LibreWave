@@ -28,7 +28,7 @@ impl InputAdapter {
     ) -> Result<Self, GraphError> {
         let mut properties = adapter_properties(plan, false, quantum, mode);
         properties.insert("object.register", "false");
-        let ty = sys::PW_TYPE_INTERFACE_Node.as_ptr().cast();
+        let ty = c"PipeWire:Interface:Node".as_ptr();
         // SAFETY: The core owns the context and keeps its factory live on this control thread.
         let factory = unsafe {
             sys::pw_context_find_factory(
