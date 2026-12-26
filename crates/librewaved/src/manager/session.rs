@@ -157,7 +157,8 @@ impl Daemon {
         Ok(Response::DesktopDefaults { defaults })
     }
     pub(super) fn load_audio_session(&mut self) -> Result<(), PersistenceError> {
-        self.audio_session = self.audio_session_store.load()?.resume()?;
+        self.audio_session = self.audio_session_store.load()?;
+        self.audio_session.validate()?;
         self.defaults_recovery_pending = self.audio_session.selected;
         if self.audio_session.enabled {
             self.activate_audio(librewave_core::Origin::Recovery)
