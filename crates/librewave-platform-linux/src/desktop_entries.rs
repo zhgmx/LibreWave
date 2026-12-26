@@ -217,27 +217,32 @@ fn setting(path: &Path, section: &str, key: &str) -> Option<String> {
 
 fn executable(exec: &str) -> Option<String> {
     let mut words = shlex::Shlex::new(exec);
-    let mut env = false;
+    let mut env_options = false;
     while let Some(word) = words.next() {
-        if env {
+        if word.contains('=') && !word.starts_with('/') {
+            continue;
+        }
+        if env_options {
             match word.as_str() {
                 "-u" | "--unset" | "-C" | "--chdir" => {
                     words.next()?;
                     continue;
                 }
-                "-i" | "--ignore-environment" | "--" => continue,
+                "-" | "-i" | "--ignore-environment" => continue,
+                "--" => {
+                    env_options = false;
+                    continue;
+                }
+                _ if word.starts_with('-') => return None,
                 _ => {}
             }
         }
-        if word.contains('=') && !word.starts_with('/') {
-            continue;
-        }
         let name = Path::new(&word).file_name()?.to_str()?;
         if name == "env" {
-            env = true;
+            env_options = true;
             continue;
         }
-        return (name != "flatpak" && !name.starts_with(['%', '-'])).then(|| name.to_owned());
+        return (name != "flatpak" && !name.starts_with('%')).then(|| name.to_owned());
     }
     None
 }
@@ -381,6 +386,10 @@ mod tests {
         ] {
             assert_eq!(executable(exec).as_deref(), Some("My Game"), "{exec}");
         }
+        for exec in ["/opt/-player", "env /opt/-player", "env -- -player"] {
+            assert_eq!(executable(exec).as_deref(), Some("-player"), "{exec}");
+        }
+        assert!(executable("env -S player").is_none());
         assert!(executable("/usr/bin/flatpak run --branch=stable com.spotify.Client").is_none());
         assert!(executable("/usr/bin/env FOO=1 /usr/bin/flatpak run test.App").is_none());
         assert!(executable(r#""/opt/Incomplete name"#).is_none());
