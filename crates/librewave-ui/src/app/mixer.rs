@@ -505,11 +505,8 @@ impl Shell {
         let key = format!("fader-{}-{target}", id.get());
         let label = format!("{} {mix} level", source.name);
         let shown = self
-            .shown_edits()
-            .filter_map(MixerEdit::input)
-            .find(|edit| {
-                edit.source == id && (edit.target == target || self.linked_faders.contains(&id))
-            })
+            .shown_level(LevelControl::Fader(id, target))
+            .and_then(MixerEdit::input)
             .map_or(route.fader(), |edit| edit.fader);
         let open = self.settings_modal.is_none();
         let muted = !route.enabled();

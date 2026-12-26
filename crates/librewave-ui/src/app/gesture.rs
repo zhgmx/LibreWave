@@ -15,6 +15,21 @@ pub(super) enum LevelControl {
     Hardware(&'static str),
 }
 
+impl LevelControl {
+    pub(super) fn matches(
+        self,
+        edit: MixerEdit,
+        linked: &std::collections::BTreeSet<SourceId>,
+    ) -> bool {
+        match (self, edit) {
+            (Self::Fader(source, target), MixerEdit::Input(input)) => {
+                input.source == source && (input.target == target || linked.contains(&source))
+            }
+            _ => edit_control(edit) == Some(self),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct LevelDrag {
     pub(super) control: LevelControl,
@@ -127,7 +142,7 @@ impl Shell {
         notches: i32,
         cx: &mut gpui::Context<Self>,
     ) {
-        let shown = self.shown_edits().find(|edit| edit_control(*edit) == Some(control));
+        let shown = self.shown_level(control);
         if let Some(edit) = step(shown, notches) {
             self.send_fader(edit, cx);
         }
