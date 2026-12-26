@@ -1259,6 +1259,25 @@ pub(in crate::audio_host) mod tests {
         host.graph.as_ref().expect("live graph").assert_published_nodes(endpoints);
     }
 
+    fn rename_live_input(host: &mut ComposedAudioHost, profile: &MixerProfile) -> MixerProfile {
+        let input = librewave_core::SourceId::new(3);
+        let renamed = profile
+            .renamed(input, librewave_core::InputName::try_new("Game voice").expect("name"))
+            .expect("rename");
+        let inspect = |host: &ComposedAudioHost, label: &str| {
+            host.graph.as_ref().expect("graph").check_input_name("librewave.input.3", label)
+        };
+        let original = inspect(host, "LibreWave Private test");
+        host.prepare_profile(&renamed).expect("stage rename");
+        host.cancel_profile().expect("cancel rename");
+        assert_eq!(inspect(host, "LibreWave Private test"), original);
+        host.prepare_profile(&renamed).expect("stage again");
+        host.commit_profile().expect("publish name");
+        assert_eq!(inspect(host, "LibreWave Game voice"), original);
+        assert!(next_meters(host).source(input).is_some());
+        renamed
+    }
+
     fn reuse_endpoints(
         host: &mut ComposedAudioHost,
         lifecycle: &mut crate::audio_lifecycle::AudioLifecycle,
@@ -1370,6 +1389,7 @@ pub(in crate::audio_host) mod tests {
         let meters = next_meters(&mut host);
         assert_eq!(meters.sources().len(), 3);
         assert!(meters.source(librewave_core::SourceId::new(3)).is_some());
+        let next = rename_live_input(&mut host, &next);
         let removed = next.without_input(librewave_core::SourceId::new(3)).expect("remove");
         host.prepare_profile(&removed).expect("prepare remove");
         host.commit_profile().expect("commit remove");
