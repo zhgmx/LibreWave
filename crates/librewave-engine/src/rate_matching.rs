@@ -1,7 +1,7 @@
 use rubato::audioadapter::Adapter;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::audioadapter_buffers::dummy::Dummy;
-use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters};
+use rubato::{Adjustable, Async, FixedAsync, Resampler, Resizable, SincInterpolationParameters};
 use std::fmt;
 
 const NOMINAL_RATIO: f64 = 1.0;
@@ -30,21 +30,13 @@ impl RateMatchRatioBounds {
         minimum: f64,
         maximum: f64,
     ) -> Result<Self, RateMatchRatioBoundsError> {
-        if !dependency_ratio_limit.is_finite()
-            || !(1.0..=MAX_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO).contains(&dependency_ratio_limit)
-        {
+        if !(1.0..=MAX_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO).contains(&dependency_ratio_limit) {
             return Err(RateMatchRatioBoundsError::InvalidDependencyLimit {
                 actual: dependency_ratio_limit,
             });
         }
-        if !minimum.is_finite()
-            || !maximum.is_finite()
-            || minimum < MIN_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO
-            || maximum > MAX_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO
-            || minimum <= 0.0
-            || minimum > 1.0
-            || maximum < 1.0
-            || minimum > maximum
+        if !(MIN_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO..=NOMINAL_RATIO).contains(&minimum)
+            || !(NOMINAL_RATIO..=MAX_RATE_MATCH_DEPENDENCY_RELATIVE_RATIO).contains(&maximum)
         {
             return Err(RateMatchRatioBoundsError::InvalidProductBounds { minimum, maximum });
         }
@@ -370,33 +362,9 @@ impl RateMatchController {
             self.config.ratio_bounds.maximum,
             RateMatchControllerArithmetic::MeasuredFeedForward,
         )?;
-        let history_integral = bounded_preview(
-            self.integral,
-            -self.config.integral_limit,
-            self.config.integral_limit,
-            RateMatchControllerArithmetic::IntegralHistory,
-        )?;
-        let history_ratio = bounded_preview(
-            self.previous_ratio,
-            self.config.ratio_bounds.minimum,
-            self.config.ratio_bounds.maximum,
-            RateMatchControllerArithmetic::RelativeRatio,
-        )?;
-        let difference = finite_preview(
-            target - fill_frames as f64,
-            RateMatchControllerArithmetic::FillDifference,
-        )?;
-        let error = finite_preview(difference / target, RateMatchControllerArithmetic::FillError)?;
-        let integral_accumulation = finite_preview(
-            history_integral + error,
-            RateMatchControllerArithmetic::IntegralAccumulation,
-        )?;
-        let integral = bounded_preview(
-            integral_accumulation.clamp(-self.config.integral_limit, self.config.integral_limit),
-            -self.config.integral_limit,
-            self.config.integral_limit,
-            RateMatchControllerArithmetic::Integral,
-        )?;
+        let error = (target - fill_frames as f64) / target;
+        let integral =
+            (self.integral + error).clamp(-self.config.integral_limit, self.config.integral_limit);
         let proportional_term = finite_preview(
             self.config.proportional_gain * error,
             RateMatchControllerArithmetic::ProportionalTerm,
@@ -427,16 +395,14 @@ impl RateMatchController {
             self.config.ratio_bounds.maximum,
             RateMatchControllerArithmetic::DesiredRatio,
         )?;
-        let slew_delta =
-            finite_preview(desired - history_ratio, RateMatchControllerArithmetic::SlewDelta)?;
-        let slew_step = finite_preview(
-            slew_delta.clamp(-self.config.slew_limit, self.config.slew_limit),
-            RateMatchControllerArithmetic::SlewStep,
-        )?;
-        let ratio_sum =
-            finite_preview(history_ratio + slew_step, RateMatchControllerArithmetic::RatioSum)?;
+        let delta = desired - self.previous_ratio;
+        let candidate = if delta.abs() <= self.config.slew_limit {
+            desired
+        } else {
+            self.previous_ratio + self.config.slew_limit.copysign(delta)
+        };
         let ratio = bounded_preview(
-            ratio_sum,
+            candidate,
             self.config.ratio_bounds.minimum,
             self.config.ratio_bounds.maximum,
             RateMatchControllerArithmetic::RelativeRatio,
@@ -552,24 +518,21 @@ pub enum RateMatchError {
 impl RateMatchError {
     #[must_use]
     pub const fn is_retryable(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::InvalidQuantum { .. }
-                | Self::InvalidRelativeRatio { .. }
-                | Self::NotWarmed
-                | Self::OutputLength { .. }
-        )
+            | Self::InvalidRelativeRatio { .. }
+            | Self::NotWarmed
+            | Self::OutputLength { .. } => true,
+            Self::NeedsReset
+            | Self::Faulted(_)
+            | Self::InputLength { .. }
+            | Self::NonFiniteInput { .. } => false,
+        }
     }
 
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::NeedsReset
-                | Self::Faulted(_)
-                | Self::InputLength { .. }
-                | Self::NonFiniteInput { .. }
-        )
+        !self.is_retryable()
     }
 }
 
@@ -686,7 +649,7 @@ impl RateMatcher {
     /// directly off realtime; [`Self::reset`] is only needed to leave the
     /// matcher unwarmed or before teardown.
     pub fn warm(&mut self) -> Result<(), RateMatchError> {
-        self.clear_lifecycle();
+        self.reset();
         let input_frames = self.resampler.input_frames_next();
         let silence = Dummy::new(0.0_f32, self.config.channels, input_frames);
         self.resample(&silence, self.config.max_output_frames)?;
@@ -742,16 +705,9 @@ impl RateMatcher {
                 actual_samples: output.len(),
             });
         }
-        let Some(resizable) = self.resampler.as_resizable() else {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        };
-        if resizable.set_chunk_size(output_frames).is_err() {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        }
-        let Some(adjustable) = self.resampler.as_adjustable() else {
-            return Err(self.poison(RateMatchFault::DependencyRejected));
-        };
-        if adjustable.set_resample_ratio_relative(relative_ratio, true).is_err() {
+        if self.resampler.set_chunk_size(output_frames).is_err()
+            || self.resampler.set_resample_ratio_relative(relative_ratio, true).is_err()
+        {
             return Err(self.poison(RateMatchFault::DependencyRejected));
         }
         self.lifecycle = RateMatcherLifecycle::NeedsReset;
@@ -774,14 +730,12 @@ impl RateMatcher {
     ) -> Result<RateMatchReport, RateMatchError> {
         let expected_input_samples = input_frames * self.config.channels;
         if input.len() != expected_input_samples {
-            self.mark_needs_reset();
             return Err(RateMatchError::InputLength {
                 expected_samples: expected_input_samples,
                 actual_samples: input.len(),
             });
         }
         if let Some(index) = input.iter().position(|sample| !sample.is_finite()) {
-            self.mark_needs_reset();
             return Err(RateMatchError::NonFiniteInput {
                 frame: index / self.config.channels,
                 channel: index % self.config.channels,
@@ -827,11 +781,6 @@ impl RateMatcher {
             }
         }
         Ok(&self.output_scratch[..count])
-    }
-
-    fn clear_lifecycle(&mut self) {
-        self.resampler.reset();
-        self.lifecycle = RateMatcherLifecycle::Unwarmed;
     }
 
     fn ensure_ready(&self) -> Result<(), RateMatchError> {
