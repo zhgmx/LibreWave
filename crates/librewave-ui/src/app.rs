@@ -323,13 +323,22 @@ impl Shell {
         self.lifecycle_pending.is_some()
     }
 
+    fn refuse_while_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.pending && self.preview_in_flight.is_none() {
+            return false;
+        }
+        self.action_error = Some("Wait for the current request to finish, then try again.".into());
+        cx.notify();
+        true
+    }
+
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         self.try_send(command, cx);
     }
 
     fn try_send(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
         let command = self.linked_command(command);
-        if self.pending
+        if self.refuse_while_pending(cx)
             || (self.settings_modal.is_some()
                 && matches!(
                     command,
@@ -728,7 +737,7 @@ impl Render for Shell {
 
 impl Shell {
     fn run_lifecycle(&mut self, action: librewavectl::SessionAction, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.refuse_while_pending(cx) {
             return;
         }
         self.lifecycle_pending = Some(match &action {
@@ -785,7 +794,7 @@ impl Shell {
     }
 
     fn choose_fragment(&mut self, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.refuse_while_pending(cx) {
             return;
         }
         let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -1758,6 +1767,40 @@ mod tests {
             assert_eq!(view.level_gesture, None);
             assert!(view.preview.is_none());
         });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn pending_clicks_show_why_mutes_and_assignments_did_not_run(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut shell = shell_with(snapshot_with_controls(DeviceWriteAccess::Ready));
+            shell.pending = true;
+            shell
+        });
+        let toggle = "fader-1-monitor-toggle";
+        for control in [toggle, "mute-microphone", "app-installed-0"] {
+            if control == "app-installed-0" {
+                let edit = cx.debug_bounds("edit-input-2").expect("system settings");
+                cx.simulate_click(edit.center(), gpui::Modifiers::none());
+            }
+            let bounds = cx.debug_bounds(control).expect(control);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            assert!(cx.debug_bounds("action-error").is_some(), "{control}");
+            view.update(cx, |view, cx| {
+                assert!(view.pending && view.lifecycle_pending.is_none());
+                assert_eq!(view.request_epoch, 0);
+                assert!(view.action_error.take().is_some());
+                cx.notify();
+            });
+        }
+        cx.simulate_keystrokes("escape");
+        view.update(cx, |view, cx| {
+            view.pending = false;
+            cx.notify();
+        });
+        let mute = cx.debug_bounds(toggle).expect("available mute");
+        cx.simulate_click(mute.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 1));
     }
 
     #[cfg(feature = "gpui-tests")]
