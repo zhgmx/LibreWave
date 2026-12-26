@@ -900,20 +900,32 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-tests")]
+    const DOTS: [&str; 7] = [
+        "device-level-0",
+        "device-level-1",
+        "device-level-2",
+        "device-level-3",
+        "device-level-4",
+        "device-level-5",
+        "device-level-6",
+    ];
+
+    #[cfg(feature = "gpui-tests")]
+    fn fixture_config(snapshot: &mut Snapshot) -> &mut librewave_core::Wave3ConfigSnapshot {
+        let librewave_core::DeviceAdmissionSnapshot::Admitted { config: Some(config), .. } =
+            &mut snapshot.devices[0].admission
+        else {
+            panic!("loaded fixture")
+        };
+        config
+    }
+
+    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn microphone_dots_follow_snapshots_and_the_knob_face_is_centered_in_the_ring(
         cx: &mut gpui::TestAppContext,
     ) {
         use librewave_core::VolumeSelection;
-        const DOTS: [&str; 7] = [
-            "device-level-0",
-            "device-level-1",
-            "device-level-2",
-            "device-level-3",
-            "device-level-4",
-            "device-level-5",
-            "device-level-6",
-        ];
         let (view, cx) =
             cx.add_window_view(|_, _| shell_with(snapshot_with_controls(DeviceWriteAccess::Ready)));
         for selector in &DOTS[..3] {
@@ -929,13 +941,7 @@ mod tests {
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 let mut snapshot = snapshot_with_controls(DeviceWriteAccess::Ready);
-                let librewave_core::DeviceAdmissionSnapshot::Admitted {
-                    config: Some(config), ..
-                } = &mut snapshot.devices[0].admission
-                else {
-                    panic!("loaded fixture");
-                };
-                config.input_gain.raw = 10240;
+                fixture_config(&mut snapshot).input_gain.raw = 10240;
                 view.snapshot = Some(snapshot);
                 cx.notify();
             });
@@ -945,13 +951,8 @@ mod tests {
         }
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                let librewave_core::DeviceAdmissionSnapshot::Admitted {
-                    config: Some(config), ..
-                } = &mut view.snapshot.as_mut().expect("snapshot").devices[0].admission
-                else {
-                    panic!("loaded fixture");
-                };
-                config.volume_select = VolumeSelection::Headphone;
+                fixture_config(view.snapshot.as_mut().expect("snapshot")).volume_select =
+                    VolumeSelection::Headphone;
                 cx.notify();
             });
         });
@@ -966,15 +967,6 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use librewave_core::VolumeSelection;
-        const DOTS: [&str; 7] = [
-            "device-level-0",
-            "device-level-1",
-            "device-level-2",
-            "device-level-3",
-            "device-level-4",
-            "device-level-5",
-            "device-level-6",
-        ];
         let (view, cx) =
             cx.add_window_view(|_, _| shell_with(snapshot_with_controls(DeviceWriteAccess::Ready)));
         for (target, microphone_mute, blend_raw, expected) in [
@@ -987,13 +979,7 @@ mod tests {
             cx.update(|_, cx| {
                 view.update(cx, |view, cx| {
                     let mut snapshot = snapshot_with_controls(DeviceWriteAccess::Ready);
-                    let librewave_core::DeviceAdmissionSnapshot::Admitted {
-                        config: Some(config),
-                        ..
-                    } = &mut snapshot.devices[0].admission
-                    else {
-                        panic!("loaded fixture");
-                    };
+                    let config = fixture_config(&mut snapshot);
                     config.volume_select = target;
                     config.input_gain.raw = 4096;
                     config.input_mute = microphone_mute;
