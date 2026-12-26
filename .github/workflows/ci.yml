@@ -25,8 +25,12 @@ jobs:
           COMMENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 .github/scripts/comments.py
 
-      - name: Install Linux build prerequisites
+      - name: Install Linux prerequisites and the pinned Rust toolchain
         run: |
+          toolchain="$(awk -F '"' '/^channel/ { print $2; exit }' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt &
+          rustup_pid=$!
+
           sudo apt-get update
           sudo apt-get install --no-install-recommends \
             acl \
@@ -45,11 +49,7 @@ jobs:
             libxkbcommon-x11-dev \
             libwayland-dev \
             pkg-config
-
-      - name: Install the pinned Rust toolchain
-        run: |
-          toolchain="$(awk -F '"' '/^channel/ { print $2; exit }' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
+          wait "$rustup_pid"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
