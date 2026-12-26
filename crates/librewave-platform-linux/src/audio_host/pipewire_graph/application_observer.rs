@@ -464,6 +464,17 @@ mod tests {
         });
     }
 
+    fn link_playing_stream(state: &mut RegistryState) {
+        observe(
+            state,
+            4,
+            ObjectType::Link,
+            &properties! {
+                "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
+            },
+        );
+    }
+
     fn playing_stream() -> RegistryState {
         let mut state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
         state.router.default_ready = true;
@@ -525,14 +536,7 @@ mod tests {
             assert_eq!(allocations, 0);
             assert!(matches!(state.router.result, Some(ApplicationRoute::Pending { .. })));
             if linked {
-                observe(
-                    &mut state,
-                    4,
-                    ObjectType::Link,
-                    &properties! {
-                        "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
-                    },
-                );
+                link_playing_stream(&mut state);
                 let writes =
                     state.advance_application_move(&plans, now + Duration::from_millis(1500));
                 assert_eq!(writes, [] as [Write; 0]);
@@ -631,14 +635,7 @@ mod tests {
             }];
             let writes = state.router.reconcile(&rules, &streams, &sinks, now);
             state.router.update_target(1, writes[0].value.clone());
-            observe(
-                &mut state,
-                4,
-                ObjectType::Link,
-                &properties! {
-                    "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
-                },
-            );
+            link_playing_stream(&mut state);
             let second = properties! {
                 "media.class" => "Stream/Output/Audio", "client.id" => "5", "object.serial" => "42",
             };
@@ -716,14 +713,7 @@ mod tests {
             if !late_reply {
                 state.router.update_target(1, writes[0].value.clone());
             }
-            observe(
-                &mut state,
-                4,
-                ObjectType::Link,
-                &properties! {
-                    "link.output.node" => "1", "link.output.port" => "3", "link.input.node" => "10",
-                },
-            );
+            link_playing_stream(&mut state);
             let other = properties! {
                 "media.class" => "Stream/Output/Audio", "object.serial" => "43",
                 "application.id" => "org.test.Other",
