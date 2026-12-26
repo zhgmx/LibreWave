@@ -435,7 +435,6 @@ impl Shell {
         {
             return;
         }
-        self.action_error = None;
         self.queue_level(edit.into(), CommitKind::Adjustment);
         self.pump_preview(cx);
         cx.notify();
@@ -477,7 +476,6 @@ impl Shell {
             preview.edit = edit;
             preview.dirty = true;
         } else {
-            self.action_error = None;
             self.preview = Some(Preview { edit, dirty: true, sent: None });
         }
         cx.notify();
@@ -2033,6 +2031,27 @@ mod tests {
             cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
             assert!(cx.debug_bounds("action-error").is_none());
         }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn a_banner_cannot_move_the_track_under_a_held_fader(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
+        cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+        let mute = cx.debug_bounds("fader-2-monitor-toggle").expect("mute");
+        cx.simulate_click(mute.center(), gpui::Modifiers::none());
+        assert!(cx.debug_bounds("action-error").is_some());
+        let track = cx.debug_bounds("fader-1-monitor").expect("track");
+        let start = track.center();
+        let moved = gpui::point(start.x + px(1.), start.y);
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            let release = view.level_commits.front().expect("held then released");
+            let MixerEdit::Input(edit) = release.edit else { panic!("input fader") };
+            assert_eq!(edit.fader, FaderGain::from_decibels(-24.).expect("middle"));
+        });
     }
 
     #[cfg(feature = "gpui-tests")]
