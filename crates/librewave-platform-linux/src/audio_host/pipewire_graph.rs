@@ -230,7 +230,7 @@ pub(super) enum GraphError {
     MissingNode(String),
     MissingPort { node_id: u32, direction: String, name: String },
     DriverMismatch { node: String, expected: u32, actual: Option<u32> },
-    EndpointCount(usize),
+    EndpointCount { expected: usize, actual: usize },
     InvalidFilterPort(String),
     CallbackDidNotQuiesce,
     AttemptFault(ProcessFault),
@@ -254,8 +254,11 @@ impl std::fmt::Display for GraphError {
             Self::DriverMismatch { node, expected, actual } => {
                 write!(formatter, "PipeWire node {node} has driver {actual:?}, expected {expected}")
             }
-            Self::EndpointCount(count) => {
-                write!(formatter, "PipeWire exposed {count} LibreWave audio endpoints, expected 4")
+            Self::EndpointCount { expected, actual } => {
+                write!(
+                    formatter,
+                    "PipeWire exposed {actual} LibreWave audio endpoints, expected {expected}"
+                )
             }
             Self::InvalidFilterPort(name) => {
                 write!(formatter, "PipeWire filter port {name} has an invalid DSP contract")
@@ -336,7 +339,6 @@ pub(super) enum AdapterPortMode {
 }
 
 impl<P: GraphProcessor> InactiveGraph<P> {
-    #[allow(clippy::too_many_lines)]
     pub(super) fn construct(
         remote_name: &str,
         endpoints: &[EndpointPlan],
@@ -989,7 +991,11 @@ fn validate_endpoint_count(state: &RegistryState, expected: usize) -> Result<(),
                 && matches!(state.node_class(**id), Some("Audio/Sink" | "Audio/Source/Virtual"))
         })
         .count();
-    if count == expected { Ok(()) } else { Err(GraphError::EndpointCount(count)) }
+    if count == expected {
+        Ok(())
+    } else {
+        Err(GraphError::EndpointCount { expected, actual: count })
+    }
 }
 
 fn validate_drivers(
@@ -1125,6 +1131,13 @@ mod tests {
             validate_endpoints(&plans[..3]),
             Err(GraphError::InvalidEndpointContract)
         ));
+    }
+
+    #[test]
+    fn missing_adapters_report_the_requested_layout_size() {
+        let state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        let error = validate_endpoint_count(&state, 14).expect_err("no public endpoints");
+        assert_eq!(error.to_string(), "PipeWire exposed 0 LibreWave audio endpoints, expected 14");
     }
 
     #[test]
