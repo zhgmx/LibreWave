@@ -11,8 +11,9 @@ use librewave_platform_linux::audio_host::{
     PlaybackPeriodSubmitter, PlaybackSubmissionProgress, PlaybackWriteError,
     WAVE3_CAPTURE_CHANNELS, WAVE3_PCM_RATE_HZ, WAVE3_PLAYBACK_CHANNELS, Wave3PhysicalIoConfig,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/allocator.rs"]
+mod allocator;
+use allocator::count_allocations;
 
 const EPOCH_VALUE: u64 = 11;
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
@@ -25,58 +26,6 @@ const SIMULATION_PLAYBACK_BUFFER: u32 = 2_048;
 const SIMULATION_FIFO_CAPACITY: usize = 16_384;
 const SIMULATION_TARGET_FILL: usize = 8_192;
 const SIMULATION_STARTUP_GUARD: usize = 4_096;
-
-struct CountingAllocator;
-
-thread_local! {
-    static COUNT_OPERATIONS: Cell<bool> = const { Cell::new(false) };
-    static OPERATION_COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-// SAFETY: Counting does not allocate. System receives the original pointers, sizes and layouts.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_operation();
-        // SAFETY: the valid layout is forwarded unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_operation();
-        // SAFETY: the valid layout is forwarded unchanged.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        record_operation();
-        // SAFETY: the pointer and layout came from this system allocator.
-        unsafe { System.dealloc(pointer, layout) };
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_operation();
-        // SAFETY: the allocator receives its original pointer and layout.
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-}
-
-fn record_operation() {
-    if COUNT_OPERATIONS.try_with(Cell::get).unwrap_or(false) {
-        let _ = OPERATION_COUNT.try_with(|count| count.set(count.get() + 1));
-    }
-}
-
-fn count_operations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-    OPERATION_COUNT.with(|count| count.set(0));
-    COUNT_OPERATIONS.with(|enabled| enabled.set(true));
-    let result = operation();
-    COUNT_OPERATIONS.with(|enabled| enabled.set(false));
-    let count = OPERATION_COUNT.with(Cell::get);
-    (result, count)
-}
 
 fn epoch() -> ClockAttemptEpoch {
     ClockAttemptEpoch::try_new(EPOCH_VALUE).expect("test epoch")
@@ -292,7 +241,7 @@ fn exact_callback_reachable_sequence_does_not_allocate_or_deallocate() {
         observation(playback_hardware, playback_time),
         ClockFramePosition::new(playback_application),
     );
-    let (result, operations) = count_operations(|| {
+    let (result, operations) = count_allocations(|| {
         let read = parts.capture_ingress.record_completed_read(SIMULATION_GRAPH_QUANTUM)?;
         read.publish(capture_observation, &capture_quantum)?;
         parts.graph.process(
