@@ -40,16 +40,21 @@ impl Installed {
         }
     }
 
-    fn find(&self, application: ApplicationId) -> Option<&InstalledApplication> {
+    fn find(
+        &self,
+        application: ApplicationId,
+        accepts: impl Fn(&str) -> bool,
+    ) -> Option<&InstalledApplication> {
         let list = self.list();
         match application {
             ApplicationId::Desktop(id) => list
                 .iter()
                 .find(|app| app.id == id.as_str())
-                .or_else(|| list.iter().find(|app| app.id.eq_ignore_ascii_case(id.as_str()))),
-            ApplicationId::Executable(name) => {
-                list.iter().find(|app| app.executable.as_deref() == Some(name.as_str()))
-            }
+                .or_else(|| list.iter().find(|app| app.id.eq_ignore_ascii_case(id.as_str())))
+                .filter(|app| accepts(&app.name)),
+            ApplicationId::Executable(name) => list
+                .iter()
+                .find(|app| app.executable.as_deref() == Some(name.as_str()) && accepts(&app.name)),
         }
     }
 }
@@ -634,9 +639,11 @@ impl Shell {
         let here = rules.iter().filter(|rule| rule.source == source).enumerate().filter_map(
             |(index, rule)| {
                 let (_, id) = kind_of(rule.application);
-                let installed = self.installed_applications.find(rule.application);
-                let name = installed.map_or_else(|| id.as_str().to_owned(), |app| app.name.clone());
                 let detail = rule_detail(rule.application, None, None);
+                let installed = self
+                    .installed_applications
+                    .find(rule.application, |name| matches(name, &detail));
+                let name = installed.map_or_else(|| id.as_str().to_owned(), |app| app.name.clone());
                 matches(&name, &detail).then(|| Choice {
                     index,
                     application: rule.application,
@@ -777,7 +784,12 @@ impl Shell {
                             assigned_elsewhere(app.id).as_deref(),
                         );
                         let name = app.name.as_str().to_owned();
-                        matches(&name, &detail).then(|| Choice {
+                        let visible = matches(&name, &detail)
+                            || self
+                                .installed_applications
+                                .find(app.id, |alias| matches(alias, &detail))
+                                .is_some();
+                        visible.then(|| Choice {
                             index,
                             application: app.id,
                             listing: Listing::Active { name, detail, blocked: app.move_blocked },
@@ -828,7 +840,10 @@ impl Shell {
         };
         let entry = match choice.listing {
             Listing::Installed { .. } => Some(&self.installed_applications.list()[choice.index]),
-            _ => self.installed_applications.find(application),
+            Listing::Assigned { .. } => {
+                self.installed_applications.find(application, |entry| entry == name)
+            }
+            Listing::Active { .. } => self.installed_applications.find(application, |_| true),
         };
         let index = choice.index;
         let row = div()
@@ -1560,7 +1575,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use librewave_core::{MixerGeneration, SYSTEM_SOURCE_ID};
-        let mut shell = shell_with(Snapshot::empty());
+        let mut shell = two_launchers();
         let desktop = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("app"));
         let binary = ApplicationId::Executable(InputName::try_new("player").expect("binary"));
         let assignment = |generation, application| Command::SetApplicationAssignment {
@@ -1575,10 +1590,13 @@ mod tests {
         cx.simulate_click(open.center(), gpui::Modifiers::none());
         assert!(cx.debug_bounds("app-installed-0").is_some());
         assert!(cx.debug_bounds("app-executable-0").is_some());
+        cx.simulate_input("Second");
+        assert!(cx.debug_bounds("app-executable-1").is_some());
         cx.simulate_keystrokes("down down enter");
         cx.run_until_parked();
         assert!(cx.debug_bounds("app-assigned-0").is_some());
-        assert!(cx.debug_bounds("app-executable-0").is_none());
+        assert!(cx.debug_bounds("app-executable-1").is_none());
+        cx.simulate_keystrokes("up ctrl-a backspace");
         let app = cx.debug_bounds("app-installed-0").expect("unassigned desktop ID");
         cx.simulate_click(app.center(), gpui::Modifiers::none());
         cx.run_until_parked();
@@ -1592,20 +1610,24 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-tests")]
+    fn two_launchers() -> Shell {
+        let mut shell = shell_with(Snapshot::empty());
+        let Installed::Ready(installed) = &mut shell.installed_applications else {
+            panic!("installed")
+        };
+        let mut other = installed[0].clone();
+        other.id = "org.other.Player".into();
+        other.name = "Second Player".into();
+        installed.push(other);
+        shell
+    }
+
+    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_binary_stream_only_replaces_its_exact_installed_identity(cx: &mut gpui::TestAppContext) {
         use librewave_core::SYSTEM_SOURCE_ID;
         let binary = ApplicationId::Executable(InputName::try_new("player").expect("binary"));
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut shell = shell_with(Snapshot::empty());
-            let Installed::Ready(installed) = &mut shell.installed_applications else {
-                panic!("installed")
-            };
-            let mut other = installed[0].clone();
-            other.id = "org.other.Player".into();
-            installed.push(other);
-            shell
-        });
+        let (view, cx) = cx.add_window_view(|_, _| two_launchers());
         let open = cx.debug_bounds("edit-input-2").expect("input");
         cx.simulate_click(open.center(), gpui::Modifiers::none());
         let choices = |cx: &mut gpui::VisualTestContext| {
@@ -1633,6 +1655,9 @@ mod tests {
         assert!(cx.debug_bounds("app-installed-0").is_some());
         assert!(cx.debug_bounds("app-executable-0").is_none());
         assert_eq!(choices(cx).iter().filter(|id| **id == binary).count(), 1);
+        cx.simulate_input("Second");
+        assert!(cx.debug_bounds("app-active-0").is_some());
+        cx.simulate_keystrokes("ctrl-a backspace");
         assign_player(&view, cx);
         assert!(cx.debug_bounds("app-assigned-0").is_some());
         assert!(cx.debug_bounds("app-active-0").is_some());
