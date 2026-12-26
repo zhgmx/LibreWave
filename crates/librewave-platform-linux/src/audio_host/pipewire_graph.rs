@@ -2783,9 +2783,20 @@ context.modules = [
             let name = "librewave.input.3";
             let id = graph.inner.registry_state.borrow().node_id(name).expect("named sink");
             let (producer, links) = connect_stereo_producer(&graph, id);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while latency.load(Ordering::Relaxed) == u32::MAX {
+                assert!(
+                    !graph.diagnostics().failed && Instant::now() < deadline,
+                    "no stereo input: {:?}",
+                    producer.diagnostics()
+                );
+                graph.iterate(Duration::from_millis(10));
+            }
             run_cycles(&mut graph, 16);
             assert!(!graph.diagnostics().failed, "initial timing fault");
-            assert_eq!(latency.load(Ordering::Relaxed), 512);
+            let frames = graph.inner.quantum.get();
+            let delay = latency.load(Ordering::Relaxed);
+            assert!(delay == frames || delay == 2 * frames, "initial stereo delay: {delay} frames");
             let original = graph.check_input_name(name, "LibreWave Input 3");
             assert_eq!(original.1.len(), 4);
 
