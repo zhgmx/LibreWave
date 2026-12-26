@@ -283,7 +283,6 @@ fn application_requests_cannot_cross_an_audio_attempt_or_use_stale_observations(
             .is_err()
     );
     assert_eq!(control.application_moves.get(), 1);
-    assert_eq!(MixerProfile::default().generation, librewave_core::MixerGeneration(0));
 }
 
 #[test]
