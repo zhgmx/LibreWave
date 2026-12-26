@@ -174,19 +174,27 @@ mod tests {
         assert!((fraction(u32::MAX) - 1.).abs() < f32::EPSILON);
     }
 
+    fn monitor_frame(sequence: u64, peak: u32) -> MeterFrame {
+        use librewave_core::{SYSTEM_SOURCE_ID, SourceLevels};
+
+        let mut frame = MeterFrame {
+            sequence,
+            sources: vec![SourceLevels {
+                source: SYSTEM_SOURCE_ID,
+                levels: StereoLevels::default(),
+            }],
+            outputs: [StereoLevels::default(); 3],
+        };
+        frame.outputs[1].peak_left = peak;
+        frame
+    }
+
     #[test]
     fn fresh_blocks_only_redraw_on_visible_peak_or_availability_changes() {
         let mut snapshot = librewave_core::Snapshot::empty();
         snapshot.mixer.runtime = MixerRuntimeState::Active;
         let mut shell = super::super::tests::shell_with(snapshot);
-        let mut frame = MeterFrame {
-            sequence: 1,
-            sources: vec![librewave_core::SourceLevels {
-                source: librewave_core::SYSTEM_SOURCE_ID,
-                levels: StereoLevels::default(),
-            }],
-            outputs: [StereoLevels::default(); 3],
-        };
+        let mut frame = monitor_frame(1, 0);
         let live = |frame: &MeterFrame| {
             Ok(Response::Meters { meters: MeterSnapshot::Live { frame: frame.clone() } })
         };
@@ -246,17 +254,7 @@ mod tests {
         sequence: u64,
         peak: u32,
     ) {
-        use librewave_core::{SYSTEM_SOURCE_ID, SourceLevels};
-
-        let mut frame = MeterFrame {
-            sequence,
-            sources: vec![SourceLevels {
-                source: SYSTEM_SOURCE_ID,
-                levels: StereoLevels::default(),
-            }],
-            outputs: [StereoLevels::default(); 3],
-        };
-        frame.outputs[1].peak_left = peak;
+        let frame = monitor_frame(sequence, peak);
         let result = Ok(Response::Meters { meters: MeterSnapshot::Live { frame } });
         shell.update(cx, |shell, cx| shell.receive_meters(0, result, cx));
         cx.run_until_parked();
@@ -360,8 +358,14 @@ mod tests {
         let mut snapshot = librewave_core::Snapshot::empty();
         snapshot.mixer = librewave_core::MixerSnapshot::active(snapshot.mixer.profile.clone());
         let mut shell = super::super::tests::shell_with(snapshot.clone());
+        let frame = monitor_frame(1, 500_000);
+        let live = Response::Meters { meters: MeterSnapshot::Live { frame: frame.clone() } };
+        assert!(shell.apply_meter_result(0, Ok(live)));
+        assert_eq!(shell.meters.as_ref(), Some(&frame));
+        assert!(shell.meters_received.is_some());
         assert!(shell.apply_meter_result(0, Ok(Response::Status { snapshot })));
         assert!(shell.meters.is_none());
+        assert!(shell.meters_received.is_none());
         assert_eq!(
             shell.meter_error.as_deref(),
             Some("The daemon returned an unexpected meter response.")
@@ -378,7 +382,7 @@ fn mixer_frame_cost() {
         tests::{shell_with, snapshot_with_controls},
     };
     use librewave_core::{DeviceWriteAccess, SYSTEM_SOURCE_ID, SourceLevels};
-    use librewave_platform_linux::desktop_entries::{InstalledApplication, MAX_ENTRIES};
+    use librewave_platform_linux::desktop_entries::MAX_ENTRIES;
     use std::time::Instant;
 
     let mut cx = gpui::HeadlessAppContext::with_asset_source(
@@ -396,17 +400,7 @@ fn mixer_frame_cost() {
         if count > 0 {
             window
                 .update(&mut cx, |shell, window, cx| {
-                    shell.installed_applications = Installed::Ready(
-                        (0..count)
-                            .map(|i| InstalledApplication {
-                                id: format!("org.example.Player{i}"),
-                                name: format!("Music player {i}"),
-                                executable: None,
-                                icon: None,
-                                categories: Vec::new(),
-                            })
-                            .collect(),
-                    );
+                    shell.installed_applications = Installed::players(count);
                     if shell.channel.is_none() {
                         shell.open_channel(SYSTEM_SOURCE_ID, window, cx);
                     }
