@@ -74,14 +74,14 @@ pub(in crate::audio_host) fn count_allocations<T>(operation: impl FnOnce() -> T)
     (result, ALLOCATION_COUNT.with(Cell::get))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum FakeCall {
     CaptureStart,
     CaptureWait,
     CaptureRead { buffer_bytes: usize },
     CaptureStatus,
     PlaybackWait,
-    PlaybackWrite { bytes: usize },
+    PlaybackWrite(Vec<u8>),
     PlaybackStatus,
     PlaybackStart,
     DropStream,
@@ -169,7 +169,7 @@ impl PlaybackPcm for FakePlaybackPcm {
     }
 
     fn write_frames(&mut self, bytes: &[u8]) -> Result<usize, PcmIoError> {
-        record(&self.calls, FakeCall::PlaybackWrite { bytes: bytes.len() });
+        record(&self.calls, FakeCall::PlaybackWrite(bytes.to_vec()));
         self.writes.pop_front().unwrap_or(Err(PcmIoError::Failed { errno: libc::EIO }))
     }
 
@@ -204,7 +204,7 @@ impl PlaybackPcm for ActivePlaybackPcm {
     }
 
     fn write_frames(&mut self, bytes: &[u8]) -> Result<usize, PcmIoError> {
-        record(&self.calls, FakeCall::PlaybackWrite { bytes: bytes.len() });
+        record(&self.calls, FakeCall::PlaybackWrite(bytes.to_vec()));
         Ok(bytes.len() / (2 * crate::audio_host::PACKED_S24_SAMPLE_BYTES))
     }
 
@@ -261,7 +261,7 @@ impl PlaybackPcm for TeardownPlaybackPcm {
     }
 
     fn write_frames(&mut self, bytes: &[u8]) -> Result<usize, PcmIoError> {
-        record(&self.calls, FakeCall::PlaybackWrite { bytes: bytes.len() });
+        record(&self.calls, FakeCall::PlaybackWrite(bytes.to_vec()));
         Err(PcmIoError::Failed { errno: libc::EIO })
     }
 
@@ -369,7 +369,9 @@ fn next_capture_progress(worker: &mut CaptureWorker) -> CaptureWorkerProgress {
         if let Some(progress) = worker.try_progress() {
             return progress;
         }
-        assert!(!worker.is_finished(), "capture worker ended before reporting progress");
+        if worker.is_finished() {
+            return worker.try_progress().expect("capture worker ended before reporting progress");
+        }
         std::thread::yield_now();
     }
     panic!("capture worker did not report progress")
@@ -401,7 +403,11 @@ fn next_playback_boundary(worker: &mut super::playback::PlaybackWorker) -> Playb
         if let Some(boundary) = worker.try_boundary() {
             return boundary;
         }
-        assert!(!worker.is_finished(), "playback worker ended before reporting a boundary");
+        if worker.is_finished() {
+            return worker
+                .try_boundary()
+                .expect("playback worker ended before reporting a boundary");
+        }
         std::thread::yield_now();
     }
     panic!("playback worker did not report a boundary")
@@ -974,20 +980,22 @@ fn playback_submitter_completes_partial_writes_with_exact_offsets() {
         [Ok(2), Err(PcmIoError::Again), Ok(3)],
         2,
     );
-    let bytes = [0_u8; 5 * 2 * 3];
+    let bytes: Vec<_> = (0_u8..30).collect();
     let progress =
         submitter.submit_packed_s24_3le(5, &bytes).expect("complete partial playback writes");
     assert_eq!(progress.frames_submitted, 5);
-    let write_lengths = calls
-        .lock()
-        .expect("fake call log")
-        .iter()
-        .filter_map(|call| match call {
-            FakeCall::PlaybackWrite { bytes } => Some(*bytes),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(write_lengths, [30, 18, 18]);
+    assert_eq!(
+        *calls.lock().expect("fake call log"),
+        [
+            FakeCall::PlaybackWait,
+            FakeCall::PlaybackWait,
+            FakeCall::PlaybackWrite(bytes.clone()),
+            FakeCall::PlaybackWait,
+            FakeCall::PlaybackWrite(bytes[12..].to_vec()),
+            FakeCall::PlaybackWait,
+            FakeCall::PlaybackWrite(bytes[12..].to_vec()),
+        ]
+    );
 }
 
 #[test]
@@ -1022,8 +1030,7 @@ fn playback_submitter_reports_partial_progress_on_terminal_failure() {
     }
 }
 
-#[test]
-fn parked_playback_refuses_early_activation_and_drops_its_only_stream() {
+fn parked_playback() -> (ParkedPlaybackWorker, SharedCalls) {
     let parts = bridge_parts();
     let calls = calls();
     let fake = FakePlaybackPcm {
@@ -1035,6 +1042,12 @@ fn parked_playback_refuses_early_activation_and_drops_its_only_stream() {
     let parked =
         ParkedPlaybackWorker::new(Box::new(fake), parts.playback, playback_geometry(), policy(2))
             .expect("parked playback worker");
+    (parked, calls)
+}
+
+#[test]
+fn parked_playback_refuses_early_activation_and_drops_its_only_stream() {
+    let (parked, calls) = parked_playback();
     assert!(matches!(
         parked.activate_thread_after_monitor_mix_queued(),
         Err(WorkerStartError::MonitorMixNotQueued { drop_stream_result: Ok(()) })
@@ -1044,17 +1057,7 @@ fn parked_playback_refuses_early_activation_and_drops_its_only_stream() {
 
 #[test]
 fn parked_playback_teardown_drops_stream_without_starting_the_pcm() {
-    let parts = bridge_parts();
-    let calls = calls();
-    let fake = FakePlaybackPcm {
-        waits: VecDeque::new(),
-        writes: VecDeque::new(),
-        statuses: VecDeque::new(),
-        calls: Arc::clone(&calls),
-    };
-    let parked =
-        ParkedPlaybackWorker::new(Box::new(fake), parts.playback, playback_geometry(), policy(2))
-            .expect("parked playback worker");
+    let (parked, calls) = parked_playback();
     let shutdown = parked.park_and_drop_stream();
     assert_eq!(shutdown.drop_stream_result, Ok(()));
     assert_eq!(shutdown.egress.worker_application_position(), 0);
@@ -1080,5 +1083,5 @@ fn transient_budget_exhausts_at_u32_max_without_saturating_forever() {
     let mut budget = TransientBudget { attempts: u32::MAX - 1, limit: u32::MAX };
     assert_eq!(budget.record(PcmIoError::Again), Ok(()));
     assert_eq!(budget.attempts, u32::MAX);
-    assert_eq!(budget.record(PcmIoError::Again), Err(TransientKind::Again));
+    assert_eq!(budget.record(PcmIoError::Again), Err(PcmIoError::Again));
 }

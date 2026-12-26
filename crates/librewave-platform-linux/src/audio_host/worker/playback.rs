@@ -7,8 +7,8 @@ use super::super::pcm::{
     PACKED_S24_SAMPLE_BYTES, PcmDirection, WAVE3_PCM_RATE_HZ, WAVE3_PLAYBACK_CHANNELS,
 };
 use super::{
-    PcmIoError, PcmStatusError, PcmWait, PlaybackPcm, TransientBudget, TransientKind,
-    WorkerIoPolicy, WorkerPhase, WorkerResumeError, WorkerSignals, WorkerStartError,
+    PcmIoError, PcmStatusError, PcmWait, PlaybackPcm, TransientBudget, WorkerIoPolicy,
+    WorkerJoinError, WorkerPhase, WorkerResumeError, WorkerSignals, WorkerStartError,
     validate_playback_status, verify_worker_resume,
 };
 use std::sync::Arc;
@@ -106,7 +106,9 @@ impl ParkedPlaybackWorker {
                 return PlaybackWorkerTerminal::Stopped;
             }
             match self.egress.worker_state() {
-                BridgeState::Primed if !self.park_until_active() => {
+                BridgeState::Primed
+                    if !self.submitter.signals.park_until_active(|| self.egress.worker_state()) =>
+                {
                     return PlaybackWorkerTerminal::Stopped;
                 }
                 BridgeState::PrimingCheck => {
@@ -163,7 +165,7 @@ impl ParkedPlaybackWorker {
         &mut self,
     ) -> Result<super::status::ValidatedPlaybackStatus, PlaybackWorkerTerminal> {
         let deadline = Instant::now()
-            + Duration::from_millis(u64::from(self.submitter.policy.wait_timeout_millis()));
+            + Duration::from_millis(u64::from(self.submitter.policy.wait_timeout_millis));
         loop {
             if self.submitter.stopped() {
                 return Err(PlaybackWorkerTerminal::Stopped);
@@ -196,22 +198,6 @@ impl ParkedPlaybackWorker {
                 ));
             }
             thread::park_timeout(Duration::from_millis(1));
-        }
-    }
-
-    fn park_until_active(&self) -> bool {
-        self.submitter.signals.begin_primed_park();
-        loop {
-            if self.submitter.stopped() {
-                return false;
-            }
-            if self.submitter.signals.take_resume_request()
-                && self.egress.worker_state() == BridgeState::Active
-            {
-                self.submitter.signals.set_phase(WorkerPhase::Running);
-                return true;
-            }
-            thread::park();
         }
     }
 }
@@ -262,10 +248,10 @@ impl PlaybackWorker {
 
     pub(in crate::audio_host) fn park_and_join(
         self,
-    ) -> Result<PlaybackWorkerShutdown, PlaybackWorkerJoinError> {
+    ) -> Result<PlaybackWorkerShutdown, WorkerJoinError> {
         self.request_stop();
         let PlaybackThreadExit { egress, mut submitter, terminal } =
-            self.join.join().map_err(|_| PlaybackWorkerJoinError::Panicked)?;
+            self.join.join().map_err(|_| WorkerJoinError::Panicked)?;
         let drop_stream_result = submitter.drop_stream();
         drop(submitter);
         Ok(PlaybackWorkerShutdown { terminal, drop_stream_result, egress })
@@ -276,11 +262,6 @@ pub(in crate::audio_host) struct PlaybackWorkerShutdown {
     pub terminal: PlaybackWorkerTerminal,
     pub drop_stream_result: Result<(), PcmIoError>,
     pub egress: PlaybackEgress,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::audio_host) enum PlaybackWorkerJoinError {
-    Panicked,
 }
 
 struct PlaybackThreadExit {
@@ -308,7 +289,7 @@ impl PlaybackSubmitter {
             policy,
             signals: Arc::new(WorkerSignals::new(attempt_epoch)),
             pcm_started: false,
-            write_retry: TransientBudget::new(policy.transient_retry_limit()),
+            write_retry: TransientBudget::new(policy.transient_retry_limit),
         }
     }
 
@@ -321,7 +302,7 @@ impl PlaybackSubmitter {
             if self.stopped() {
                 return Err(PlaybackWriteError::Stopped { accepted_frames });
             }
-            match self.pcm.wait(self.policy.wait_timeout_millis()) {
+            match self.pcm.wait(self.policy.wait_timeout_millis) {
                 Ok(PcmWait::TimedOut) => {}
                 Ok(PcmWait::Ready) => return Ok(()),
                 Err(error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
@@ -333,42 +314,29 @@ impl PlaybackSubmitter {
     }
 
     fn status(&mut self) -> Result<super::PcmStatusSnapshot, PlaybackWriteError> {
-        let mut retry = TransientBudget::new(self.policy.transient_retry_limit());
-        loop {
-            if self.stopped() {
-                return Err(PlaybackWriteError::Stopped { accepted_frames: 0 });
-            }
-            match self.pcm.status() {
-                Ok(snapshot) => return Ok(snapshot),
-                Err(error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
-                    record_playback_retry(&mut retry, error, 0)?;
-                    match self.pcm.wait(self.policy.wait_timeout_millis()) {
-                        Ok(PcmWait::Ready | PcmWait::TimedOut) => {}
-                        Err(wait_error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
-                            record_playback_retry(&mut retry, wait_error, 0)?;
-                        }
-                        Err(wait_error) => return Err(playback_error(wait_error, 0)),
-                    }
-                }
-                Err(error) => return Err(playback_error(error, 0)),
-            }
-        }
+        self.retry_pcm(|pcm| pcm.status())
     }
 
     fn start_pcm(&mut self) -> Result<(), PlaybackWriteError> {
-        let mut retry = TransientBudget::new(self.policy.transient_retry_limit());
+        self.retry_pcm(|pcm| pcm.start_pcm())?;
+        self.pcm_started = true;
+        Ok(())
+    }
+
+    fn retry_pcm<T>(
+        &mut self,
+        mut operation: impl FnMut(&mut dyn PlaybackPcm) -> Result<T, PcmIoError>,
+    ) -> Result<T, PlaybackWriteError> {
+        let mut retry = TransientBudget::new(self.policy.transient_retry_limit);
         loop {
             if self.stopped() {
                 return Err(PlaybackWriteError::Stopped { accepted_frames: 0 });
             }
-            match self.pcm.start_pcm() {
-                Ok(()) => {
-                    self.pcm_started = true;
-                    return Ok(());
-                }
+            match operation(self.pcm.as_mut()) {
+                Ok(value) => return Ok(value),
                 Err(error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
                     record_playback_retry(&mut retry, error, 0)?;
-                    match self.pcm.wait(self.policy.wait_timeout_millis()) {
+                    match self.pcm.wait(self.policy.wait_timeout_millis) {
                         Ok(PcmWait::Ready | PcmWait::TimedOut) => {}
                         Err(wait_error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
                             record_playback_retry(&mut retry, wait_error, 0)?;
@@ -392,9 +360,7 @@ impl PlaybackPeriodSubmitter for PlaybackSubmitter {
         complete_frame_count: usize,
         bytes: &[u8],
     ) -> Result<PlaybackSubmissionProgress, PlaybackWriteError> {
-        let frame_bytes = WAVE3_PLAYBACK_CHANNELS
-            .checked_mul(PACKED_S24_SAMPLE_BYTES)
-            .ok_or(PlaybackWriteError::InvalidProgress { accepted_frames: 0 })?;
+        let frame_bytes = WAVE3_PLAYBACK_CHANNELS * PACKED_S24_SAMPLE_BYTES;
         let expected_bytes = complete_frame_count
             .checked_mul(frame_bytes)
             .ok_or(PlaybackWriteError::InvalidProgress { accepted_frames: 0 })?;
@@ -411,9 +377,7 @@ impl PlaybackPeriodSubmitter for PlaybackSubmitter {
             if self.stopped() {
                 return Err(PlaybackWriteError::Stopped { accepted_frames });
             }
-            let byte_offset = accepted_frames
-                .checked_mul(frame_bytes)
-                .ok_or(PlaybackWriteError::InvalidProgress { accepted_frames })?;
+            let byte_offset = accepted_frames * frame_bytes;
             match self.pcm.write_frames(&bytes[byte_offset..]) {
                 Ok(0) => return Err(PlaybackWriteError::InvalidProgress { accepted_frames }),
                 Ok(frames) if frames <= complete_frame_count - accepted_frames => {
@@ -436,13 +400,7 @@ fn record_playback_retry(
     error: PcmIoError,
     accepted_frames: usize,
 ) -> Result<(), PlaybackWriteError> {
-    match retry.record(error) {
-        Ok(()) => Ok(()),
-        Err(TransientKind::Again) => Err(PlaybackWriteError::AgainRetryLimit { accepted_frames }),
-        Err(TransientKind::Interrupted) => {
-            Err(PlaybackWriteError::InterruptedRetryLimit { accepted_frames })
-        }
-    }
+    retry.record(error).map_err(|error| playback_error(error, accepted_frames))
 }
 
 fn playback_error(error: PcmIoError, accepted_frames: usize) -> PlaybackWriteError {
