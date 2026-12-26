@@ -1051,6 +1051,52 @@ fn lifecycle_options_are_command_specific() {
 }
 
 #[test]
+fn missing_setup_values_cannot_consume_the_preview_flag() {
+    for option in [
+        "--target",
+        "--source-root",
+        "--daemon-path",
+        "--gui-path",
+        "--suspend-config",
+        "--profile",
+        "--device-access",
+    ] {
+        for args in
+            [[option, "--plan", "--yes"], ["--yes", option, "--plan"], [option, "--yes", "--plan"]]
+        {
+            let Err(error) = Options::parse(&args.map(str::to_owned), CommandKind::Setup) else {
+                panic!("accepted {args:?}")
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), format!("{option} requires a value"));
+        }
+    }
+    for target in ["", "-h", "a/b", "x86_64 linux"] {
+        assert!(
+            Options::parse(&["--plan", "--target", target].map(str::to_owned), CommandKind::Setup)
+                .is_err()
+        );
+    }
+    let parsed = Options::parse(
+        &[
+            "--plan",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--autostart",
+            "--desktop",
+            "--no-autostart",
+        ]
+        .map(str::to_owned),
+        CommandKind::Setup,
+    )
+    .unwrap();
+    assert!(parsed.setup_mode == super::SetupMode::Plan);
+    assert_eq!(parsed.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+    assert_eq!(parsed.login_startup, Some(false));
+    assert!(parsed.desktop.is_some());
+}
+
+#[test]
 fn lifecycle_help_is_available_and_command_specific() {
     let cases = [
         ("setup", "--source-root", "--purge"),

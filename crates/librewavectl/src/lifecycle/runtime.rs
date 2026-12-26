@@ -738,9 +738,15 @@ fn read_record(paths: &InstallPaths, manifest: &Manifest) -> io::Result<Option<R
 }
 fn validate_suspended(paths: &InstallPaths, path: &Path) -> io::Result<()> {
     validate_parent_chain(path, paths)?;
-    if path.parent() != paths.wireplumber().parent()
+    validate_fragment_path(paths, path)
+}
+
+pub(super) fn validate_fragment_path(paths: &InstallPaths, path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || path.parent() != paths.wireplumber().parent()
         || path == paths.wireplumber()
         || path.extension().and_then(|value| value.to_str()) != Some("conf")
+        || !path.as_os_str().as_encoded_bytes().ends_with(b".conf")
     {
         return Err(invalid(
             "select one absolute .conf file in the user WirePlumber fragment directory, excluding the LibreWave policy",

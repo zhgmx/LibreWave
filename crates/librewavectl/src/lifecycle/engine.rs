@@ -9,14 +9,15 @@ use super::model::{
 };
 use super::system::{ProcessInspector, UdevSystem, UnitInspector};
 use super::validation::{validate_manifest, validate_purge_path};
-use librewave_platform_linux::audio_policy::{UDEV_POLICY_FILE_NAME, Wave3AudioPolicy};
+use librewave_platform_linux::audio_policy::{
+    UDEV_POLICY_FILE_NAME, WIREPLUMBER_POLICY_FILE_NAME, Wave3AudioPolicy,
+};
 use librewave_platform_linux::usb_access::AccessState;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub(super) const UNIT_FILE_NAME: &str = "librewaved.service";
-const WIREPLUMBER_FILE_NAME: &str = "80-librewave-wave3.conf";
 
 #[derive(Clone, Debug)]
 pub struct InstallPaths {
@@ -62,7 +63,7 @@ impl InstallPaths {
     }
 
     pub(super) fn wireplumber(&self) -> PathBuf {
-        self.config_root.join("wireplumber/wireplumber.conf.d").join(WIREPLUMBER_FILE_NAME)
+        self.config_root.join("wireplumber/wireplumber.conf.d").join(WIREPLUMBER_POLICY_FILE_NAME)
     }
 
     pub(super) fn profiles(&self) -> PathBuf {
