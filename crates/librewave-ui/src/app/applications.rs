@@ -1054,14 +1054,34 @@ mod tests {
     use crate::app::tests::shell_with;
 
     #[cfg(feature = "gpui-tests")]
-    #[gpui::test]
-    fn tab_wrap_reaches_both_ends_of_a_software_channel(cx: &mut gpui::TestAppContext) {
+    fn with_music() -> Snapshot {
         let mut snapshot = Snapshot::empty();
         snapshot.mixer.profile = snapshot
             .mixer
             .profile
             .with_input(InputName::try_new("Music").expect("name"))
             .expect("input");
+        snapshot
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    fn assign_player(view: &Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+        view.update(cx, |view, cx| {
+            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
+            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
+            mixer.profile = mixer
+                .profile
+                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
+                .expect("assignment");
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn tab_wrap_reaches_both_ends_of_a_software_channel(cx: &mut gpui::TestAppContext) {
+        let snapshot = with_music();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         let edit = cx.debug_bounds("edit-input-3").expect("edit");
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
@@ -1115,16 +1135,7 @@ mod tests {
         let edit = cx.debug_bounds("edit-input-2").expect("edit");
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
         cx.simulate_keystrokes("down");
-        view.update(cx, |view, cx| {
-            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
-            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
-            mixer.profile = mixer
-                .profile
-                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
-                .expect("external assignment");
-            cx.notify();
-        });
-        cx.run_until_parked();
+        assign_player(&view, cx);
         assert!(cx.debug_bounds("app-assigned-0").is_some());
         cx.simulate_keystrokes("enter escape");
         view.read_with(cx, |view, _| {
@@ -1167,16 +1178,7 @@ mod tests {
         let hint = shortcuts(cx);
         assert!(hint.contains("Navigate"));
         assert!(hint.contains("Enter  Activate"));
-        view.update(cx, |view, cx| {
-            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
-            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
-            mixer.profile = mixer
-                .profile
-                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
-                .expect("assignment");
-            cx.notify();
-        });
-        cx.run_until_parked();
+        assign_player(&view, cx);
         let hint = shortcuts(cx);
         assert!(!hint.contains("Enter"));
         assert!(hint.contains("Search"));
@@ -1272,12 +1274,7 @@ mod tests {
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn channel_panel_discards_drafts_and_reopens_from_saved_state(cx: &mut gpui::TestAppContext) {
-        let mut snapshot = Snapshot::empty();
-        snapshot.mixer.profile = snapshot
-            .mixer
-            .profile
-            .with_input(InputName::try_new("Music").expect("valid name"))
-            .expect("available input");
+        let snapshot = with_music();
         let source = snapshot.mixer.profile.sources.last().expect("added input").controls.source();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         for _ in 0..3 {
@@ -1366,13 +1363,8 @@ mod tests {
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn the_pop_up_closes_when_its_input_is_removed_elsewhere(cx: &mut gpui::TestAppContext) {
-        let mut snapshot = Snapshot::empty();
-        let without = snapshot.clone();
-        snapshot.mixer.profile = snapshot
-            .mixer
-            .profile
-            .with_input(InputName::try_new("Music").expect("valid name"))
-            .expect("available input");
+        let without = Snapshot::empty();
+        let snapshot = with_music();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         let music = cx.debug_bounds("edit-input-3").expect("music edit button");
         cx.simulate_click(music.center(), gpui::Modifiers::none());
@@ -1413,7 +1405,8 @@ mod tests {
                 Some(vec![std::path::PathBuf::from(path)])
             });
             cx.run_until_parked();
-            view.read_with(cx, |view, _| {
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.channel.as_ref().expect("menu").search.read(cx).value(), text);
                 assert_eq!(view.picked_rule, Some((text.to_owned(), kind)), "{path}");
             });
         }
@@ -1421,7 +1414,8 @@ mod tests {
         cx.simulate_click(choose.center(), gpui::Modifiers::none());
         cx.simulate_path_prompt_response(|_| None);
         cx.run_until_parked();
-        view.read_with(cx, |view, _| {
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.channel.as_ref().expect("menu").search.read(cx).value(), "player");
             assert_eq!(view.picked_rule, Some(("player".to_owned(), RuleKind::Executable)));
             assert!(view.action_error.is_none());
         });
@@ -1490,12 +1484,7 @@ mod tests {
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn removing_an_input_closes_the_menu_and_asks_first(cx: &mut gpui::TestAppContext) {
-        let mut snapshot = Snapshot::empty();
-        snapshot.mixer.profile = snapshot
-            .mixer
-            .profile
-            .with_input(InputName::try_new("Music").expect("valid name"))
-            .expect("available input");
+        let snapshot = with_music();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         let system = cx.debug_bounds("edit-input-2").expect("system edit button");
         cx.simulate_click(system.center(), gpui::Modifiers::none());
@@ -1543,6 +1532,13 @@ mod tests {
         assert_eq!(shell.rule_kind(" player "), RuleKind::Executable);
         assert_eq!(shell.rule_kind("com.example.Unknown"), RuleKind::Desktop);
         assert_eq!(shell.rule_kind("unknown-tool"), RuleKind::Executable);
+        let Installed::Ready(installed) = &mut shell.installed_applications else {
+            panic!("installed fixture")
+        };
+        installed[0].id = "Player".to_owned();
+        installed[0].executable = Some("player.bin".to_owned());
+        assert_eq!(shell.rule_kind("Player"), RuleKind::Desktop);
+        assert_eq!(shell.rule_kind("player.bin"), RuleKind::Executable);
         shell.picked_rule = Some(("tool.bin".to_owned(), RuleKind::Executable));
         assert_eq!(shell.rule_kind("tool.bin"), RuleKind::Executable);
         assert_eq!(shell.rule_kind("tool.bin2"), RuleKind::Desktop);
