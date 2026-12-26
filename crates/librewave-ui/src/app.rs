@@ -1981,7 +1981,11 @@ mod tests {
             }
             let bounds = cx.debug_bounds(control).expect(control);
             cx.simulate_click(bounds.center(), gpui::Modifiers::none());
-            assert!(cx.debug_bounds("action-error").is_some(), "{control}");
+            let feedback = cx.debug_bounds("action-error").expect("feedback");
+            assert!(feedback.top() >= px(TITLEBAR), "{control}");
+            if let Some(menu) = cx.debug_bounds("channel-menu") {
+                assert!(feedback.bottom() <= menu.top(), "{feedback:?} is behind {menu:?}");
+            }
             view.update(cx, |view, cx| {
                 assert!(view.pending && view.lifecycle_pending.is_none());
                 assert_eq!(view.request_epoch, 0);
@@ -1997,6 +2001,38 @@ mod tests {
         let mute = cx.debug_bounds(toggle).expect("available mute");
         cx.simulate_click(mute.center(), gpui::Modifiers::none());
         view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 1));
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn a_refused_mute_stays_visible_when_the_page_is_scrolled(cx: &mut gpui::TestAppContext) {
+        for (width, previous) in [(850., true), (850., false), (920., true)] {
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut shell = shell_with(Snapshot::empty());
+                shell.pending = true;
+                shell.action_error = previous.then(|| "Previous error".into());
+                shell
+            });
+            cx.simulate_resize(gpui::size(px(width), px(650.)));
+            let initial = cx.debug_bounds("mixer").expect("mixer");
+            wheel(cx, gpui::point(px(width - 10.), px(350.)), 0., -2000.);
+            assert!(cx.debug_bounds("mixer").expect("mixer").top() < initial.top());
+            let mute = cx.debug_bounds("output-stream-mute").expect("mute");
+            assert!(mute.top() >= px(TITLEBAR) && mute.bottom() <= px(650.));
+            cx.simulate_click(mute.center(), gpui::Modifiers::none());
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.request_epoch, 0);
+                assert!(view.action_error.as_deref().is_some_and(|s| s.contains("try again")));
+            });
+            let banner = cx.debug_bounds("action-error").expect("feedback");
+            assert!(
+                banner.top() >= px(TITLEBAR) && banner.bottom() <= px(650.),
+                "hidden feedback at {width}: {banner:?}"
+            );
+            let dismiss = cx.debug_bounds("dismiss-error").expect("dismiss");
+            cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+            assert!(cx.debug_bounds("action-error").is_none());
+        }
     }
 
     #[cfg(feature = "gpui-tests")]
