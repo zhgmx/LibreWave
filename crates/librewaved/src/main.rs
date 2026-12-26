@@ -1,5 +1,5 @@
 fn main() {
-    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match arguments.as_slice() {
         [] => librewaved::run(librewaved::socket_path()),
         [argument] if argument == "--check-config" => {
