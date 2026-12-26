@@ -140,7 +140,7 @@ pub(super) fn run(arguments: &[String], output: &mut impl Write) -> io::Result<i
     {
         writeln!(
             output,
-            "Usage: librewavectl start [--suspend-config <PATH>]\n       librewavectl stop\n\nStarting a new session requires a current installation, exact USB access, PipeWire, and WirePlumber. An existing session can wait for the Wave:3 to reconnect.\nThe selected user fragment is backed up and restored on stop or failure.\nService enablement and hardware controls are not changed."
+            "Usage: librewavectl start [--suspend-config <PATH>]\n       librewavectl stop\n\nStarting a new session requires a current installation, exact USB access, PipeWire, and WirePlumber. An existing session can wait for the Wave:3 to reconnect.\nThe selected user fragment is backed up and restored on stop or failure.\nStarting audio can restore saved hardware levels after a reboot or reconnect. Service enablement stays unchanged."
         )?;
         return Ok(0);
     }
