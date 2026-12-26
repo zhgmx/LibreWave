@@ -269,6 +269,7 @@ impl Shell {
     ) -> Div {
         let id = source.controls.source();
         card()
+            .debug_selector(move || format!("input-strip-{id}"))
             .drag_over::<ChannelDrag>(|style, _, _, _| style.bg(rgb(RAISED)))
             .on_drop(cx.listener(move |this, drag: &ChannelDrag, _, cx| {
                 this.move_channel(drag.source, position, cx);
@@ -1239,6 +1240,38 @@ mod tests {
             assert!(FaderGain::from_decibels(f32::from(level)).is_ok());
         }
         assert!(mixer_min_width() > 2. * STRIP_WIDTH);
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn both_strips_fit_with_usable_faders_at_minimum_widths(cx: &mut gpui::TestAppContext) {
+        use crate::app::stage::{INSET, STAGE_WIDTH};
+        let (_, cx) = cx.add_window_view(|_, _| crate::app::tests::shell_with(Snapshot::empty()));
+        for width in [850., STAGE_WIDTH + mixer_min_width() + 2. * INSET] {
+            cx.simulate_resize(gpui::size(px(width), px(650.)));
+            let mixer = cx.debug_bounds("mixer").expect("mixer");
+            let left = cx.debug_bounds("input-strip-1").expect("microphone");
+            let right = cx.debug_bounds("input-strip-2").expect("system");
+            assert!(left.left() >= mixer.left() && right.right() <= mixer.right());
+            assert!(right.left() - left.right() >= px(SPACE_MD));
+            for (strip, monitor, stream, mute) in [
+                (left, "fader-1-monitor", "fader-1-stream", "fader-1-stream-toggle"),
+                (right, "fader-2-monitor", "fader-2-stream", "fader-2-stream-toggle"),
+            ] {
+                assert_eq!(strip.size.width, px(STRIP_WIDTH));
+                let monitor = cx.debug_bounds(monitor).expect("monitor");
+                let stream = cx.debug_bounds(stream).expect("stream");
+                let mute = cx.debug_bounds(mute).expect("mute");
+                assert!(monitor.right() < stream.left());
+                for fader in [monitor, stream] {
+                    assert_eq!(fader.size.width, px(FADER_WIDTH));
+                    assert!(fader.size.height >= px(FADER_MIN));
+                    assert!(fader.left() >= strip.left() && fader.right() <= strip.right());
+                    assert!(fader.top() >= strip.top() && fader.bottom() < mute.top());
+                }
+                assert!(mute.bottom() <= strip.bottom());
+            }
+        }
     }
 }
 
