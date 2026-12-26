@@ -177,9 +177,6 @@ impl AudioLifecycle {
         if !self.cleanup_complete {
             return Err(LifecycleError::AlreadyActive);
         }
-        if matches!(self.state, LifecycleState::Ready) {
-            return Err(LifecycleError::AlreadyActive);
-        }
         let Some(candidate) = candidate else {
             self.state = LifecycleState::Degraded(DegradedState::NoAdmittedDevice);
             return Err(LifecycleError::Unavailable(DegradedState::NoAdmittedDevice));
@@ -228,25 +225,27 @@ impl AudioLifecycle {
     /// Returns [`LifecycleError::Cleanup`] when the host cannot remove the
     /// current graph objects.
     pub fn teardown<H: AudioHost>(&mut self, host: &mut H) -> Result<(), LifecycleError<H::Error>> {
-        if self.cleanup_complete {
-            self.state = LifecycleState::Idle;
-            return Ok(());
-        }
-        match host.teardown() {
-            Ok(()) => {
-                self.cleanup_complete = true;
-                self.state = LifecycleState::Idle;
-                Ok(())
-            }
-            Err(source) => {
+        self.cleanup(host, LifecycleState::Idle).map_err(|teardown| LifecycleError::Cleanup {
+            after: DegradedState::TeardownFailed,
+            primary: CleanupPrimary::StateOnly { state: DegradedState::TeardownFailed },
+            teardown,
+        })
+    }
+
+    fn cleanup<H: AudioHost>(
+        &mut self,
+        host: &mut H,
+        next: LifecycleState,
+    ) -> Result<(), H::Error> {
+        if !self.cleanup_complete {
+            if let Err(error) = host.teardown() {
                 self.state = LifecycleState::Degraded(DegradedState::TeardownFailed);
-                Err(LifecycleError::Cleanup {
-                    after: DegradedState::TeardownFailed,
-                    primary: CleanupPrimary::StateOnly { state: DegradedState::TeardownFailed },
-                    teardown: source,
-                })
+                return Err(error);
             }
+            self.cleanup_complete = true;
         }
+        self.state = next;
+        Ok(())
     }
 
     /// # Errors
@@ -257,9 +256,7 @@ impl AudioLifecycle {
         candidate: Option<&UsbDeviceCandidate>,
         admission: &mut dyn FnMut(&UsbDeviceCandidate) -> Result<(), H::Error>,
     ) -> Result<(), LifecycleError<H::Error>> {
-        if !self.cleanup_complete {
-            self.teardown(host)?;
-        }
+        self.teardown(host)?;
         self.state = LifecycleState::Degraded(DegradedState::HostRestarted);
         self.start(host, candidate, admission)
     }
@@ -271,9 +268,7 @@ impl AudioLifecycle {
         &mut self,
         host: &mut H,
     ) -> Result<(), LifecycleError<H::Error>> {
-        if !self.cleanup_complete {
-            self.teardown(host)?;
-        }
+        self.teardown(host)?;
         self.state = LifecycleState::Degraded(DegradedState::DeviceDisconnected);
         Ok(())
     }
@@ -300,24 +295,13 @@ impl AudioLifecycle {
         state: DegradedState,
         source: H::Error,
     ) -> Result<(), LifecycleError<H::Error>> {
-        self.state = LifecycleState::Degraded(state);
-        match self.teardown(host) {
-            Ok(()) => {
-                self.state = LifecycleState::Degraded(state);
-                Err(LifecycleError::Host { state, source })
-            }
-            Err(LifecycleError::Cleanup { teardown, .. }) => Err(LifecycleError::Cleanup {
+        match self.cleanup(host, LifecycleState::Degraded(state)) {
+            Ok(()) => Err(LifecycleError::Host { state, source }),
+            Err(teardown) => Err(LifecycleError::Cleanup {
                 after: state,
                 primary: CleanupPrimary::HostStep { state, source },
                 teardown,
             }),
-            Err(
-                LifecycleError::AlreadyActive
-                | LifecycleError::Host { .. }
-                | LifecycleError::Unavailable(_),
-            ) => {
-                unreachable!("teardown only returns cleanup failures")
-            }
         }
     }
 
@@ -326,24 +310,13 @@ impl AudioLifecycle {
         host: &mut H,
         state: DegradedState,
     ) -> Result<(), LifecycleError<H::Error>> {
-        self.state = LifecycleState::Degraded(state);
-        match self.teardown(host) {
-            Ok(()) => {
-                self.state = LifecycleState::Degraded(state);
-                Err(LifecycleError::Unavailable(state))
-            }
-            Err(LifecycleError::Cleanup { teardown, .. }) => Err(LifecycleError::Cleanup {
+        match self.cleanup(host, LifecycleState::Degraded(state)) {
+            Ok(()) => Err(LifecycleError::Unavailable(state)),
+            Err(teardown) => Err(LifecycleError::Cleanup {
                 after: state,
                 primary: CleanupPrimary::StateOnly { state },
                 teardown,
             }),
-            Err(
-                LifecycleError::AlreadyActive
-                | LifecycleError::Host { .. }
-                | LifecycleError::Unavailable(_),
-            ) => {
-                unreachable!("teardown only returns cleanup failures")
-            }
         }
     }
 }
@@ -418,12 +391,8 @@ mod tests {
             _candidate: &UsbDeviceCandidate,
             _capture: &CaptureConsumption,
         ) -> Result<CaptureObservation, Self::Error> {
-            self.calls.push(Operation::ObserveCapture);
-            if self.fail_at == Some(Operation::ObserveCapture) {
-                Err(FakeError(Operation::ObserveCapture))
-            } else {
-                Ok(self.capture_observation)
-            }
+            self.call(Operation::ObserveCapture)?;
+            Ok(self.capture_observation)
         }
 
         fn prepare_playback(&mut self, _candidate: &UsbDeviceCandidate) -> Result<(), Self::Error> {
@@ -585,22 +554,9 @@ mod tests {
         lifecycle.start(&mut host, Some(&device), &mut |_| Ok(())).expect("startup succeeds");
         lifecycle.teardown(&mut host).expect("teardown succeeds");
         lifecycle.teardown(&mut host).expect("repeated teardown succeeds");
-        assert_eq!(
-            host.calls,
-            [
-                Operation::VerifyPhysicalNodesHidden,
-                Operation::StartCapture,
-                Operation::ObserveCapture,
-                Operation::PreparePlayback,
-                Operation::PublishEndpoints,
-                Operation::RestoreRouting,
-                Operation::Teardown,
-            ]
-        );
-        assert_eq!(
-            host.calls.iter().filter(|&&operation| operation == Operation::Teardown).count(),
-            1
-        );
+        let mut expected = STARTUP_OPERATIONS.to_vec();
+        expected.push(Operation::Teardown);
+        assert_eq!(host.calls, expected);
 
         host.calls.clear();
         lifecycle
@@ -650,6 +606,10 @@ mod tests {
         assert_eq!(lifecycle.state(), LifecycleState::Degraded(DegradedState::TeardownFailed));
         host.fail_at = None;
         host.fail_cleanup = false;
+        assert_eq!(
+            lifecycle.start(&mut host, Some(&candidate()), &mut |_| Ok(())),
+            Err(LifecycleError::AlreadyActive)
+        );
         lifecycle.teardown(&mut host).expect("cleanup retry succeeds");
         assert_eq!(lifecycle.state(), LifecycleState::Idle);
     }

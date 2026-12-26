@@ -9,12 +9,8 @@ use std::time::{Duration, Instant};
 
 const SYSTEM: &str = "librewave.system";
 const MICROPHONE: &str = "librewave.microphone";
-const KEYS: [&str; 4] = [
-    "default.configured.audio.sink",
-    "default.configured.audio.source",
-    "default.audio.sink",
-    "default.audio.source",
-];
+const CONFIGURED_SINK: &str = "default.configured.audio.sink";
+const CONFIGURED_SOURCE: &str = "default.configured.audio.source";
 
 pub trait DesktopDefaultStore {
     /// # Errors
@@ -40,42 +36,20 @@ impl DesktopDefaultStore for PipeWireDesktopDefaults {
     }
     fn select(&mut self) -> io::Result<DesktopDefaults> {
         let client = MetadataClient::connect()?;
-        client.set(0, Some(SYSTEM));
-        client.set(1, Some(MICROPHONE));
+        client.set(CONFIGURED_SINK, Some(SYSTEM));
+        client.set(CONFIGURED_SOURCE, Some(MICROPHONE));
         client.wait_configured(Some(SYSTEM), Some(MICROPHONE), "selection")
     }
     fn recover(&mut self) -> io::Result<DesktopDefaults> {
         let client = MetadataClient::connect()?;
         let current = client.read()?;
-        let expected = recovery(&current);
-        if current.configured_sink != expected.configured_sink {
-            client.set(0, expected.configured_sink.as_deref());
-        }
-        if current.configured_source != expected.configured_source {
-            client.set(1, expected.configured_source.as_deref());
-        }
-        client.wait_configured(
-            expected.configured_sink.as_deref(),
-            expected.configured_source.as_deref(),
-            "recovery",
-        )
+        client.apply_changes(&current, &recovery(&current), "recovery")
     }
     fn restore(&mut self, saved: &DesktopDefaults) -> io::Result<DesktopDefaults> {
         validate_defaults(saved)?;
         let client = MetadataClient::connect()?;
         let current = client.read()?;
-        let expected = restoration(&current, saved);
-        if current.configured_sink != expected.configured_sink {
-            client.set(0, expected.configured_sink.as_deref());
-        }
-        if current.configured_source != expected.configured_source {
-            client.set(1, expected.configured_source.as_deref());
-        }
-        client.wait_configured(
-            expected.configured_sink.as_deref(),
-            expected.configured_source.as_deref(),
-            "restoration",
-        )
+        client.apply_changes(&current, &restoration(&current, saved), "restoration")
     }
 }
 
@@ -237,6 +211,25 @@ impl MetadataClient {
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
         }
     }
+    fn apply_changes(
+        &self,
+        current: &DesktopDefaults,
+        expected: &DesktopDefaults,
+        action: &str,
+    ) -> io::Result<DesktopDefaults> {
+        if current.configured_sink != expected.configured_sink {
+            self.set(CONFIGURED_SINK, expected.configured_sink.as_deref());
+        }
+        if current.configured_source != expected.configured_source {
+            self.set(CONFIGURED_SOURCE, expected.configured_source.as_deref());
+        }
+        self.wait_configured(
+            expected.configured_sink.as_deref(),
+            expected.configured_source.as_deref(),
+            action,
+        )
+    }
+
     fn wait_configured(
         &self,
         sink: Option<&str>,
@@ -261,11 +254,11 @@ impl MetadataClient {
             self.loop_.loop_().iterate(Timeout::Finite(Duration::from_millis(5)));
         }
     }
-    fn set(&self, index: usize, name: Option<&str>) {
+    fn set(&self, key: &str, name: Option<&str>) {
         let value = name.map(|name| serde_json::json!({"name":name}).to_string());
         self.metadata.set_property(
             0,
-            KEYS[index],
+            key,
             value.as_ref().map(|_| "Spa:String:JSON"),
             value.as_deref(),
         );
@@ -282,8 +275,8 @@ fn update(
         return Ok(());
     };
     let slot = match key {
-        "default.configured.audio.sink" => &mut defaults.configured_sink,
-        "default.configured.audio.source" => &mut defaults.configured_source,
+        CONFIGURED_SINK => &mut defaults.configured_sink,
+        CONFIGURED_SOURCE => &mut defaults.configured_source,
         "default.audio.sink" => &mut defaults.effective_sink,
         "default.audio.source" => &mut defaults.effective_source,
         _ => return Ok(()),
@@ -370,8 +363,8 @@ pub(crate) mod tests {
 
     pub(crate) fn check_retired_defaults(stop_policy: impl FnOnce()) {
         let client = MetadataClient::connect().expect("bind private policy");
-        client.set(0, Some(SYSTEM));
-        client.set(1, Some(MICROPHONE));
+        client.set(CONFIGURED_SINK, Some(SYSTEM));
+        client.set(CONFIGURED_SOURCE, Some(MICROPHONE));
         client
             .wait_configured(Some(SYSTEM), Some(MICROPHONE), "selection")
             .expect("private policy selected both endpoints");
@@ -424,12 +417,31 @@ pub(crate) mod tests {
     #[test]
     fn metadata_removal_and_malformed_values_are_explicit() {
         let mut defaults = DesktopDefaults::default();
-        update(&mut defaults, Some(KEYS[0]), Some(r#"{"name":"wave3-sink"}"#))
-            .expect("valid metadata");
+        update(
+            &mut defaults,
+            Some("default.configured.audio.sink"),
+            Some(r#"{"name":"wave3-sink"}"#),
+        )
+        .expect("valid metadata");
         assert_eq!(defaults.configured_sink.as_deref(), Some("wave3-sink"));
-        update(&mut defaults, Some(KEYS[0]), None).expect("removed metadata");
+        for (key, name) in [
+            ("default.configured.audio.source", "source"),
+            ("default.audio.sink", "live-sink"),
+            ("default.audio.source", "live-source"),
+        ] {
+            let value = serde_json::json!({"name":name}).to_string();
+            update(&mut defaults, Some(key), Some(&value)).expect("valid metadata");
+        }
+        assert_eq!(defaults.configured_source.as_deref(), Some("source"));
+        assert_eq!(defaults.effective_sink.as_deref(), Some("live-sink"));
+        assert_eq!(defaults.effective_source.as_deref(), Some("live-source"));
+        update(&mut defaults, Some("default.configured.audio.sink"), None)
+            .expect("removed metadata");
         assert_eq!(defaults.configured_sink, None);
-        assert!(update(&mut defaults, Some(KEYS[0]), Some(r#"{"name":4}"#)).is_err());
+        assert!(
+            update(&mut defaults, Some("default.configured.audio.sink"), Some(r#"{"name":4}"#))
+                .is_err()
+        );
         assert!(
             validate_defaults(&DesktopDefaults {
                 configured_sink: Some("unsafe\0name".to_owned()),
