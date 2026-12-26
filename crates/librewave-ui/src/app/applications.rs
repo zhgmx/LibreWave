@@ -517,7 +517,7 @@ impl Shell {
             .child(self.custom_entry(channel, cx))
             .child(Self::application_list(rows, snapshot.mixer.generation(), channel, cx))
             .child(div().h(px(NOTE_HEIGHT)).flex().items_center().child(
-                self.routing_note().unwrap_or_else(|| {
+                self.routing_note(channel.source).unwrap_or_else(|| {
                     div().px(px(SPACE_LG)).child(PickerShortcuts {
                         search: channel.search.clone(),
                         name: channel.name.clone(),
@@ -975,12 +975,14 @@ impl Shell {
         }))
     }
 
-    fn routing_note(&self) -> Option<Div> {
+    fn routing_note(&self, channel: SourceId) -> Option<Div> {
         let text = match &self.applications {
             Some(ApplicationSnapshot::Ready { movement, route, unidentified_streams, .. }) => {
                 if *movement != ApplicationMovement::Allowed {
                     Some((WARNING, "WirePlumber does not allow streams to move.".to_owned()))
-                } else if let Some(route) = route {
+                } else if let Some(route) = route.as_ref().filter(|route| {
+                    !matches!(route, ApplicationRoute::Verified { source, .. } if *source != channel)
+                }) {
                     Some(match route {
                         ApplicationRoute::Pending { .. } => {
                             (MUTED, "Moving the application audio…".to_owned())
@@ -1016,6 +1018,7 @@ impl Shell {
         };
         text.map(|(color, text)| {
             div()
+                .debug_selector(|| "routing-note".to_owned())
                 .px(px(SPACE_LG))
                 .truncate()
                 .text_size(px(CAPTION))
@@ -1076,6 +1079,60 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    fn playing(application: ApplicationId, route: Option<ApplicationRoute>) -> ApplicationSnapshot {
+        ApplicationSnapshot::Ready {
+            generation: librewave_core::ApplicationGeneration {
+                daemon: [1; 16],
+                epoch: 2,
+                revision: 3,
+            },
+            applications: vec![librewave_core::Application {
+                id: application,
+                name: InputName::try_new("Test Player").expect("name"),
+                streams: 1,
+                move_blocked: false,
+                source: Some(librewave_core::SYSTEM_SOURCE_ID),
+            }],
+            movement: ApplicationMovement::Allowed,
+            route,
+            unidentified_streams: 0,
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn verified_audio_only_appears_in_its_destination_menu(cx: &mut gpui::TestAppContext) {
+        let application = ApplicationId::Executable(InputName::try_new("player").expect("binary"));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut snapshot = with_music();
+            snapshot.mixer.runtime = librewave_core::MixerRuntimeState::Active;
+            let mut shell = shell_with(snapshot);
+            shell.applications = Some(playing(
+                application,
+                Some(ApplicationRoute::Verified {
+                    application,
+                    source: librewave_core::SYSTEM_SOURCE_ID,
+                }),
+            ));
+            shell
+        });
+        for (source, visible) in
+            [(librewave_core::SYSTEM_SOURCE_ID, true), (SourceId::new(3), false)]
+        {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.open_channel(source, window, cx);
+                    cx.notify();
+                });
+            });
+            assert!(cx.debug_bounds("channel-menu").is_some());
+            assert_eq!(cx.debug_bounds("routing-note").is_some(), visible, "{source}");
+            cx.simulate_keystrokes("escape");
+            view.read_with(cx, |view, _| assert!(view.channel.is_none()));
+        }
     }
 
     #[cfg(feature = "gpui-tests")]
