@@ -662,6 +662,11 @@ impl<P: GraphProcessor> FilterHandle<P> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn callback_counter(&self) -> &AtomicU32 {
+        &self.callbacks.callbacks_in_flight
+    }
+
     pub(super) fn callbacks_in_flight(&self) -> u32 {
         self.callbacks.callbacks_in_flight.load(Ordering::SeqCst)
     }

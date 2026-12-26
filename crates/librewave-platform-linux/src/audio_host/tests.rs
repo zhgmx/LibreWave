@@ -13,16 +13,12 @@ fn card(number: u32, id: &str) -> AlsaCardInfo {
     AlsaCardInfo { number, id: Some(id.to_owned()), name: Some("Wave:3".to_owned()) }
 }
 
-fn candidate() -> UsbDeviceCandidate {
+pub(super) fn candidate() -> UsbDeviceCandidate {
     UsbDeviceCandidate {
         identity: DeviceIdentity::wave3(),
         topology: UsbTopology::new("1-8.3"),
         alsa_cards: vec![card(7, "Wave3")],
     }
-}
-
-fn pcm_config() -> Wave3PhysicalIoConfig {
-    Wave3PhysicalIoConfig::try_new(256, 1_024, 192, 768).expect("valid test PCM geometry")
 }
 
 #[test]
@@ -198,7 +194,8 @@ fn pipewire_scan_fails_closed_without_one_candidate_card() {
 
 #[test]
 fn pcm_config_sizes_independent_checked_period_buffers() {
-    let config = pcm_config();
+    let config =
+        Wave3PhysicalIoConfig::try_new(256, 1_024, 192, 768).expect("valid test PCM geometry");
     assert_eq!(config.capture_period_bytes(), Ok(768));
     assert_eq!(config.capture_buffer_bytes(), Ok(3_072));
     assert_eq!(config.playback_period_bytes(), Ok(1_152));
@@ -231,7 +228,6 @@ fn host_rejects_an_unknown_hidden_node_contract() {
     let mut host = LinuxAudioHost::with_facade(Box::new(FakePipeWire {
         calls: Arc::clone(&calls),
         connected: false,
-        fail_disconnect: false,
     }));
     assert_eq!(
         host.verify_physical_nodes_hidden(&candidate(), &[HiddenPhysicalNode::Capture]),
@@ -244,7 +240,6 @@ fn host_rejects_an_unknown_hidden_node_contract() {
 struct FakePipeWire {
     calls: Arc<Mutex<Vec<&'static str>>>,
     connected: bool,
-    fail_disconnect: bool,
 }
 
 impl PipeWireFacade for FakePipeWire {
@@ -260,7 +255,7 @@ impl PipeWireFacade for FakePipeWire {
     fn disconnect(&mut self) -> Result<(), LinuxAudioError> {
         self.calls.lock().expect("calls lock").push("pipewire-disconnect");
         self.connected = false;
-        if self.fail_disconnect { Err(LinuxAudioError::TeardownFailed) } else { Ok(()) }
+        Ok(())
     }
 
     fn owns_connection(&self) -> bool {
@@ -269,15 +264,14 @@ impl PipeWireFacade for FakePipeWire {
 }
 
 #[test]
-fn production_host_refuses_before_alsa_until_graph_composition_exists() {
+fn linux_audio_host_rejects_startup_before_opening_alsa() {
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let pipewire =
-        FakePipeWire { calls: Arc::clone(&calls), connected: false, fail_disconnect: false };
+    let pipewire = FakePipeWire { calls: Arc::clone(&calls), connected: false };
     let mut host = LinuxAudioHost::with_facade(Box::new(pipewire));
     let mut lifecycle = AudioLifecycle::new();
     let error = lifecycle
         .start(&mut host, Some(&candidate()), &mut |_| Ok(()))
-        .expect_err("Stage 2 is not ready");
+        .expect_err("LinuxAudioHost refuses to open ALSA");
     assert!(matches!(
         error,
         LifecycleError::Host {
@@ -297,7 +291,7 @@ fn production_host_refuses_before_alsa_until_graph_composition_exists() {
 }
 
 #[test]
-fn endpoint_publication_cannot_bypass_the_stage_two_boundary() {
+fn linux_audio_host_refuses_direct_endpoint_publication() {
     let mut host = LinuxAudioHost::default();
     let device = candidate();
     assert_eq!(
