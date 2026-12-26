@@ -21,11 +21,6 @@ use settings::SettingsPane;
 
 #[cfg(test)]
 use hardware::stepped;
-#[cfg(test)]
-use mixer::{
-    fader_fraction, route_key_command, route_position_command, route_step_command,
-    route_toggle_command,
-};
 
 use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, prelude::*, px, size};
 use librewave_core::{Command, Snapshot};
@@ -191,24 +186,6 @@ struct Shell {
 }
 
 impl Shell {
-    fn linked_command(&self, command: Command) -> Command {
-        if let Command::SetMixerRoute { expected_generation, source, target, route } = command
-            && self.linked_faders.contains(&source)
-            && self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.mixer.profile.source(source))
-                .is_some_and(|s| s.controls.route(target).fader() != route.fader())
-        {
-            return Command::SetMixerFaders {
-                expected_generation,
-                source,
-                monitor: route.fader(),
-                stream: route.fader(),
-            };
-        }
-        command
-    }
     fn with_socket(socket: std::path::PathBuf) -> Self {
         Self {
             snapshot: None,
@@ -343,7 +320,6 @@ impl Shell {
     }
 
     fn try_send(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
-        let command = self.linked_command(command);
         if self.refuse_while_pending(cx)
             || (self.settings_modal.is_some()
                 && matches!(
@@ -1179,105 +1155,6 @@ mod tests {
     }
 
     #[test]
-    fn software_route_commands_keep_source_target_and_other_route_values() {
-        let source = SYSTEM_SOURCE_ID;
-        let route = MixRoute::new(false, FaderGain::from_decibels(-3.5).expect("test level"));
-        let generation = MixerGeneration(9);
-        assert_eq!(
-            route_toggle_command(source, MixTarget::Monitor, route, generation),
-            Command::SetMixerRoute {
-                expected_generation: generation,
-                source,
-                target: MixTarget::Monitor,
-                route: MixRoute::new(true, route.fader()),
-            }
-        );
-        assert_eq!(
-            route_step_command(source, MixTarget::Stream, route, generation, 1),
-            Some(Command::SetMixerRoute {
-                expected_generation: generation,
-                source,
-                target: MixTarget::Stream,
-                route: MixRoute::new(false, FaderGain::from_decibels(-3.0).expect("next level")),
-            })
-        );
-        assert!(
-            route_step_command(
-                source,
-                MixTarget::Stream,
-                MixRoute::new(true, FaderGain::MAX),
-                generation,
-                1,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn fader_positions_round_trip_every_step_and_preserve_muted_route_identity() {
-        let source = SYSTEM_SOURCE_ID;
-        let generation = MixerGeneration(25);
-        for target in [MixTarget::Monitor, MixTarget::Stream] {
-            let old = MixRoute::new(false, FaderGain::MIN);
-            for steps in -120..=24 {
-                let fader = FaderGain::from_half_decibel_steps(steps).expect("valid step");
-                let command =
-                    route_position_command(source, target, old, generation, fader_fraction(fader));
-                if fader == old.fader() {
-                    assert!(command.is_none());
-                } else {
-                    assert_eq!(
-                        command,
-                        Some(Command::SetMixerRoute {
-                            expected_generation: generation,
-                            source,
-                            target,
-                            route: MixRoute::new(false, fader)
-                        })
-                    );
-                }
-            }
-            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-                assert!(route_position_command(source, target, old, generation, invalid).is_none());
-            }
-            assert_eq!(
-                route_position_command(source, target, old, generation, 2.),
-                Some(Command::SetMixerRoute {
-                    expected_generation: generation,
-                    source,
-                    target,
-                    route: MixRoute::new(false, FaderGain::MAX)
-                })
-            );
-            assert!(route_position_command(source, target, old, generation, -1.).is_none());
-        }
-    }
-
-    #[test]
-    fn keyboard_fader_changes_use_checked_levels_without_enabling_muted_audio() {
-        let source = SYSTEM_SOURCE_ID;
-        let generation = MixerGeneration(8);
-        let route = MixRoute::new(false, FaderGain::MIN);
-        for (key, steps) in [("up", -119), ("right", -119), ("end", 24), ("enter", 0)] {
-            assert_eq!(
-                route_key_command(source, MixTarget::Stream, route, generation, key),
-                Some(Command::SetMixerRoute {
-                    expected_generation: generation,
-                    source,
-                    target: MixTarget::Stream,
-                    route: MixRoute::new(
-                        false,
-                        FaderGain::from_half_decibel_steps(steps).expect("checked level")
-                    ),
-                })
-            );
-        }
-        for key in ["down", "left", "home", "unknown"] {
-            assert!(route_key_command(source, MixTarget::Stream, route, generation, key).is_none());
-        }
-    }
-
-    #[test]
     fn linked_level_edits_align_both_faders_and_output_edits_show_the_latest_value() {
         let mut snapshot = Snapshot::empty();
         snapshot.mixer.profile = snapshot
@@ -1301,13 +1178,6 @@ mod tests {
                 stream: FaderGain::UNITY
             })
         );
-        let mute = route_toggle_command(
-            SYSTEM_SOURCE_ID,
-            MixTarget::Monitor,
-            MixRoute::new(true, FaderGain::UNITY),
-            MixerGeneration(1),
-        );
-        assert_eq!(shell.linked_command(mute), mute, "linking does not couple mute states");
         shell.pending = true;
         shell.in_flight_fader = Some(input.into());
         let output = MixerEdit::Output { target: MixTarget::Monitor, fader: FaderGain::MIN };
@@ -1727,6 +1597,96 @@ mod tests {
             }
             std::fs::remove_file(socket).expect("remove socket");
         })
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn arrow_keys_step_from_the_queued_fader_level(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
+        press_and_release(cx, "fader-2-monitor");
+        cx.simulate_keystrokes("up up");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.request_epoch, 0);
+            assert_eq!(view.level_commits.len(), 1);
+            let expected = FaderEdit {
+                source: SYSTEM_SOURCE_ID,
+                target: MixTarget::Monitor,
+                fader: FaderGain::from_decibels(-23.).expect("two steps above the middle"),
+            };
+            assert_eq!(view.level_commits[0].edit, expected.into());
+        });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn enter_and_reset_align_linked_levels_without_linking_mutes(cx: &mut gpui::TestAppContext) {
+        for keyboard in [true, false] {
+            let mut snapshot = Snapshot::empty();
+            snapshot.mixer.profile = snapshot
+                .mixer
+                .profile
+                .with_route(
+                    SYSTEM_SOURCE_ID,
+                    MixTarget::Stream,
+                    MixRoute::new(false, FaderGain::MAX),
+                )
+                .expect("unequal faders");
+            let mut mixer = snapshot.mixer.clone();
+            let mut shell = shell_with(snapshot);
+            let server = respond_to_levels(&mut shell, 2, move |command| {
+                mixer.profile = match command {
+                    Command::SetMixerFaders { source, expected_generation, monitor, stream } => {
+                        assert_eq!(
+                            (source, expected_generation),
+                            (SYSTEM_SOURCE_ID, MixerGeneration(1))
+                        );
+                        assert_eq!((monitor, stream), (FaderGain::UNITY, FaderGain::UNITY));
+                        mixer.profile.with_faders(source, monitor, stream)
+                    }
+                    Command::SetMixerRoute { source, expected_generation, target, route } => {
+                        assert_eq!(
+                            (source, expected_generation),
+                            (SYSTEM_SOURCE_ID, MixerGeneration(2))
+                        );
+                        assert_eq!(target, MixTarget::Monitor);
+                        assert_eq!(route, MixRoute::new(false, FaderGain::UNITY));
+                        mixer.profile.with_route(source, target, route)
+                    }
+                    _ => panic!("unexpected command: {command:?}"),
+                }
+                .expect("change");
+                Ok(Response::MixerChanged { mixer: mixer.clone() })
+            });
+            let (view, cx) = cx.add_window_view(|_, _| shell);
+            let click = |cx: &mut gpui::VisualTestContext, id| {
+                let bounds = cx.debug_bounds(id).expect("control");
+                cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            };
+            click(cx, "linked-faders-2");
+            if keyboard {
+                let fader = cx.debug_bounds("fader-2-monitor").expect("fader");
+                let y = fader.top() + px(8.) + (fader.size.height - px(16.)) / 6.;
+                cx.simulate_click(gpui::point(fader.center().x, y), gpui::Modifiers::none());
+                view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 0));
+                cx.simulate_keystrokes("enter");
+            } else {
+                click(cx, "fader-2-monitor-reset");
+            }
+            for muted in [false, true] {
+                if muted {
+                    click(cx, "fader-2-monitor-toggle");
+                }
+                cx.run_until_parked();
+                view.read_with(cx, |view, _| {
+                    let profile = &view.snapshot.as_ref().expect("saved").mixer.profile;
+                    let controls = profile.source(SYSTEM_SOURCE_ID).expect("system").controls;
+                    assert_eq!(controls.stream(), MixRoute::new(false, FaderGain::UNITY));
+                    assert_eq!(controls.monitor(), MixRoute::new(!muted, FaderGain::UNITY));
+                    assert!(view.action_error.is_none());
+                });
+            }
+            server.join().expect("server");
+        }
     }
 
     #[cfg(feature = "gpui-tests")]
