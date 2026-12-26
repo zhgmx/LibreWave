@@ -336,32 +336,21 @@ impl<'a> StereoInput<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct SystemTracker {
-    observed_word: u64,
-    state: SystemCycleState,
+    linked: bool,
 }
 
 impl SystemTracker {
     fn advance(&mut self, link_word: u64) -> SystemCycleState {
-        if link_word != self.observed_word {
-            let was_present = self.observed_word & STEREO_LINKS != 0;
-            let is_present = link_word & STEREO_LINKS != 0;
-            self.observed_word = link_word;
-            self.state = match (was_present, is_present) {
-                (false, true) => SystemCycleState::Priming,
-                (true, false) => SystemCycleState::Draining,
-                (_, true) => SystemCycleState::Active,
-                (_, false) => SystemCycleState::Idle,
-            };
+        let linked = link_word & STEREO_LINKS != 0;
+        let previous = std::mem::replace(&mut self.linked, linked);
+        match (previous, linked) {
+            (false, true) => SystemCycleState::Priming,
+            (true, false) => SystemCycleState::Draining,
+            (true, true) => SystemCycleState::Active,
+            (false, false) => SystemCycleState::Idle,
         }
-        let current = self.state;
-        self.state = match current {
-            SystemCycleState::Priming => SystemCycleState::Active,
-            SystemCycleState::Draining => SystemCycleState::Idle,
-            other => other,
-        };
-        current
     }
 }
 
@@ -440,6 +429,50 @@ struct CallbackState<P> {
 }
 
 impl<P> CallbackState<P> {
+    fn new(
+        expected_driver: u32,
+        expected_quantum: NonZeroU32,
+        processor: P,
+        software: SoftwareLayout,
+    ) -> Result<Self, String> {
+        let SoftwareLayout { sources: source_ids, links: link_words, active: active_inputs } =
+            software;
+        if source_ids.is_empty()
+            || source_ids.len() > MAX_SOFTWARE_INPUTS
+            || source_ids[0] != librewave_core::SYSTEM_SOURCE_ID
+        {
+            return Err("invalid software input layout".to_owned());
+        }
+        let silence_samples = source_ids
+            .len()
+            .checked_mul(2)
+            .and_then(|ports| ports.checked_mul(expected_quantum.get() as usize))
+            .ok_or_else(|| "reserved input capacity overflow".to_owned())?;
+        Ok(Self {
+            realtime: UnsafeCell::new(RealtimeState {
+                processor,
+                silent_inputs: vec![0.0; silence_samples].into_boxed_slice(),
+                validator: CycleValidator { expected_driver, expected_quantum, previous: None },
+                input_trackers: [SystemTracker::default(); MAX_SOFTWARE_INPUTS],
+            }),
+            faults: FaultRecords::new(),
+            link_words,
+            active_inputs,
+            source_ids,
+            parked: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            callbacks_in_flight: AtomicU32::new(0),
+            process_cycles: AtomicU64::new(0),
+            startup_incomplete_cycles: AtomicU64::new(0),
+            startup_missing_mask: AtomicU32::new(0),
+            startup_quantum: AtomicU32::new(0),
+            startup_driver: AtomicU32::new(0),
+            filter_state: AtomicI32::new(0),
+            has_streamed: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        })
+    }
+
     fn record(&self, record: FaultRecord) {
         self.faults.push(record);
         self.failed.store(true, Ordering::Release);
@@ -493,45 +526,10 @@ impl<P: GraphProcessor> FilterHandle<P> {
         processor: P,
         software: SoftwareLayout,
     ) -> Result<Self, String> {
-        let SoftwareLayout { sources: source_ids, links: link_words, active: active_inputs } =
-            software;
-        if source_ids.is_empty()
-            || source_ids.len() > MAX_SOFTWARE_INPUTS
-            || source_ids[0] != librewave_core::SYSTEM_SOURCE_ID
-        {
-            return Err("invalid software input layout".to_owned());
-        }
-        let port_count = u32::try_from(source_ids.len() * 2 + 6)
+        let callbacks =
+            Box::pin(CallbackState::new(expected_driver, expected_quantum, processor, software)?);
+        let port_count = u32::try_from(callbacks.source_ids.len() * 2 + 6)
             .map_err(|_| "filter port count overflow".to_owned())?;
-        let silence_samples = source_ids
-            .len()
-            .checked_mul(2)
-            .and_then(|ports| ports.checked_mul(expected_quantum.get() as usize))
-            .ok_or_else(|| "reserved input capacity overflow".to_owned())?;
-        let callbacks = Box::pin(CallbackState {
-            realtime: UnsafeCell::new(RealtimeState {
-                processor,
-                silent_inputs: vec![0.0; silence_samples].into_boxed_slice(),
-                validator: CycleValidator { expected_driver, expected_quantum, previous: None },
-                input_trackers: [SystemTracker { observed_word: 0, state: SystemCycleState::Idle };
-                    MAX_SOFTWARE_INPUTS],
-            }),
-            faults: FaultRecords::new(),
-            link_words,
-            active_inputs,
-            source_ids,
-            parked: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            callbacks_in_flight: AtomicU32::new(0),
-            process_cycles: AtomicU64::new(0),
-            startup_incomplete_cycles: AtomicU64::new(0),
-            startup_missing_mask: AtomicU32::new(0),
-            startup_quantum: AtomicU32::new(0),
-            startup_driver: AtomicU32::new(0),
-            filter_state: AtomicI32::new(0),
-            has_streamed: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
-        });
         let name = CString::new(name).map_err(|_| "filter name contains a NUL byte".to_owned())?;
         let data = std::ptr::from_ref(&*callbacks).cast_mut().cast::<c_void>();
         // SAFETY: core and callbacks outlive the native filter. The shim consumes
@@ -902,28 +900,23 @@ fn process_cycle<P: GraphProcessor>(
             }
         }
     }
-    let buffers = mapped.as_mut_ptr();
+    let pointers = &mapped[..port_count];
     let missing_mask = effective_missing;
     if missing_mask != 0 && callbacks.process_cycles.load(Ordering::Relaxed) == 0 {
         callbacks.startup_missing_mask.store(missing_mask, Ordering::Relaxed);
         callbacks.startup_quantum.store(quantum, Ordering::Relaxed);
         callbacks.startup_driver.store(driver_id, Ordering::Relaxed);
         callbacks.startup_incomplete_cycles.fetch_add(1, Ordering::Relaxed);
-        if buffers.is_null() {
-            return fail(ProcessFault::MissingBuffer, 0);
-        }
         if quantum == 0 {
             return fail(ProcessFault::InvalidQuantum, 0);
         }
-        // SAFETY: construction gives the shim and callback the same bounded port count.
-        let pointers = unsafe { slice::from_raw_parts(buffers, port_count) };
         // SAFETY: each mapped port is valid for the checked native quantum.
         if let Err(error) = unsafe { silence_cycle(pointers, output_start, quantum as usize) } {
             return fail(buffer_range_fault(error), 0);
         }
         return false;
     }
-    if missing_mask != 0 || buffers.is_null() {
+    if missing_mask != 0 {
         return fail(ProcessFault::MissingBuffer, 0);
     }
     if quantum == 0 {
@@ -933,8 +926,6 @@ fn process_cycle<P: GraphProcessor>(
         Ok(cycle) => cycle,
         Err((fault, expected)) => return fail(fault, expected),
     };
-    // SAFETY: construction fixes the same bounded port count in the shim and callback.
-    let pointers = unsafe { slice::from_raw_parts(buffers, port_count) };
     if let Err(error) = validate_buffer_ranges(pointers, quantum as usize) {
         return fail(buffer_range_fault(error), 0);
     }
@@ -991,8 +982,7 @@ fn process_cycle<P: GraphProcessor>(
         let right = unsafe { slice::from_raw_parts(pointers[index * 2 + 1], frames) };
         let signal = StereoInput { left, right };
         let word = if active & (1 << index) == 0 {
-            realtime.input_trackers[index] =
-                SystemTracker { observed_word: 0, state: SystemCycleState::Idle };
+            realtime.input_trackers[index] = SystemTracker::default();
             0
         } else {
             callbacks.link_words[index].load(Ordering::Acquire)
@@ -1463,35 +1453,15 @@ mod tests {
         source_ids: Vec<librewave_core::SourceId>,
         quantum: NonZeroU32,
     ) -> CallbackState<P> {
-        CallbackState {
-            realtime: UnsafeCell::new(RealtimeState {
-                processor,
-                silent_inputs: vec![0.0; source_ids.len() * 2 * quantum.get() as usize]
-                    .into_boxed_slice(),
-                validator: CycleValidator {
-                    expected_driver: 25,
-                    expected_quantum: quantum,
-                    previous: None,
-                },
-                input_trackers: [SystemTracker { observed_word: 0, state: SystemCycleState::Idle };
-                    MAX_SOFTWARE_INPUTS],
-            }),
-            faults: FaultRecords::new(),
-            link_words: Arc::new(std::array::from_fn(|_| AtomicU64::new(STEREO_LINKS))),
-            active_inputs: Arc::new(InputActivation::new((1 << source_ids.len()) - 1)),
-            source_ids,
-            parked: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            callbacks_in_flight: AtomicU32::new(0),
-            process_cycles: AtomicU64::new(0),
-            startup_incomplete_cycles: AtomicU64::new(0),
-            startup_missing_mask: AtomicU32::new(0),
-            startup_quantum: AtomicU32::new(0),
-            startup_driver: AtomicU32::new(0),
-            filter_state: AtomicI32::new(FILTER_STATE_STREAMING),
-            has_streamed: AtomicBool::new(true),
-            stopping: AtomicBool::new(false),
-        }
+        let software = SoftwareLayout {
+            links: Arc::new(std::array::from_fn(|_| AtomicU64::new(STEREO_LINKS))),
+            active: Arc::new(InputActivation::new((1 << source_ids.len()) - 1)),
+            sources: source_ids,
+        };
+        let callbacks = CallbackState::new(25, quantum, processor, software).expect("test layout");
+        callbacks.filter_state.store(FILTER_STATE_STREAMING, Ordering::Relaxed);
+        callbacks.has_streamed.store(true, Ordering::Relaxed);
+        callbacks
     }
 
     #[test]
@@ -1696,47 +1666,75 @@ mod tests {
         );
     }
 
+    fn startup_cycle<P: GraphProcessor, const N: usize>(
+        callbacks: &mut CallbackState<P>,
+        cycle: u64,
+        samples: &mut [[f32; 4]; N],
+        missing: u32,
+    ) -> bool {
+        assert_eq!(N, callbacks.source_ids.len() * 2 + 6);
+        assert_eq!(callbacks.realtime.get_mut().validator.expected_quantum.get(), 4);
+        let mut pointers = samples.each_mut().map(|port| port.as_mut_ptr());
+        for (port, pointer) in pointers.iter_mut().enumerate() {
+            if missing & (1 << port) != 0 {
+                *pointer = std::ptr::null_mut();
+            }
+        }
+        // SAFETY: the callback state and its declared array of disjoint four-frame ports
+        // live for this call. Missing ports are null and marked in the mask.
+        unsafe {
+            process_callback::<P>(
+                std::ptr::from_mut(callbacks).cast(),
+                25,
+                1,
+                48_000,
+                cycle * 4,
+                cycle + 1,
+                4,
+                pointers.as_mut_ptr(),
+                missing,
+            ) != 0
+        }
+    }
+
+    fn input_samples(port: usize) -> [f32; 4] {
+        std::array::from_fn(|frame| f32::from(u16::try_from(port * 4 + frame + 1).expect("sample")))
+    }
+
+    struct LayoutProbe(StartupProcessor);
+
+    impl GraphProcessor for LayoutProbe {
+        fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault> {
+            assert_eq!(block.system.left, input_samples(0));
+            assert_eq!(block.system.right, input_samples(1));
+            for (index, input) in block.additional.iter().enumerate() {
+                assert_eq!(usize::from(input.source.get()), index + 3);
+                assert_eq!(input.signal.left, input_samples(index * 2 + 2));
+                assert_eq!(input.signal.right, input_samples(index * 2 + 3));
+            }
+            self.0.process(block)
+        }
+    }
+
     #[test]
     fn maximum_layout_maps_all_inputs_and_silences_only_its_six_outputs() {
         let processed = Arc::new(AtomicU32::new(0));
-        let callbacks =
-            startup_callbacks(&processed, (2..=12).map(librewave_core::SourceId::new).collect());
-        let mut samples = [[0.0_f32; 4]; PORT_COUNT];
-        for output in &mut samples[22..] {
-            output.fill(0.5);
+        let mut callbacks = test_callbacks(
+            LayoutProbe(StartupProcessor(Arc::clone(&processed), MAX_SOFTWARE_INPUTS)),
+            (2..=12).map(librewave_core::SourceId::new).collect(),
+            NonZeroU32::new(4).expect("quantum"),
+        );
+        let mut samples = [[0.5_f32; 4]; PORT_COUNT];
+        for (port, input) in samples[..22].iter_mut().enumerate() {
+            *input = input_samples(port);
         }
-        let mut pointers: [*mut f32; PORT_COUNT] =
-            std::array::from_fn(|index| samples[index].as_mut_ptr());
-        pointers[0] = std::ptr::null_mut();
-        // SAFETY: this test owns the callback state and the complete declared layout.
-        let realtime = unsafe { &mut *callbacks.realtime.get() };
-        assert!(!process_cycle(
-            &callbacks,
-            realtime,
-            25,
-            1,
-            48_000,
-            0,
-            1,
-            4,
-            pointers.as_mut_ptr(),
-            1
-        ));
+        assert!(!startup_cycle(&mut callbacks, 0, &mut samples, 1));
+        for (port, input) in samples[..22].iter().enumerate() {
+            assert_eq!(*input, input_samples(port));
+        }
         assert!(samples[22..].iter().flatten().all(|value| *value == 0.0));
         assert_eq!(processed.load(Ordering::Relaxed), 0);
-        pointers[0] = samples[0].as_mut_ptr();
-        assert!(!process_cycle(
-            &callbacks,
-            realtime,
-            25,
-            1,
-            48_000,
-            4,
-            2,
-            4,
-            pointers.as_mut_ptr(),
-            0
-        ));
+        assert!(!startup_cycle(&mut callbacks, 1, &mut samples, 0));
         assert_eq!(processed.load(Ordering::Relaxed), 1);
         assert_eq!(callbacks.process_cycles.load(Ordering::Relaxed), 1);
     }
@@ -1744,64 +1742,22 @@ mod tests {
     #[test]
     fn partial_port_mapping_waits_only_until_the_first_complete_cycle() {
         let processed = Arc::new(AtomicU32::new(0));
-        let callbacks = startup_callbacks(&processed, vec![librewave_core::SYSTEM_SOURCE_ID]);
+        let mut callbacks = startup_callbacks(&processed, vec![librewave_core::SYSTEM_SOURCE_ID]);
         let mut samples = [[0.0_f32; 4]; 8];
         for output in &mut samples[2..] {
             output.fill(0.5);
         }
-        let mut pointers: [*mut f32; 8] = std::array::from_fn(|index| samples[index].as_mut_ptr());
-        pointers[0] = std::ptr::null_mut();
-        pointers[1] = std::ptr::null_mut();
-        // SAFETY: the test is single-threaded and owns the callback state.
-        let realtime = unsafe { &mut *callbacks.realtime.get() };
-        assert!(!process_cycle(
-            &callbacks,
-            realtime,
-            25,
-            1,
-            48_000,
-            0,
-            1,
-            4,
-            pointers.as_mut_ptr(),
-            0b11,
-        ));
+        assert!(!startup_cycle(&mut callbacks, 0, &mut samples, 0b11));
         assert_eq!(callbacks.process_cycles.load(Ordering::Relaxed), 0);
         assert_eq!(processed.load(Ordering::Relaxed), 0);
         assert!(callbacks.faults.snapshot().0.iter().all(Option::is_none));
         assert!(samples[2..].iter().flatten().all(|sample| *sample == 0.0));
 
-        pointers[0] = samples[0].as_mut_ptr();
-        pointers[1] = samples[1].as_mut_ptr();
-        assert!(!process_cycle(
-            &callbacks,
-            realtime,
-            25,
-            1,
-            48_000,
-            4,
-            2,
-            4,
-            pointers.as_mut_ptr(),
-            0,
-        ));
+        assert!(!startup_cycle(&mut callbacks, 1, &mut samples, 0));
         assert_eq!(callbacks.process_cycles.load(Ordering::Relaxed), 1);
         assert_eq!(processed.load(Ordering::Relaxed), 1);
 
-        pointers[0] = std::ptr::null_mut();
-        pointers[1] = std::ptr::null_mut();
-        assert!(process_cycle(
-            &callbacks,
-            realtime,
-            25,
-            1,
-            48_000,
-            8,
-            3,
-            4,
-            pointers.as_mut_ptr(),
-            0b11,
-        ));
+        assert!(startup_cycle(&mut callbacks, 2, &mut samples, 0b11));
         assert_eq!(callbacks.process_cycles.load(Ordering::Relaxed), 1);
         assert_eq!(
             callbacks.faults.snapshot().0[0].expect("missing buffer fault").fault,
@@ -2032,7 +1988,7 @@ mod tests {
 
     #[test]
     fn system_link_generation_has_one_priming_and_drain_cycle() {
-        let mut tracker = SystemTracker { observed_word: 0, state: SystemCycleState::Idle };
+        let mut tracker = SystemTracker::default();
         assert_eq!(tracker.advance(0), SystemCycleState::Idle);
         assert_eq!(tracker.advance(3), SystemCycleState::Priming);
         assert_eq!(tracker.advance(3), SystemCycleState::Active);
@@ -2040,6 +1996,10 @@ mod tests {
         assert_eq!(tracker.advance(4), SystemCycleState::Idle);
         assert_eq!(tracker.advance(4), SystemCycleState::Idle);
         assert_eq!(tracker.advance(7), SystemCycleState::Priming);
+        assert_eq!(tracker.advance(9), SystemCycleState::Active);
+        assert_eq!(tracker.advance(14), SystemCycleState::Active);
+        assert_eq!(tracker.advance(16), SystemCycleState::Draining);
+        assert_eq!(tracker.advance(20), SystemCycleState::Idle);
     }
 
     #[test]
