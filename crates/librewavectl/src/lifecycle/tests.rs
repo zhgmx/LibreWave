@@ -311,7 +311,7 @@ fn rollback_cleanup_resumes_without_replaying_removed_snapshots() {
     assert_eq!(fs::read(paths.unit()).unwrap(), b"user unit");
     assert_eq!(fs::read(&blocker).unwrap(), b"user data");
     let journal = lifecycle.read_journal().unwrap().unwrap();
-    assert_eq!(journal.phase, Phase::RolledBack);
+    assert_eq!(journal.phase, Phase::Prepared);
     let unit =
         journal.rollback_paths.iter().find(|entry| entry.destination == paths.unit()).unwrap();
     assert!(!unit.saved_content.as_ref().unwrap().exists());
@@ -579,7 +579,7 @@ fn uninstall_journal_requires_complete_operation_state() {
     for invalid in [
         Journal { previous: None, ..valid.clone() },
         Journal { udev_refresh_pending: true, ..valid.clone() },
-        Journal { phase: Phase::RolledBack, ..valid },
+        Journal { phase: Phase::BackedUp, ..valid },
     ] {
         super::fs_ops::atomic_json(&paths.journal(), &invalid).unwrap();
         assert_eq!(lifecycle.read_journal().unwrap_err().kind(), io::ErrorKind::InvalidData);

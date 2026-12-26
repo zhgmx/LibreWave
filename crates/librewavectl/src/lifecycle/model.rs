@@ -102,7 +102,6 @@ pub enum Operation {
 pub enum Phase {
     Prepared,
     BackedUp,
-    RolledBack,
     Applied,
     ManifestSwitched,
     Committed,

@@ -34,9 +34,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         };
         self.validate_recovery_linkage(&journal)?;
         match (&journal.operation, &journal.phase) {
-            (Operation::Setup, Phase::Prepared | Phase::RolledBack) => {
-                self.discard_setup_files(&journal)
-            }
+            (Operation::Setup, Phase::Prepared) => self.discard_setup_files(&journal),
             (Operation::Setup, Phase::Applied)
                 if self.read_manifest()?.as_ref() == journal.next.as_ref() =>
             {
@@ -110,7 +108,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
     fn validate_recovery_linkage(&self, journal: &Journal) -> io::Result<()> {
         let current = self.read_manifest()?;
         let linked = match (&journal.operation, &journal.phase) {
-            (Operation::Setup, Phase::Prepared | Phase::BackedUp | Phase::RolledBack)
+            (Operation::Setup, Phase::Prepared | Phase::BackedUp)
             | (Operation::Uninstall, Phase::Prepared) => {
                 current.as_ref() == journal.previous.as_ref()
             }
@@ -171,7 +169,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
             None => remove_if_exists(&self.paths.manifest())?,
         }
         self.unit_inspector.reload()?;
-        journal.phase = Phase::RolledBack;
+        journal.phase = Phase::Prepared;
         self.write_journal(&journal)?;
         self.discard_setup_files(&journal)
     }
