@@ -1768,7 +1768,7 @@ pub(crate) fn validate_desired_state(state: &DesiredState) -> Result<(), Persist
                 "desired-state topology `{topology}` is invalid: {error}"
             ))
         })?;
-        for control in device.managed.controls().into_iter().chain(device.pending) {
+        for control in device.managed.controls().chain(device.pending) {
             control::validate_control(control).map_err(|error| {
                 PersistenceError::InvalidState(format!(
                     "desired state for topology `{topology}` is invalid: {error}"
