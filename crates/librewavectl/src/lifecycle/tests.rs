@@ -37,7 +37,11 @@ impl Fixture {
     }
 
     pub(super) fn lifecycle(&self) -> Lifecycle<TestUdev, TestUnitInspector, TestProcessInspector> {
-        let paths = test_paths(&self.root);
+        Self::lifecycle_at(&self.root)
+    }
+
+    fn lifecycle_at(root: &Path) -> Lifecycle<TestUdev, TestUnitInspector, TestProcessInspector> {
+        let paths = test_paths(root);
         Lifecycle::new(
             paths.clone(),
             TestUdev { expected: paths.udev_rule, events: Vec::new() },
@@ -687,6 +691,49 @@ fn failed_staging_keeps_installed_files_and_links_intact() {
     let error = super::fs_ops::restore_snapshot(&destination, &original).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidFilename);
     assert_eq!(fs::read_link(destination).unwrap(), Path::new("installed"));
+}
+
+#[test]
+fn uninstall_retries_after_a_partial_copy_of_the_original_unit() {
+    const CHILD_ROOT: &str = "LIBREWAVE_TEST_LIMITED_UNINSTALL_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let error = Fixture::lifecycle_at(Path::new(&root)).uninstall(false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let paths = test_paths(&fixture.root);
+    let unit = paths.config_root.join("systemd/user/librewaved.service");
+    let original = vec![b'a'; 1_048_576];
+    write_file(&unit, &original);
+    let manifest = fixture.install(&mut fixture.lifecycle(), "revision-1");
+    let installed = fs::read(&unit).unwrap();
+    let owned = manifest.owned_paths.iter().find(|entry| entry.path == unit).unwrap();
+    let backup = owned.original.as_ref().unwrap().saved_content.as_ref().unwrap();
+
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"trap '' XFSZ && ulimit -f 128 && exec "$@""#, "limited-uninstall"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "lifecycle::tests::uninstall_retries_after_a_partial_copy_of_the_original_unit",
+        ])
+        .env(CHILD_ROOT, &fixture.root)
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert!(paths.journal().exists());
+    assert_eq!(fs::read(&unit).unwrap(), installed);
+    assert_eq!(fs::read(backup).unwrap(), original);
+
+    assert_eq!(
+        fixture.lifecycle().uninstall(false).unwrap(),
+        UninstallOutcome::Removed { kept: Vec::new() }
+    );
+    assert_eq!(fs::read(&unit).unwrap(), original);
+    assert!(!paths.journal().exists());
+    assert!(!backup.exists());
 }
 
 #[test]
