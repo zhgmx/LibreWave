@@ -194,6 +194,17 @@ fn new_default_choices_survive_restoration_and_selection_requires_readiness() {
             .as_deref(),
         Some("new-user-output")
     );
+    fixture.value.borrow_mut().configured_sink = Some("alsa_output.usb-transient".into());
+    fixture.value.borrow_mut().configured_source = Some("alsa_input.usb-transient".into());
+    Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
+        .expect("transient USB policy metadata");
+    assert_eq!(
+        fixture.store().load().expect("confirmed baseline").defaults,
+        Some(DesktopDefaults {
+            configured_sink: Some("new-user-output".into()),
+            ..DesktopDefaults::default()
+        })
+    );
     fixture.value.borrow_mut().configured_sink = Some("librewave.system".into());
     fixture.value.borrow_mut().configured_source = Some("librewave.microphone".into());
     Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
@@ -239,10 +250,19 @@ fn usb_choices_survive_policy_replay_without_becoming_persistent_names() {
             !std::fs::read_to_string(fixture.store().0).expect("session").contains("usb-fixture")
         );
 
+        fixture.value.borrow_mut().configured_sink = Some("alsa_output.usb-transient".into());
+        fixture.value.borrow_mut().configured_source = Some("alsa_input.usb-transient".into());
+        Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("transient USB");
         *fixture.value.borrow_mut() = product.clone();
         Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("policy replay");
         assert_eq!(*fixture.value.borrow(), chosen);
         let mut restarted = fixture.daemon();
+        if sink == "user-sink" {
+            fixture.value.borrow_mut().configured_sink = Some("alsa_output.usb-transient".into());
+        }
+        if source == "user-source" {
+            fixture.value.borrow_mut().configured_source = Some("alsa_input.usb-transient".into());
+        }
         Fixture::request(&mut restarted, Command::RestoreDesktopDefaults).expect("resume");
         *fixture.value.borrow_mut() = product;
         Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)

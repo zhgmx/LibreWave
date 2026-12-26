@@ -10,29 +10,49 @@ pub(super) struct AudioSession {
     pub enabled: bool,
     pub selected: bool,
     pub defaults: Option<DesktopDefaults>,
+    #[serde(skip)]
+    resume_usb_defaults: bool,
 }
 impl Default for AudioSession {
     fn default() -> Self {
-        Self { schema: 1, enabled: false, selected: false, defaults: None }
+        Self {
+            schema: 1,
+            enabled: false,
+            selected: false,
+            defaults: None,
+            resume_usb_defaults: false,
+        }
     }
 }
 impl AudioSession {
+    pub fn resume(mut self) -> Result<Self, PersistenceError> {
+        self.validate()?;
+        self.resume_usb_defaults = !self.enabled && !self.selected && self.defaults.is_some();
+        Ok(self)
+    }
+
     pub fn confirm_restoration(&mut self, current: &DesktopDefaults) {
         if let Some(saved) = &mut self.defaults {
             for (baseline, observed) in [
                 (&mut saved.configured_sink, &current.configured_sink),
                 (&mut saved.configured_source, &current.configured_source),
             ] {
-                if self.selected || observed.as_deref().is_some_and(usb_derived) {
+                if self.selected
+                    || (self.resume_usb_defaults
+                        && baseline.is_none()
+                        && observed.as_deref().is_some_and(usb_derived))
+                {
                     baseline.clone_from(observed);
                 }
             }
         }
+        self.resume_usb_defaults = false;
         self.selected = false;
     }
 
     pub fn persistent_state(&self) -> Self {
         let mut state = self.clone();
+        state.resume_usb_defaults = false;
         if !state.selected
             && !state.enabled
             && let Some(defaults) = &mut state.defaults

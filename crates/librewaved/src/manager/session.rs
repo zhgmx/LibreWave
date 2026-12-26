@@ -153,15 +153,11 @@ impl Daemon {
         {
             return Err(internal_error("default restoration still selects LibreWave".into()));
         }
-        let mut session = self.audio_session.clone();
-        session.defaults = None;
-        session.selected = false;
-        self.save_audio_session(session)?;
+        self.save_audio_session(crate::audio_session::AudioSession::default())?;
         Ok(Response::DesktopDefaults { defaults })
     }
     pub(super) fn load_audio_session(&mut self) -> Result<(), PersistenceError> {
-        self.audio_session = self.audio_session_store.load()?;
-        self.audio_session.validate()?;
+        self.audio_session = self.audio_session_store.load()?.resume()?;
         self.defaults_recovery_pending = self.audio_session.selected;
         if self.audio_session.enabled {
             self.activate_audio(librewave_core::Origin::Recovery)
