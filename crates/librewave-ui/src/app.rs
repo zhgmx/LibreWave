@@ -123,7 +123,7 @@ struct Preview {
     sent: Option<std::time::Instant>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum CommitKind {
     Adjustment,
     Release,
@@ -447,9 +447,7 @@ impl Shell {
             if !control.is_some_and(|key| key.matches(earlier.edit, &self.linked_faders)) {
                 return true;
             }
-            if earlier.kind == CommitKind::PreviewedRelease {
-                kind = CommitKind::PreviewedRelease;
-            }
+            kind = kind.max(earlier.kind);
             false
         });
         self.level_commits.push_back(LevelCommit { edit, kind });
@@ -1785,6 +1783,69 @@ mod tests {
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
+    fn a_link_change_cannot_retarget_pending_releases(cx: &mut gpui::TestAppContext) {
+        for linked in [false, true] {
+            let mut shell = stalled_preview();
+            if linked {
+                shell.linked_faders.insert(SYSTEM_SOURCE_ID);
+            }
+            let mut mixer = Snapshot::empty().mixer;
+            let server =
+                respond_to_levels(&mut shell, if linked { 1 } else { 2 }, move |command| {
+                    mixer.profile = match command {
+                        Command::SetMixerRoute { source, target, route, .. } if !linked => {
+                            mixer.profile.with_route(source, target, route)
+                        }
+                        Command::SetMixerFaders { source, monitor, stream, .. } if linked => {
+                            mixer.profile.with_faders(source, monitor, stream)
+                        }
+                        _ => panic!("unexpected change: {command:?}"),
+                    }
+                    .expect("save levels");
+                    Ok(Response::MixerChanged { mixer: mixer.clone() })
+                });
+            let (view, cx) = cx.add_window_view(|_, _| shell);
+            press_and_release(cx, "fader-2-monitor");
+            let stream = cx.debug_bounds("fader-2-stream").expect("stream");
+            cx.simulate_click(
+                gpui::point(stream.center().x, stream.bottom() - px(1.)),
+                gpui::Modifiers::none(),
+            );
+            let toggle = |cx: &mut gpui::VisualTestContext, selector| {
+                let link = cx.debug_bounds(selector).expect("link");
+                cx.simulate_click(link.center(), gpui::Modifiers::none());
+            };
+            toggle(cx, "linked-faders-2");
+            toggle(cx, "linked-faders-1");
+            view.update(cx, |view, cx| {
+                assert_eq!(view.linked_faders.contains(&SYSTEM_SOURCE_ID), linked);
+                assert!(view.linked_faders.contains(&SourceId::new(1)));
+                assert_eq!(view.level_commits.len(), if linked { 1 } else { 2 });
+                view.finish_preview(Ok(Response::Mixer { mixer: Snapshot::empty().mixer }), cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let profile = &view.snapshot.as_ref().expect("saved").mixer.profile;
+                let controls = profile.source(SYSTEM_SOURCE_ID).expect("system").controls;
+                assert_eq!(controls.stream().fader(), FaderGain::MIN);
+                let monitor = if linked {
+                    FaderGain::MIN
+                } else {
+                    FaderGain::from_decibels(-24.).expect("middle")
+                };
+                assert_eq!(controls.monitor().fader(), monitor);
+                assert!(view.action_error.is_none() && view.level_commits.is_empty());
+            });
+            server.join().expect("server");
+            toggle(cx, "linked-faders-2");
+            view.read_with(cx, |view, _| {
+                assert_ne!(view.linked_faders.contains(&SYSTEM_SOURCE_ID), linked);
+            });
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
     fn a_cancelled_drag_is_never_committed_later(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
         let fader = cx.debug_bounds("fader-1-monitor").expect("fader");
@@ -2006,6 +2067,8 @@ mod tests {
     fn resetting_the_mixer_in_settings_discards_prior_releases(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
         press_and_release(cx, "fader-1-monitor");
+        let at = cx.debug_bounds("fader-1-monitor").expect("fader").center();
+        wheel(cx, at, 0., 24.);
         cx.simulate_keystrokes("ctrl-,");
         view.update(cx, |view, cx| {
             assert!(view.settings_modal.is_some());

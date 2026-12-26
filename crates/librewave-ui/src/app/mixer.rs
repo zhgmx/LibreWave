@@ -459,17 +459,26 @@ impl Shell {
                     MixTarget::Stream => "Stream mix",
                 }))
         };
+        let editing = matches!(
+            self.level_gesture.map(|drag| drag.control),
+            Some(LevelControl::Fader(source, _)) if source == id
+        ) || self
+            .shown_edits()
+            .any(|edit| edit.input().is_some_and(|input| input.source == id));
+        let linked = self.linked_faders.contains(&id);
         let link = icon_button(
             &format!("linked-faders-{id}"),
-            if self.linked_faders.contains(&id) { "plugs-connected" } else { "plugs" },
-            if self.linked_faders.contains(&id) {
+            if linked { "plugs-connected" } else { "plugs" },
+            if editing {
+                "Finish adjusting this input before changing its link"
+            } else if linked {
                 "Unlink Monitor and Stream levels"
             } else {
                 "Link Monitor and Stream levels"
             },
             Tone::Quiet,
-            if self.linked_faders.contains(&id) { INK } else { FAINT },
-            !self.busy() && self.settings_modal.is_none(),
+            if linked { INK } else { FAINT },
+            !editing && !self.busy() && self.settings_modal.is_none(),
             cx,
             move |this, _, cx| {
                 if !this.linked_faders.remove(&id) {
