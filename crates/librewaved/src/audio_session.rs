@@ -41,15 +41,19 @@ impl AudioSession {
     pub fn confirm_restoration(&mut self, current: &DesktopDefaults) {
         if let Some(saved) = &mut self.defaults {
             for (baseline, observed, omitted) in [
-                (&mut saved.configured_sink, &current.configured_sink, self.omitted_usb.sink),
-                (&mut saved.configured_source, &current.configured_source, self.omitted_usb.source),
+                (&mut saved.configured_sink, &current.configured_sink, &mut self.omitted_usb.sink),
+                (
+                    &mut saved.configured_source,
+                    &current.configured_source,
+                    &mut self.omitted_usb.source,
+                ),
             ] {
-                if self.selected || (omitted && observed.as_deref().is_some_and(usb_derived)) {
+                if self.selected || (*omitted && observed.as_deref().is_some_and(usb_derived)) {
                     baseline.clone_from(observed);
+                    *omitted = false;
                 }
             }
         }
-        self.omitted_usb = OmittedUsbDefaults::default();
         self.selected = false;
     }
 

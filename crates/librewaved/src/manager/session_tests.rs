@@ -230,7 +230,7 @@ fn usb_choices_survive_policy_replay_without_becoming_persistent_names() {
         assert_eq!(*fixture.value.borrow(), chosen);
         let saved = fixture.store().load().expect("restartable state");
         assert!(!saved.selected);
-        let baseline = saved.defaults.expect("baseline");
+        let baseline = saved.defaults.as_ref().expect("baseline");
         assert_eq!(baseline.configured_sink.as_deref(), (sink == "user-sink").then_some(sink));
         assert_eq!(
             baseline.configured_source.as_deref(),
@@ -249,13 +249,23 @@ fn usb_choices_survive_policy_replay_without_becoming_persistent_names() {
         Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("policy replay");
         assert_eq!(*fixture.value.borrow(), chosen);
         let mut restarted = fixture.daemon();
-        if sink == "user-sink" {
-            fixture.value.borrow_mut().configured_sink = Some("alsa_output.usb-transient".into());
-        }
-        if source == "user-source" {
-            fixture.value.borrow_mut().configured_source = Some("alsa_input.usb-transient".into());
-        }
-        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults).expect("resume");
+        *fixture.value.borrow_mut() = DesktopDefaults::default();
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
+            .expect("metadata is still empty");
+        assert_eq!(fixture.store().load().expect("waiting for USB choices"), saved);
+        fixture.value.borrow_mut().configured_sink = Some(if sink == "user-sink" {
+            "alsa_output.usb-transient".into()
+        } else {
+            sink.into()
+        });
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults).expect("output arrived");
+        fixture.value.borrow_mut().configured_sink = Some("alsa_output.usb-transient".into());
+        fixture.value.borrow_mut().configured_source = Some(if source == "user-source" {
+            "alsa_input.usb-transient".into()
+        } else {
+            source.into()
+        });
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults).expect("input arrived");
         *fixture.value.borrow_mut() = product;
         Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
             .expect("replay after resume");
