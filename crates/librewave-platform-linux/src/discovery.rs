@@ -46,13 +46,20 @@ pub(super) fn discover_devices(
             continue;
         }
         let entry_path = entry.path();
-        let Some(vendor) = read_attribute(&entry_path, "idVendor", &paths.usb_devices, &mut report)
-        else {
+        let Some(vendor) = read_optional_text(
+            &entry_path.join("idVendor"),
+            &paths.usb_devices,
+            DiscoverySource::UsbSysfs,
+            &mut report,
+        ) else {
             continue;
         };
-        let Some(product) =
-            read_attribute(&entry_path, "idProduct", &paths.usb_devices, &mut report)
-        else {
+        let Some(product) = read_optional_text(
+            &entry_path.join("idProduct"),
+            &paths.usb_devices,
+            DiscoverySource::UsbSysfs,
+            &mut report,
+        ) else {
             continue;
         };
         let usb = match parse_usb_identity(&vendor, &product) {
@@ -156,7 +163,8 @@ fn read_alsa_cards(
             }
         };
         let id_path = paths.asound_root.join(format!("card{number}/id"));
-        let id = read_optional_text(&id_path, &paths.asound_root, report);
+        let id =
+            read_optional_text(&id_path, &paths.asound_root, DiscoverySource::AlsaProcfs, report);
         let (summary_id, summary_name) =
             summary_by_number.get(&number).cloned().unwrap_or((None, None));
         cards.push(AlsaCardObservation {
@@ -203,29 +211,17 @@ fn cards_for_usb(cards: &[AlsaCardObservation], usb_path: &Path) -> io::Result<V
         .collect())
 }
 
-fn read_attribute(
-    entry: &Path,
-    name: &str,
+fn read_optional_text(
+    path: &Path,
     root: &Path,
+    source: DiscoverySource,
     report: &mut DiscoveryReport,
 ) -> Option<String> {
-    let path = entry.join(name);
-    match fs::read_to_string(&path) {
-        Ok(value) => Some(value.trim().to_owned()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            report.failures.push(failure(DiscoverySource::UsbSysfs, &path, &error, root));
-            None
-        }
-    }
-}
-
-fn read_optional_text(path: &Path, root: &Path, report: &mut DiscoveryReport) -> Option<String> {
     match fs::read_to_string(path) {
         Ok(value) => Some(value.trim().to_owned()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
-            report.failures.push(failure(DiscoverySource::AlsaProcfs, path, &error, root));
+            report.failures.push(failure(source, path, &error, root));
             None
         }
     }
@@ -289,11 +285,8 @@ mod tests {
             let usb_bus = root.join("sys/bus/usb/devices");
             let sound_card = root.join("sys/class/sound/card7");
             let card_target = root.join("sys/devices/pci/usb1/1-8.3/1-8.3:1.0/sound/card7");
-            fs::create_dir_all(&usb_target).expect("create USB target");
             fs::create_dir_all(&usb_bus).expect("create USB bus");
             fs::create_dir_all(&sound_card).expect("create sound card");
-            fs::create_dir_all(card_target.parent().expect("card target parent"))
-                .expect("create card target");
             fs::create_dir_all(&card_target).expect("create card target directory");
             fs::create_dir_all(root.join("proc/asound/card7")).expect("create proc card");
             fs::write(usb_target.join("idVendor"), FIXTURE_VENDOR).expect("write vendor");
@@ -330,6 +323,7 @@ mod tests {
         let report = discover_devices(&DeviceRegistry::default(), &fixture.paths);
         assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
         assert_eq!(report.devices.len(), 1);
+        assert!(!format!("{report:?}").contains("SERIAL-MUST-NOT-LEAK"));
         let device = &report.devices[0];
         assert_eq!(device.identity.usb(), super::super::WAVE3_USB);
         assert_eq!(device.identity.model(), DeviceModel::Wave3);
@@ -362,14 +356,6 @@ mod tests {
         fs::remove_file(&usb_entry).expect("unlink previous target");
         symlink(other, usb_entry).expect("replace USB target");
         assert_eq!(card_numbers(), [10]);
-    }
-
-    #[test]
-    fn candidate_debug_does_not_contain_serial_attribute() {
-        let fixture = FixtureRoot::new();
-        let report = discover_devices(&DeviceRegistry::default(), &fixture.paths);
-        let debug = format!("{report:?}");
-        assert!(!debug.contains("SERIAL-MUST-NOT-LEAK"));
     }
 
     #[test]

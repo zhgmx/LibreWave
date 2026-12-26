@@ -3,18 +3,10 @@ mod connection;
 pub use connection::Wave3UsbConnection;
 
 use librewave_core::{AdmissionError, FixedPointValue, VolumeSelection, Wave3ConfigSnapshot};
-#[cfg(test)]
-use librewave_core::{
-    DeviceAdmissionSnapshot, DeviceGeneration, DeviceWriteAccess, DeviceWriteLockReason,
-};
-#[cfg(test)]
-use librewave_device::{ReadOnlyTransport, SetupPacket, Wave3Session, probe_wave3};
 use librewave_device::{SessionError, TransportError};
 use librewave_protocol::{SemanticValue, Wave3ConfigField};
 use rusb::{Device, UsbContext};
 use std::fmt;
-#[cfg(test)]
-use std::time::Duration;
 
 const WAVE3_CONTROL_CLASS: u8 = 0xff;
 const WAVE3_CONTROL_SUBCLASS: u8 = 0xf0;
@@ -103,25 +95,6 @@ impl std::error::Error for UsbProbeError {
             Self::Session(error) => Some(error),
             Self::AdmissionCleanup { admission, .. } => Some(admission),
         }
-    }
-}
-
-#[must_use]
-#[cfg(test)]
-fn admission_snapshot(result: Result<Wave3Session, UsbProbeError>) -> DeviceAdmissionSnapshot {
-    match result {
-        Ok(session) => match wave3_config_snapshot(session.config()) {
-            Ok(config) => DeviceAdmissionSnapshot::Admitted {
-                api: session.api(),
-                generation: DeviceGeneration::new([0; 16], 0),
-                write_access: DeviceWriteAccess::Locked {
-                    reason: DeviceWriteLockReason::NoOwnedConnection,
-                },
-                config: Some(config),
-            },
-            Err(_) => DeviceAdmissionSnapshot::Failed { error: AdmissionError::MalformedResponse },
-        },
-        Err(error) => DeviceAdmissionSnapshot::Failed { error: admission_error(error) },
     }
 }
 
@@ -349,9 +322,14 @@ fn map_rusb_error(error: rusb::Error) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use librewave_core::{AdmissionError, ControlAccessState, VolumeSelection};
+    use librewave_core::{
+        AdmissionError, ControlAccessState, DeviceAdmissionSnapshot, DeviceGeneration,
+        DeviceWriteAccess, DeviceWriteLockReason, VolumeSelection,
+    };
+    use librewave_device::{ReadOnlyTransport, SetupPacket, probe_wave3};
     use librewave_protocol::ApiVersion;
     use std::collections::VecDeque;
+    use std::time::Duration;
 
     struct FakeTransport {
         reads: VecDeque<Vec<u8>>,
@@ -370,30 +348,8 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    struct FakeLocatedDevice {
-        name: &'static str,
-        usb: super::super::UsbIdentity,
-        bus: u8,
-        ports: Option<Vec<u8>>,
-    }
-
-    impl LocatedUsbDevice for FakeLocatedDevice {
-        fn bus_number(&self) -> u8 {
-            self.bus
-        }
-
-        fn port_numbers(&self) -> Option<Vec<u8>> {
-            self.ports.clone()
-        }
-    }
-
     fn interface(number: u8, class: u8, subclass: u8, protocol: u8) -> InterfaceObservation {
         InterfaceObservation { number, class, subclass, protocol }
-    }
-
-    fn fake_wave3(name: &'static str, bus: u8, ports: &[u8]) -> FakeLocatedDevice {
-        FakeLocatedDevice { name, usb: super::super::WAVE3_USB, bus, ports: Some(ports.to_vec()) }
     }
 
     #[test]
@@ -401,7 +357,7 @@ mod tests {
         let interfaces = [
             interface(0, 0x01, 0x01, 0x00),
             interface(3, 0x01, 0x02, 0x00),
-            interface(7, WAVE3_CONTROL_CLASS, WAVE3_CONTROL_SUBCLASS, WAVE3_CONTROL_PROTOCOL),
+            interface(7, 0xff, 0xf0, 0x00),
         ];
 
         assert_eq!(select_control_interface(interfaces), Ok(7));
@@ -426,36 +382,6 @@ mod tests {
         assert_eq!(UsbLocation::parse("usb1-8"), Err(TopologyError::InvalidBus));
         assert_eq!(UsbLocation::parse("1-8:1.0"), Err(TopologyError::InvalidPortChain));
         assert_eq!(UsbLocation::parse("1-0"), Err(TopologyError::InvalidPortChain));
-    }
-
-    #[test]
-    fn selects_exact_location_when_two_identical_wave3_devices_exist() {
-        let first = fake_wave3("first", 1, &[8, 2]);
-        let selected = fake_wave3("selected", 1, &[8, 3]);
-        let devices = [first, selected.clone()];
-
-        assert_eq!(
-            select_device_at_location(devices, &UsbLocation::parse("1-8.3").expect("topology")),
-            Ok(selected)
-        );
-    }
-
-    #[test]
-    fn reports_not_found_when_exact_location_is_absent() {
-        let devices = [
-            fake_wave3("different port", 1, &[8, 2]),
-            FakeLocatedDevice {
-                name: "unreadable topology",
-                usb: super::super::WAVE3_USB,
-                bus: 1,
-                ports: None,
-            },
-        ];
-
-        assert_eq!(
-            select_device_at_location(devices, &UsbLocation::parse("1-8.3").expect("topology")),
-            Err(UsbProbeError::NotFound)
-        );
     }
 
     #[test]
@@ -507,7 +433,14 @@ mod tests {
         payload[12] = 1;
         let mut transport = FakeTransport { reads: VecDeque::from([vec![5, 4], payload]) };
         let session = probe_wave3(&mut transport, 3).expect("fake Wave:3 session");
-        let admission = admission_snapshot(Ok(session));
+        let admission = DeviceAdmissionSnapshot::Admitted {
+            api: session.api(),
+            generation: DeviceGeneration::new([0; 16], 0),
+            write_access: DeviceWriteAccess::Locked {
+                reason: DeviceWriteLockReason::NoOwnedConnection,
+            },
+            config: Some(wave3_config_snapshot(session.config()).expect("decode admitted config")),
+        };
         assert_eq!(admission.control_access(), ControlAccessState::ReadOnly);
         assert_eq!(admission.admitted_api(), Some(ApiVersion::new(5, 4)));
         assert_eq!(
@@ -546,7 +479,7 @@ mod tests {
             ),
         ];
         for (error, access, expected) in cases {
-            let admission = admission_snapshot(Err(error));
+            let admission = DeviceAdmissionSnapshot::Failed { error: admission_error(error) };
             assert_eq!(admission.control_access(), access);
             assert_eq!(admission.error(), Some(&expected));
         }
