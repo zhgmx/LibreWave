@@ -169,7 +169,8 @@ pub fn encode_request(request: &RequestEnvelope) -> Result<Vec<u8>, CodecError> 
 }
 
 /// # Errors
-/// Returns an error when the payload is not a valid, strictly shaped request JSON object.
+/// Returns an error unless the payload is a request object or a three-element
+/// array containing the version, request ID and command in that order.
 pub fn decode_request(payload: &[u8]) -> Result<RequestEnvelope, CodecError> {
     serde_json::from_slice(payload).map_err(CodecError::Json)
 }
@@ -181,7 +182,8 @@ pub fn encode_response(response: &ResponseEnvelope) -> Result<Vec<u8>, CodecErro
 }
 
 /// # Errors
-/// Returns an error when the payload is not a valid, strictly shaped response JSON object.
+/// Returns an error unless the payload is a response object or a three-element
+/// array containing the version, request ID and result in that order.
 pub fn decode_response(payload: &[u8]) -> Result<ResponseEnvelope, CodecError> {
     serde_json::from_slice(payload).map_err(CodecError::Json)
 }
@@ -274,9 +276,54 @@ mod tests {
     }
 
     #[test]
+    fn codecs_write_objects_and_read_exact_positional_envelopes() {
+        let request = RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 42,
+            command: Command::GetStatus,
+        };
+        let response = ResponseEnvelope::success(42, Response::AudioAccessChecked);
+        let command = json!("GetStatus");
+        let result = json!({"Ok": "AudioAccessChecked"});
+        let request_frame = encode_request(&request).expect("request");
+        let response_frame = encode_response(&response).expect("response");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request_frame[4..]).expect("request JSON"),
+            json!({"version": PROTOCOL_VERSION, "request_id": 42, "command": command})
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response_frame[4..])
+                .expect("response JSON"),
+            json!({"version": PROTOCOL_VERSION, "request_id": 42, "result": result})
+        );
+        let positional =
+            |value| serde_json::to_vec(&json!([PROTOCOL_VERSION, 42, value])).expect("array");
+        assert_eq!(decode_request(&positional(command)).expect("positional request"), request);
+        assert_eq!(decode_response(&positional(result)).expect("positional response"), response);
+        assert!(decode_request(br#"[1,42,"GetStatus",null]"#).is_err());
+        assert!(decode_response(br#"[1,42,{"Ok":"AudioAccessChecked"},null]"#).is_err());
+        assert!(decode_request(b"[1,42]").is_err());
+        assert!(decode_response(b"[1,42]").is_err());
+    }
+
+    #[test]
     fn strict_request_envelope_rejects_unknown_fields() {
         let payload = br#"{"version":1,"request_id":1,"command":"GetStatus","unexpected":true}"#;
         assert!(matches!(decode_request(payload), Err(CodecError::Json(_))));
+    }
+
+    fn check_version_mismatch(response: ResponseEnvelope, request_id: u64, actual: u16) {
+        assert_eq!(response.version, PROTOCOL_VERSION);
+        assert_eq!(response.request_id, request_id);
+        let error = response.result.expect_err("version mismatch");
+        assert_eq!(
+            error.kind,
+            IpcErrorKind::VersionMismatch { expected: PROTOCOL_VERSION, actual }
+        );
+        assert_eq!(
+            error.message,
+            format!("protocol version {actual} is not supported; expected {PROTOCOL_VERSION}")
+        );
     }
 
     #[test]
@@ -289,7 +336,7 @@ mod tests {
         let response = process_request(request, |_| {
             panic!("version-invalid request reached the command handler")
         });
-        assert_eq!(response.result, Err(IpcError::version_mismatch(PROTOCOL_VERSION + 1)));
+        check_version_mismatch(response, 12, PROTOCOL_VERSION + 1);
     }
 
     #[test]
@@ -489,10 +536,8 @@ mod tests {
             let frame = encode_request(&envelope).expect("valid lifecycle message");
             assert_eq!(decode_request(&frame[4..]).expect("valid lifecycle message"), envelope);
             let old = RequestEnvelope { version: 6, ..envelope };
-            assert_eq!(
-                process_request(old, |_| panic!("old version cannot reach the owner")).result,
-                Err(IpcError::version_mismatch(6))
-            );
+            let rejected = process_request(old, |_| panic!("old version cannot reach the owner"));
+            check_version_mismatch(rejected, 10, 6);
         }
         let mixer = MixerSnapshot::default();
         for response in
