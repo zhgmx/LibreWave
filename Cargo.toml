@@ -52,3 +52,7 @@ undocumented_unsafe_blocks = "deny"
 [profile.dev.package]
 resvg = { opt-level = 3 }
 tiny-skia = { opt-level = 3 }
+
+[profile.test.package]
+librewave-engine = { opt-level = 3 }
+rubato = { opt-level = 3 }
