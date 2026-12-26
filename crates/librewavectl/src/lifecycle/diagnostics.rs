@@ -127,34 +127,34 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         checks
     }
 
+    fn check_build_directories(&self, expected: Option<&Path>, checks: &mut Vec<Check>) {
+        let root = self.paths.installations();
+        let failure = |error: &io::Error| scan_failure("installation directory scan", &root, error);
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => return checks.push(failure(&error)),
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    checks.push(failure(&error));
+                    continue;
+                }
+            };
+            let detail = match expected {
+                Some(active) if path == active => continue,
+                Some(_) => format!("Unexpected build directory: {}", path.display()),
+                None => format!("Unowned build remains at {}.", path.display()),
+            };
+            checks.push(fail("stale build directory", detail));
+        }
+    }
+
     pub(super) fn stale_artifact_checks(&self, manifest: &Manifest) -> Vec<Check> {
         let mut checks = Vec::new();
-        match fs::read_dir(self.paths.installations()) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) if entry.path() != manifest.active_build_directory => {
-                            checks.push(fail(
-                                "stale build directory",
-                                format!("Unexpected build directory: {}", entry.path().display()),
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(error) => checks.push(scan_failure(
-                            "installation directory scan",
-                            &self.paths.installations(),
-                            &error,
-                        )),
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => checks.push(scan_failure(
-                "installation directory scan",
-                &self.paths.installations(),
-                &error,
-            )),
-        }
+        self.check_build_directories(Some(&manifest.active_build_directory), &mut checks);
         for root in temporary_scan_roots(&self.paths, Some(manifest)) {
             inspect_temporary_directory(&root, &mut checks);
         }
@@ -186,29 +186,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
                 Err(error) => checks.push(scan_failure(name, &path, &error)),
             }
         }
-        match fs::read_dir(self.paths.installations()) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => checks.push(fail(
-                            "stale build directory",
-                            format!("Unowned build remains at {}.", entry.path().display()),
-                        )),
-                        Err(error) => checks.push(scan_failure(
-                            "installation directory scan",
-                            &self.paths.installations(),
-                            &error,
-                        )),
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => checks.push(scan_failure(
-                "installation directory scan",
-                &self.paths.installations(),
-                &error,
-            )),
-        }
+        self.check_build_directories(None, &mut checks);
         for root in temporary_scan_roots(&self.paths, None) {
             inspect_temporary_directory(&root, &mut checks);
         }

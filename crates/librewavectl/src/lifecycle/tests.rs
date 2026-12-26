@@ -739,18 +739,24 @@ fn doctor_reports_invalid_journal_and_manifest_state_as_failed_checks() {
 }
 
 #[test]
-fn doctor_fails_when_the_safety_gated_unit_is_enabled_or_active() {
+fn doctor_rejects_enabled_units_but_allows_an_active_manual_session() {
     let fixture = Fixture::new();
-    let paths = test_paths(&fixture.root);
-    let lifecycle = Lifecycle::new(
-        paths.clone(),
-        TestUdev { expected: paths.udev_rule, events: Vec::new() },
-        TestUnitInspector { enabled: true, active: true },
-        TestProcessInspector::default(),
-    );
-    assert!(lifecycle.doctor(None).iter().any(|check| {
-        check.name == "systemd user unit state" && check.state == CheckState::Fail
-    }));
+    let mut lifecycle = fixture.lifecycle();
+    for (enabled, active, state, detail) in [
+        (true, false, CheckState::Fail, "Automatic daemon startup is enabled"),
+        (false, true, CheckState::Pass, "The installed daemon is running"),
+        (true, true, CheckState::Fail, "Automatic daemon startup is enabled"),
+        (false, false, CheckState::Pass, "The unit is disabled and inactive"),
+    ] {
+        lifecycle.unit_inspector = TestUnitInspector { enabled, active };
+        let check = lifecycle
+            .doctor(None)
+            .into_iter()
+            .find(|check| check.name == "systemd user unit state")
+            .unwrap();
+        assert_eq!(check.state, state);
+        assert!(check.detail.starts_with(detail), "{}", check.detail);
+    }
 }
 
 #[test]

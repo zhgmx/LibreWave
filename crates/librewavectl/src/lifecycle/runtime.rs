@@ -8,11 +8,13 @@ use super::model::{Manifest, OwnedKind, Snapshot};
 use super::system::{
     ProcessInspector, ProductionProcessInspector, ProductionUnitInspector, UnitInspector, UnitState,
 };
-use super::validation::{validate_manifest, validate_parent_chain};
+use super::validation::{valid_hash, validate_manifest, validate_parent_chain};
 use librewave_core::{Command, MixerInactiveReason, MixerRuntimeState, ServiceState};
 use librewave_ipc::Response;
 use librewave_platform_linux::audio_policy::Wave3AudioPolicy;
-use librewave_platform_linux::ipc::{Client, ClientError, configured_socket_path};
+use librewave_platform_linux::ipc::{
+    Client, ClientError, configured_socket_path, default_socket_path,
+};
 use librewave_platform_linux::operation_lock::OperationLock;
 use librewave_platform_linux::{SessionOperation, session_operation};
 use serde::{Deserialize, Serialize};
@@ -76,10 +78,11 @@ impl RuntimeHost for ProductionHost {
         Ok(())
     }
     fn verify_ipc_released(&mut self) -> io::Result<()> {
-        if checked_exists(&configured_socket_path())? {
+        let socket = default_socket_path();
+        if checked_exists(&socket)? {
             return Err(io::Error::other(format!(
                 "the stopped daemon left its IPC path at {}; retain ownership and inspect this path",
-                configured_socket_path().display(),
+                socket.display(),
             )));
         }
         Ok(())
@@ -112,7 +115,7 @@ impl RuntimeHost for ProductionHost {
         session_operation(operation)
     }
     fn request(&mut self, command: Command) -> io::Result<Response> {
-        Client::new(configured_socket_path()).request(command).map_err(|error| {
+        Client::new(default_socket_path()).request(command).map_err(|error| {
             let kind = if matches!(error, ClientError::Connection { .. }) {
                 io::ErrorKind::ConnectionRefused
             } else {
@@ -144,7 +147,7 @@ pub(super) fn run(arguments: &[String], output: &mut impl Write) -> io::Result<i
         )?;
         return Ok(0);
     }
-    if configured_socket_path() != librewave_platform_linux::ipc::default_socket_path() {
+    if configured_socket_path() != default_socket_path() {
         return Err(invalid(
             "installed service lifecycle requires the normal session socket; unset LIBREWAVE_SOCKET",
         ));
@@ -180,22 +183,14 @@ pub(super) fn run(arguments: &[String], output: &mut impl Write) -> io::Result<i
 }
 
 fn parse_start(arguments: &[String]) -> io::Result<Option<PathBuf>> {
-    let mut suspended = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        match arguments[index].as_str() {
-            "--suspend-config" if suspended.is_none() => {
-                index += 1;
-                suspended =
-                    Some(PathBuf::from(arguments.get(index).ok_or_else(|| {
-                        invalid("--suspend-config requires an absolute file path")
-                    })?));
-            }
-            _ => return Err(invalid("unknown or repeated start option")),
+    match arguments {
+        [] => Ok(None),
+        [option, path] if option == "--suspend-config" => Ok(Some(path.into())),
+        [option] if option == "--suspend-config" => {
+            Err(invalid("--suspend-config requires an absolute file path"))
         }
-        index += 1;
+        _ => Err(invalid("unknown or repeated start option")),
     }
-    Ok(suspended)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -722,12 +717,7 @@ fn read_record(paths: &InstallPaths, manifest: &Manifest) -> io::Result<Option<R
             if saved.kind != Some(OwnedKind::File)
                 || saved.saved_content.as_ref() != Some(&backup_path(paths))
                 || saved.link_target.is_some()
-                || !saved.sha256.as_deref().is_some_and(|hash| {
-                    hash.len() == 64
-                        && hash
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                })
+                || !saved.sha256.as_deref().is_some_and(valid_hash)
                 || saved.mode.is_none_or(|mode| mode > 0o777)
             {
                 return Err(io::Error::other("runtime backup metadata is not exact"));
@@ -869,28 +859,38 @@ fn diagnose_running(manifest: &Manifest, host: &mut impl RuntimeHost) -> io::Res
     let Response::AudioEndpoints { names } = host.request(Command::GetAudioEndpoints)? else {
         return Err(unexpected());
     };
+    check_endpoints(&mixer.profile, &names)?;
+    request_kind(host, Command::GetDesktopDefaults, |response| {
+        matches!(response, Response::DesktopDefaults { .. })
+    })
+}
+
+fn check_endpoints(profile: &librewave_core::MixerProfile, names: &[String]) -> io::Result<()> {
+    let inputs: Vec<_> = profile
+        .sources
+        .iter()
+        .filter(|source| source.role == librewave_core::SourceRole::Software)
+        .map(|source| format!("librewave.input.{}", source.controls.source()))
+        .collect();
     for name in [
         "librewave.system",
         "librewave.microphone",
         "librewave.monitor-mix",
         "librewave.stream-mix",
-    ] {
+    ]
+    .into_iter()
+    .chain(inputs.iter().map(String::as_str))
+    {
         if names.iter().filter(|observed| observed.as_str() == name).count() != 1 {
             return Err(io::Error::other(format!("expected one product node: {name}")));
         }
     }
-    for source in mixer
-        .profile
-        .sources
-        .iter()
-        .filter(|source| source.role == librewave_core::SourceRole::Software)
-    {
-        let name = format!("librewave.input.{}", source.controls.source());
-        if names.iter().filter(|observed| **observed == name).count() != 1 {
-            return Err(io::Error::other(format!("expected one product node: {name}")));
-        }
+    if let Some(stale) = names.iter().find(|name| {
+        name.strip_prefix("librewave.input.")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            && !inputs.contains(name)
+    }) {
+        return Err(io::Error::other(format!("unexpected product node: {stale}")));
     }
-    request_kind(host, Command::GetDesktopDefaults, |response| {
-        matches!(response, Response::DesktopDefaults { .. })
-    })
+    Ok(())
 }
