@@ -311,11 +311,18 @@ mod tests {
                     assert!(actions.iter().any(|value| value == action), "{action} on {label}");
                 }
             }
-            assert!(nodes.values().any(|node| {
-                let aria = &node["aria"];
-                aria["role"] == "Button"
-                    && aria["label"].as_str().is_some_and(|label| label.ends_with("Test Player"))
-            }));
+            for identity in ["App ID · org.test.Player", "Executable · player"] {
+                assert!(
+                    nodes.values().any(|node| {
+                        let aria = &node["aria"];
+                        aria["role"] == "Button"
+                            && aria["label"].as_str().is_some_and(|label| {
+                                label.contains(identity) && label.ends_with("Test Player")
+                            })
+                    }),
+                    "{identity}"
+                );
+            }
         }
     }
 

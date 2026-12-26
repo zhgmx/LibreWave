@@ -24,6 +24,8 @@ Game starts with low latency on in new and reset mixers. Existing inputs keep th
 2. Select the pencil on the input.
 3. Choose a playing or installed application. For an unlisted app, use the file picker to select its desktop entry or executable.
 
+If the app is playing, choose its **Active** entry. For an idle app you may see both **App ID** and **Executable**. Choose the identity the app reports when it plays. Each creates a separate rule. An executable rule covers every stream identified by that executable name, even if several apps share it.
+
 Type to filter the list. Press `↓` to highlight a result, then `Enter` to select it. Pressing `Enter` in the search field saves the text as an app ID or executable name. Press `Esc` to close the picker.
 
 The rule applies to the whole application, including all browser tabs. The first sounds may play through the previous input. WirePlumber can block the move.
