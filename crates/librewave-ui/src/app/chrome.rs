@@ -140,6 +140,8 @@ impl Shell {
         } else if event.keystroke.key == "escape" && this.channel.is_some() {
             this.close_channel(window, cx);
             cx.stop_propagation();
+        } else if this.level_gesture.is_some() {
+            cx.stop_propagation();
         } else if event.keystroke.key == "tab" {
             if event.keystroke.modifiers.shift {
                 window.focus_prev(cx);
