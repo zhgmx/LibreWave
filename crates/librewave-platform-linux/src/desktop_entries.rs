@@ -16,10 +16,11 @@ pub struct InstalledApplication {
 impl InstalledApplication {
     #[must_use]
     pub fn stream_identity(&self) -> Option<ApplicationId> {
-        match &self.executable {
-            Some(executable) => InputName::try_new(executable).ok().map(ApplicationId::Executable),
-            None => InputName::try_new(&self.id).ok().map(ApplicationId::Desktop),
-        }
+        self.executable
+            .as_deref()
+            .and_then(|name| InputName::try_new(name).ok())
+            .map(ApplicationId::Executable)
+            .or_else(|| InputName::try_new(&self.id).ok().map(ApplicationId::Desktop))
     }
 
     #[must_use]
@@ -347,6 +348,26 @@ mod tests {
         let fields = visible_entry("[Desktop Entry]\nType=Application\nName=X\nCategories=Game;")
             .expect("entry");
         assert_eq!(fields.categories, ["Game"]);
+    }
+
+    #[test]
+    fn a_long_program_name_still_allows_a_first_run_desktop_assignment() {
+        let program = "é".repeat(33);
+        let mut app = InstalledApplication {
+            id: "org.test.Game".into(),
+            name: "Game".into(),
+            executable: executable(&format!(r#""/opt/My Games/{program}" %U"#)),
+            icon: None,
+            categories: vec!["Game".into()],
+        };
+        assert_eq!(app.executable.as_deref(), Some(program.as_str()));
+        assert_eq!(app.default_input(), Some(DefaultInput::Game));
+        assert_eq!(
+            app.stream_identity(),
+            Some(ApplicationId::Desktop(InputName::try_new(&app.id).expect("ID")))
+        );
+        app.id = program;
+        assert_eq!(app.stream_identity(), None);
     }
 
     #[test]
