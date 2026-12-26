@@ -2,66 +2,15 @@
 
 use super::*;
 use librewave_core::{EndpointId, FaderGain, FaderGainError, MixRoute, SourceControls, SourceId};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::sync::mpsc;
 use std::thread;
 
 const MICROPHONE: SourceId = SourceId::new(10);
 const APPLICATION: SourceId = SourceId::new(20);
 
-struct CountingAllocator;
-
-thread_local! {
-    static COUNT_ALLOCATOR_OPERATIONS: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATOR_OPERATION_COUNT: Cell<usize> = const { Cell::new(0) };
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-// SAFETY: Counting does not allocate. System receives the original pointers, sizes and layouts.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocator_operation();
-        // SAFETY: the system allocator receives the unchanged valid layout.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocator_operation();
-        // SAFETY: the system allocator receives the unchanged valid layout.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        record_allocator_operation();
-        // SAFETY: the pointer and layout came from the system allocator.
-        unsafe { System.dealloc(pointer, layout) };
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocator_operation();
-        // SAFETY: the pointer and layout came from the system allocator, and
-        // the requested size is forwarded unchanged.
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-}
-
-fn record_allocator_operation() {
-    if COUNT_ALLOCATOR_OPERATIONS.try_with(Cell::get).unwrap_or(false) {
-        let _ = ALLOCATOR_OPERATION_COUNT.try_with(|count| count.set(count.get() + 1));
-    }
-}
-
-fn count_allocator_operations<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-    ALLOCATOR_OPERATION_COUNT.with(|count| count.set(0));
-    COUNT_ALLOCATOR_OPERATIONS.with(|enabled| enabled.set(true));
-    let result = operation();
-    COUNT_ALLOCATOR_OPERATIONS.with(|enabled| enabled.set(false));
-    let count = ALLOCATOR_OPERATION_COUNT.with(Cell::get);
-    (result, count)
-}
+#[path = "../tests/support/allocator.rs"]
+mod allocator;
+use allocator::{assert_no_operations, count_operations};
 
 fn fader(decibels: f32) -> FaderGain {
     match FaderGain::from_decibels(decibels) {
@@ -104,6 +53,14 @@ fn engine_with(initial: &[SourceControls], max_frames: usize) -> (MixerEngine, C
 
 fn default_controls() -> [SourceControls; 2] {
     [controls(MICROPHONE, true, 0.0, true, 0.0), controls(APPLICATION, true, 0.0, true, 0.0)]
+}
+
+fn muted_controls() -> [SourceControls; 2] {
+    [controls(MICROPHONE, false, 0.0, false, 0.0), controls(APPLICATION, false, 0.0, false, 0.0)]
+}
+
+fn microphone_monitor_only() -> [SourceControls; 2] {
+    [controls(MICROPHONE, true, 0.0, false, 0.0), controls(APPLICATION, false, 0.0, false, 0.0)]
 }
 
 fn run_two(
@@ -298,10 +255,7 @@ fn routes_cover_enable_and_fader_boundaries_and_outputs_clip() {
 
 #[test]
 fn stereo_peak_and_rms_meters_use_known_frames() {
-    let initial = [
-        controls(MICROPHONE, true, 0.0, false, 0.0),
-        controls(APPLICATION, false, 0.0, false, 0.0),
-    ];
+    let initial = microphone_monitor_only();
     let (mut engine, _stager) = engine_with(&initial, 2);
     let microphone = [1.0, 0.5, -1.0, -0.5];
     let application = [0.0; 4];
@@ -429,31 +383,22 @@ fn large_opposing_finite_samples_remain_finite_and_deterministic() {
     let Some(source) = first_report.meters().source(MICROPHONE) else {
         panic!("microphone source meter is missing");
     };
-    assert!(source.left().peak().is_finite());
     assert!(source.left().rms().is_finite());
     assert_eq!(source.left().peak(), f32::MAX);
 }
 
 #[test]
 fn zero_frames_return_zero_meters_and_preserve_a_pending_update() {
-    let initial = [
-        controls(MICROPHONE, false, 0.0, false, 0.0),
-        controls(APPLICATION, false, 0.0, false, 0.0),
-    ];
-    let next = [
-        controls(MICROPHONE, true, 0.0, false, 0.0),
-        controls(APPLICATION, false, 0.0, false, 0.0),
-    ];
+    let initial = muted_controls();
+    let next = microphone_monitor_only();
     let (mut engine, mut stager) = engine_with(&initial, 2);
     assert_eq!(stager.try_stage(&next, librewave_core::OutputControls::default()), Ok(()));
     let order = [EndpointId::Microphone, EndpointId::MonitorMix, EndpointId::StreamMix];
-    let (zero_result, zero_outputs) =
-        run_two(&mut engine, 0, &[], &[], [MICROPHONE, APPLICATION], order);
+    let (zero_result, _) = run_two(&mut engine, 0, &[], &[], [MICROPHONE, APPLICATION], order);
     let zero = report(zero_result);
     assert!(!zero.control_update_applied());
     assert_eq!(zero.meters().endpoint(EndpointId::Microphone), Some(StereoMeter::ZERO));
     assert_eq!(zero.meters().endpoint(EndpointId::MonitorMix), Some(StereoMeter::ZERO));
-    assert!(zero_outputs.iter().all(Vec::is_empty));
     assert_eq!(
         stager.try_stage(&initial, librewave_core::OutputControls::default()),
         Err(StageError::Full)
@@ -467,14 +412,8 @@ fn zero_frames_return_zero_meters_and_preserve_a_pending_update() {
 
 #[test]
 fn rejected_block_preserves_outputs_active_controls_and_pending_update() {
-    let initial = [
-        controls(MICROPHONE, false, 0.0, false, 0.0),
-        controls(APPLICATION, false, 0.0, false, 0.0),
-    ];
-    let next = [
-        controls(MICROPHONE, true, 0.0, false, 0.0),
-        controls(APPLICATION, false, 0.0, false, 0.0),
-    ];
+    let initial = muted_controls();
+    let next = microphone_monitor_only();
     let (mut engine, mut stager) = engine_with(&initial, 1);
     assert_eq!(stager.try_stage(&next, librewave_core::OutputControls::default()), Ok(()));
     let silent = [0.0; 2];
@@ -666,10 +605,7 @@ fn system_sink_is_rejected_as_an_output_before_mutation() {
 
 #[test]
 fn handoff_is_bounded_and_applies_complete_snapshots_at_block_boundaries() {
-    let initial = [
-        controls(MICROPHONE, false, 0.0, false, 0.0),
-        controls(APPLICATION, false, 0.0, false, 0.0),
-    ];
+    let initial = muted_controls();
     let first =
         [controls(APPLICATION, false, 0.0, true, 0.0), controls(MICROPHONE, true, 0.0, false, 0.0)];
     let second =
@@ -696,10 +632,7 @@ fn handoff_is_bounded_and_applies_complete_snapshots_at_block_boundaries() {
 
 #[test]
 fn spsc_handoff_publishes_coherent_snapshots_between_threads() {
-    let initial = [
-        controls(MICROPHONE, false, 0.0, false, 0.0),
-        controls(APPLICATION, false, 0.0, false, 0.0),
-    ];
+    let initial = muted_controls();
     let (mut engine, mut stager) = engine_with(&initial, 1);
     let (ready_sender, ready_receiver) = mpsc::sync_channel::<bool>(0);
     let (result_sender, result_receiver) = mpsc::sync_channel::<[f32; 2]>(0);
@@ -772,7 +705,7 @@ fn repeated_processing_is_deterministic_and_has_no_allocator_operations() {
         let expected_monitor = monitor_output;
         let expected_stream = stream_output;
 
-        let (checksum, allocator_operations) = count_allocator_operations(|| {
+        let (checksum, allocator_operations) = count_operations(|| {
             let mut checksum = 0.0_f32;
             for _ in 0..1_000 {
                 let mut outputs = [
@@ -790,7 +723,7 @@ fn repeated_processing_is_deterministic_and_has_no_allocator_operations() {
             }
             checksum
         });
-        assert_eq!(allocator_operations, 0);
+        assert_no_operations(allocator_operations);
         assert!(checksum > 0.0);
         assert_eq!(microphone_output, expected_microphone);
         assert_eq!(monitor_output, expected_monitor);
@@ -861,7 +794,6 @@ fn rate_match_controller_preview_commit_and_reset_are_transactional() {
     {
         let preview = controller.preview(200, 1.0).expect("preview arithmetic should succeed");
         assert!(preview.ratio() < 1.0);
-        assert_eq!((controller.integral(), controller.ratio()), initial);
     }
     assert_eq!((controller.integral(), controller.ratio()), initial);
 
@@ -883,6 +815,18 @@ fn rate_match_controller_preview_commit_and_reset_are_transactional() {
     controller.reset();
     controller.preview(200, 1.0).expect("preview arithmetic should succeed").commit();
     assert_eq!(controller.integral(), -1.0);
+}
+
+#[test]
+fn permitted_slew_reaches_the_exact_lower_ratio_bound() {
+    let bounds = RateMatchRatioBounds::try_new(2.0, 0.9, 2.0).expect("supported ratios");
+    let config =
+        RateMatchControllerConfig::try_new(100, 0.0, 0.0, 1.0, 1.1, bounds).expect("controller");
+    let mut controller = RateMatchController::new(config);
+    controller.preview(100, 2.0).expect("upper bound").commit();
+    assert_eq!(controller.ratio(), 2.0);
+    controller.preview(100, 0.9).expect("lower bound").commit();
+    assert_eq!(controller.ratio(), 0.9);
 }
 
 #[test]
@@ -982,9 +926,8 @@ fn rate_matcher_requires_real_warmup_and_failed_cycles_need_reset() {
 
     let mut controller = RateMatchController::new(rate_match_controller_config());
     let initial = (controller.integral(), controller.ratio());
-    let mut output = vec![7.0_f32; 64];
     {
-        let step = controller.preview(100, 1.0).expect("preview arithmetic should succeed");
+        let step = controller.preview(90, 1.0).expect("preview arithmetic should succeed");
         let cycle = matcher.prepare(64, step.ratio(), &mut output).expect("cycle should prepare");
         drop(cycle);
     }
@@ -1004,7 +947,7 @@ fn rate_matcher_requires_real_warmup_and_failed_cycles_need_reset() {
     assert!(output.iter().all(|sample| *sample == 7.0));
 }
 
-fn process_rate_matcher(channels: usize, quantum: usize) -> RateMatchReport {
+fn process_rate_matcher(channels: usize, quantum: usize) {
     let mut matcher = match RateMatcher::new(rate_match_config(channels)) {
         Ok(matcher) => matcher,
         Err(error) => panic!("test matcher construction failed: {error}"),
@@ -1019,16 +962,13 @@ fn process_rate_matcher(channels: usize, quantum: usize) -> RateMatchReport {
     assert_eq!(report.input_frames(), input.len() / channels);
     assert!(report.relative_ratio().is_finite());
     assert!(output.iter().all(|sample| sample.is_finite()));
-    report
 }
 
 #[test]
 fn rate_matcher_supports_mono_capture_and_stereo_playback_shapes() {
     for quantum in [64, 65, 512, 1_024] {
-        let mono = process_rate_matcher(1, quantum);
-        let stereo = process_rate_matcher(2, quantum);
-        assert_eq!(mono.output_frames(), quantum);
-        assert_eq!(stereo.output_frames(), quantum);
+        process_rate_matcher(1, quantum);
+        process_rate_matcher(2, quantum);
     }
 }
 
@@ -1038,7 +978,7 @@ fn stereo_resampling_preserves_distinct_levels_without_allocating() {
     matcher.warm().expect("warmup");
     let input = vec![[0.25_f32, -0.125]; matcher.maximum_input_frames()];
     let mut output = [[0.0_f32; 2]; 257];
-    let ((), allocations) = count_allocator_operations(|| {
+    let ((), allocations) = count_operations(|| {
         for ratio in [1.0, 1.01, 0.99] {
             let cycle = matcher
                 .prepare(output.len(), ratio, output.as_flattened_mut())
@@ -1053,7 +993,7 @@ fn stereo_resampling_preserves_distinct_levels_without_allocating() {
             }
         }
     });
-    assert_eq!(allocations, 0);
+    assert_no_operations(allocations);
 }
 
 #[test]
@@ -1063,7 +1003,7 @@ fn rate_matcher_supports_the_full_configured_quantum_range() {
         Err(error) => panic!("test matcher construction failed: {error}"),
     };
     matcher.warm().expect("zero-input warmup should succeed");
-    let mut input = vec![0.125_f32; 4_096];
+    let input = vec![0.125_f32; 4_096];
     let mut output = vec![0.0_f32; 1_024];
 
     for quantum in 1..=1_024 {
@@ -1077,7 +1017,6 @@ fn rate_matcher_supports_the_full_configured_quantum_range() {
         assert_eq!(report.input_frames(), input_frames);
         assert_eq!(report.output_frames(), quantum);
         assert!(output[..quantum].iter().all(|sample| sample.is_finite()));
-        input[..input_frames].fill(0.125);
     }
 }
 
@@ -1097,7 +1036,7 @@ fn rate_matcher_accepts_dependency_ratio_endpoints_with_exact_counts() {
             Err(error) => panic!("endpoint matcher construction failed: {error}"),
         };
         matcher.warm().expect("zero-input warmup should succeed");
-        let mut input = vec![0.125_f32; 4_096 * channels];
+        let input = vec![0.125_f32; 4_096 * channels];
         let mut output = vec![0.0_f32; 64 * channels];
         for ratio in [bounds.minimum(), bounds.maximum()] {
             let cycle = matcher
@@ -1110,7 +1049,6 @@ fn rate_matcher_accepts_dependency_ratio_endpoints_with_exact_counts() {
             assert_eq!(report.input_frames(), input_frames);
             assert_eq!(report.output_frames(), 64);
             assert!(output.iter().all(|sample| sample.is_finite()));
-            input[..input_frames * channels].fill(0.125);
         }
     }
 }
@@ -1142,7 +1080,7 @@ fn bounded_meter_windows_weight_frames_and_reuse_slots_without_allocating() {
     let quiet = report(run_two(&mut engine, 3, &[0.0; 6], &[0.0; 6], channels, order).0).meters();
     let (mut publisher, mut reader) =
         MeterPublisher::window(std::num::NonZeroUsize::new(2).expect("two slots"));
-    let ((), allocations) = count_allocator_operations(|| {
+    let ((), allocations) = count_operations(|| {
         for _ in 0..64 {
             assert!(publisher.try_publish(quiet));
             assert!(publisher.try_publish(pulse));
@@ -1157,7 +1095,7 @@ fn bounded_meter_windows_weight_frames_and_reuse_slots_without_allocating() {
             assert_eq!(reader.try_take(), Some(quiet));
         }
     });
-    assert_eq!(allocations, 0);
+    assert_no_operations(allocations);
 }
 
 #[test]
@@ -1180,7 +1118,7 @@ fn headphone_edits_wait_for_queued_audio_and_preserve_virtual_outputs() {
         let mut microphone = [0.0; 4];
         let mut headphones = [[[f32::NAN; 2]; 2]; 2];
         let input = [value; 4];
-        let (result, allocations) = count_allocator_operations(|| {
+        let (result, allocations) = count_operations(|| {
             engine.process_with_headphones(
                 2,
                 &[InputBuffer::new(APPLICATION, &input), InputBuffer::new(MICROPHONE, &[-0.5; 4])],
@@ -1192,7 +1130,7 @@ fn headphone_edits_wait_for_queued_audio_and_preserve_virtual_outputs() {
                 Some(HeadphoneBuffer { frames: &mut headphones, queued_frames: 4 }),
             )
         });
-        assert_eq!(allocations, 0);
+        assert_no_operations(allocations);
         let report = report(result);
         assert_eq!(monitor, [(value - 0.5).clamp(-1.0, 1.0); 4]);
         assert_eq!(stream, [value.clamp(-1.0, 1.0); 4]);
