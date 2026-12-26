@@ -505,9 +505,9 @@ impl Shell {
         let key = format!("fader-{}-{target}", id.get());
         let label = format!("{} {mix} level", source.name);
         let shown = self
-            .shown_edit()
-            .and_then(MixerEdit::input)
-            .filter(|edit| {
+            .shown_edits()
+            .filter_map(MixerEdit::input)
+            .find(|edit| {
                 edit.source == id && (edit.target == target || self.linked_faders.contains(&id))
             })
             .map_or(route.fader(), |edit| edit.fader);
@@ -630,8 +630,8 @@ impl Shell {
         let key = name.to_lowercase();
         let route = snapshot.mixer.profile.outputs.route(target);
         let shown = self
-            .shown_edit()
-            .and_then(|edit| match edit {
+            .shown_edits()
+            .find_map(|edit| match edit {
                 MixerEdit::Output { target: current, fader } if current == target => Some(fader),
                 _ => None,
             })

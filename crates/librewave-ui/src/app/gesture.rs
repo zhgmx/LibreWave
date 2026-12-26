@@ -127,7 +127,7 @@ impl Shell {
         notches: i32,
         cx: &mut gpui::Context<Self>,
     ) {
-        let shown = self.shown_edit().filter(|edit| edit_control(*edit) == Some(control));
+        let shown = self.shown_edits().find(|edit| edit_control(*edit) == Some(control));
         if let Some(edit) = step(shown, notches) {
             self.send_fader(edit, cx);
         }

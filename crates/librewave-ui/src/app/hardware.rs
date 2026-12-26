@@ -114,8 +114,8 @@ impl Shell {
                     && self.settings_modal.is_none()
                     && !self.busy();
                 let shown = |kind: fn(Wave3Control) -> Option<FixedPointValue>, value| {
-                    self.shown_edit()
-                        .and_then(|edit| match edit {
+                    self.shown_edits()
+                        .find_map(|edit| match edit {
                             MixerEdit::Hardware { device: id, control } if id == device.id => {
                                 kind(control)
                             }
