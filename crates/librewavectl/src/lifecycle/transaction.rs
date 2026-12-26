@@ -4,8 +4,8 @@ use super::engine::{
 };
 use super::fs_ops::{
     atomic_copy_new, atomic_json, checked_exists, matches_snapshot_destination, prepare_snapshot,
-    read_json, remove_if_exists, remove_if_unused, remove_transaction_files, restore_snapshot,
-    restore_udev_snapshot, verify_saved_snapshots,
+    read_json, remove_if_exists, remove_transaction_files, restore_snapshot, restore_udev_snapshot,
+    verify_saved_snapshots,
 };
 use super::hash;
 use super::model::{Journal, Manifest, Operation, OwnedKind, OwnedPath, Phase, Snapshot};
@@ -34,20 +34,15 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         };
         self.validate_recovery_linkage(&journal)?;
         match (&journal.operation, &journal.phase) {
-            (Operation::Setup, Phase::Prepared) => {
-                remove_uncommitted_originals(&journal)?;
-                remove_transaction_files(
-                    &self.paths.state_root.join("transactions/setup"),
-                    &journal.rollback_paths,
-                )?;
-                remove_if_exists(&self.paths.journal())
+            (Operation::Setup, Phase::Prepared | Phase::RolledBack) => {
+                self.discard_setup_files(&journal)
             }
             (Operation::Setup, Phase::Applied)
                 if self.read_manifest()?.as_ref() == journal.next.as_ref() =>
             {
                 self.finish_setup_recovery(&journal)
             }
-            (Operation::Setup, Phase::BackedUp | Phase::Applied) => self.rollback_setup(&journal),
+            (Operation::Setup, Phase::BackedUp | Phase::Applied) => self.rollback_setup(journal),
             (Operation::Setup, Phase::ManifestSwitched | Phase::Committed) => {
                 self.finish_setup_recovery(&journal)
             }
@@ -57,11 +52,8 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         }
     }
 
-    pub(super) fn recover_for_uninstall(&mut self) -> io::Result<()> {
-        let Some(journal) = self.read_journal()? else {
-            return Ok(());
-        };
-        self.validate_recovery_linkage(&journal)?;
+    pub(super) fn recover_for_uninstall(&mut self, journal: &Journal) -> io::Result<()> {
+        self.validate_recovery_linkage(journal)?;
         if journal.operation == Operation::Setup {
             self.recover_for_setup()?;
             return Ok(());
@@ -90,8 +82,6 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
                 remove_manifest_backups(previous)?;
                 self.verify_uninstalled(previous)?;
                 remove_if_exists(&self.paths.journal())?;
-                remove_if_unused(&self.paths.backup_root())?;
-                remove_if_unused(&self.paths.state_root)?;
                 return Ok(());
             }
             self.write_manifest(previous)?;
@@ -105,7 +95,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
             if let Some(old) = journal.previous.as_ref() {
                 remove_superseded_build(old, next)?;
             }
-            self.remove_stale_installations(next)?;
+            self.verify_no_stale_installations(next)?;
         }
         remove_transaction_files(
             &self.paths.state_root.join("transactions/setup"),
@@ -120,7 +110,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
     fn validate_recovery_linkage(&self, journal: &Journal) -> io::Result<()> {
         let current = self.read_manifest()?;
         let linked = match (&journal.operation, &journal.phase) {
-            (Operation::Setup, Phase::Prepared | Phase::BackedUp)
+            (Operation::Setup, Phase::Prepared | Phase::BackedUp | Phase::RolledBack)
             | (Operation::Uninstall, Phase::Prepared) => {
                 current.as_ref() == journal.previous.as_ref()
             }
@@ -146,7 +136,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         }
     }
 
-    pub(super) fn rollback_setup(&mut self, journal: &Journal) -> io::Result<()> {
+    pub(super) fn rollback_setup(&mut self, mut journal: Journal) -> io::Result<()> {
         let next = journal.next.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "setup journal has no next manifest")
         })?;
@@ -181,6 +171,12 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
             None => remove_if_exists(&self.paths.manifest())?,
         }
         self.unit_inspector.reload()?;
+        journal.phase = Phase::RolledBack;
+        self.write_journal(&journal)?;
+        self.discard_setup_files(&journal)
+    }
+
+    fn discard_setup_files(&self, journal: &Journal) -> io::Result<()> {
         remove_uncommitted_originals(journal)?;
         remove_transaction_files(
             &self.paths.state_root.join("transactions/setup"),

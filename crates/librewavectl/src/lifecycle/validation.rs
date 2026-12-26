@@ -123,7 +123,6 @@ pub(super) fn validate_lifecycle_paths(paths: &InstallPaths) -> io::Result<()> {
         &paths.backup_root(),
         &paths.state_root.join("transactions/setup"),
     ] {
-        validate_absolute(path)?;
         validate_parent_chain(path, paths)?;
     }
     Ok(())
@@ -205,18 +204,8 @@ pub(super) fn validate_journal(journal: &Journal, paths: &InstallPaths) -> io::R
 }
 
 fn validate_setup_journal(journal: &Journal, paths: &InstallPaths) -> io::Result<()> {
-    if journal.purge_profiles
-        || journal.udev_refresh_pending
-        || !matches!(
-            journal.phase,
-            Phase::Prepared
-                | Phase::BackedUp
-                | Phase::Applied
-                | Phase::ManifestSwitched
-                | Phase::Committed
-        )
-    {
-        return Err(invalid_data("setup journal contains a profile purge request"));
+    if journal.purge_profiles || journal.udev_refresh_pending {
+        return Err(invalid_data("setup journal contains uninstall state"));
     }
     let next =
         journal.next.as_ref().ok_or_else(|| invalid_data("setup journal has no next manifest"))?;
@@ -319,7 +308,6 @@ fn validate_snapshot(
 ) -> io::Result<()> {
     validate_absolute(&snapshot.destination)?;
     if let Some(saved) = snapshot.saved_content.as_ref() {
-        validate_absolute(saved)?;
         validate_parent_chain(saved, paths)?;
     }
     let destination_allowed = snapshot.destination == paths.udev_rule

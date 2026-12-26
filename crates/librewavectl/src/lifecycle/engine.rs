@@ -202,28 +202,25 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
             fs::write(path, content)?;
         }
         if let Err(error) = self.apply_manifest(&next, request, &journal.rollback_paths) {
-            return Err(self.failed_setup(&journal, error));
+            return Err(self.failed_setup(journal, error));
         }
         if let Err(error) = self.unit_inspector.reload() {
-            return Err(self.failed_setup(&journal, error));
+            return Err(self.failed_setup(journal, error));
         }
         for owned in &next.owned_paths {
-            let verification = self.matches_owned(owned);
-            if !matches!(verification, Ok(true)) {
-                let detail = match verification {
-                    Ok(false) => "does not match its manifest".to_owned(),
-                    Err(error) => error.to_string(),
-                    Ok(true) => unreachable!(),
-                };
-                let error = io::Error::other(format!(
-                    "a staged artifact failed verification at {}: {detail}",
-                    owned.path.display(),
-                ));
-                return Err(self.failed_setup(&journal, error));
-            }
+            let detail = match self.matches_owned(owned) {
+                Ok(true) => continue,
+                Ok(false) => "does not match its manifest".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            let error = io::Error::other(format!(
+                "a staged artifact failed verification at {}: {detail}",
+                owned.path.display(),
+            ));
+            return Err(self.failed_setup(journal, error));
         }
         if let Err(error) = self.verify_access(&next, AccessState::Granted) {
-            return Err(self.failed_setup(&journal, error));
+            return Err(self.failed_setup(journal, error));
         }
         journal.phase = Phase::Applied;
         self.write_journal(&journal)?;
@@ -234,7 +231,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
             remove_superseded_build(old, &next)?;
         }
         remove_transaction_files(&transaction_root, &journal.rollback_paths)?;
-        self.remove_stale_installations(&next)?;
+        self.verify_no_stale_installations(&next)?;
         self.verify_installed(&next)?;
         journal.phase = Phase::Committed;
         self.write_journal(&journal)?;
@@ -266,7 +263,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         Ok(())
     }
 
-    fn failed_setup(&mut self, journal: &Journal, error: io::Error) -> io::Error {
+    fn failed_setup(&mut self, journal: Journal, error: io::Error) -> io::Error {
         match self.rollback_setup(journal) {
             Ok(()) => error,
             Err(rollback) => {
@@ -295,22 +292,23 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         let _lock = super::runtime::lock(&self.paths)?;
         self.preflight_runtime()?;
         let interrupted = self.read_journal()?;
-        let recovering = interrupted.is_some();
-        if let Some(journal) = interrupted.as_ref()
-            && journal.operation == Operation::Uninstall
-            && journal.purge_profiles != purge_profiles
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the interrupted uninstall must resume with the same profile purge choice",
-            ));
+        if let Some(journal) = interrupted.as_ref() {
+            if journal.operation == Operation::Uninstall && journal.purge_profiles != purge_profiles
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the interrupted uninstall must resume with the same profile purge choice",
+                ));
+            }
+            self.recover_for_uninstall(journal)?;
         }
-        self.recover_for_uninstall()?;
         let Some(manifest) = self.read_manifest()? else {
-            return Ok(if recovering {
-                UninstallOutcome::Removed { kept: Vec::new() }
-            } else {
-                UninstallOutcome::NotInstalled
+            return Ok(match interrupted.map(|journal| journal.operation) {
+                Some(Operation::Uninstall) => {
+                    UninstallOutcome::Removed { kept: self.remove_state_directories()? }
+                }
+                Some(Operation::Setup) => UninstallOutcome::Removed { kept: Vec::new() },
+                None => UninstallOutcome::NotInstalled,
             });
         };
         let modified = self.preflight_uninstall(&manifest)?;
@@ -689,7 +687,7 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
         Ok(())
     }
 
-    pub(super) fn remove_stale_installations(&self, active: &Manifest) -> io::Result<()> {
+    pub(super) fn verify_no_stale_installations(&self, active: &Manifest) -> io::Result<()> {
         let root = self.paths.installations();
         let entries = match fs::read_dir(&root) {
             Ok(entries) => entries,
@@ -706,11 +704,6 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
             }
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn inject_failure_after_apply(&mut self) {
-        self.fail_after_apply = true;
     }
 
     #[cfg(test)]

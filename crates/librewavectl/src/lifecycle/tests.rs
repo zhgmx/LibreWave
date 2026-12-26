@@ -60,20 +60,22 @@ impl Fixture {
         }
     }
 
+    fn request(&self, revision: &str) -> InstallRequest<'_> {
+        InstallRequest {
+            device_access: crate::lifecycle::model::DeviceAccess::Persistent,
+            identity: self.identity(revision),
+            cli_source: &self.cli,
+            daemon_source: &self.daemon,
+            desktop: None,
+        }
+    }
+
     pub(super) fn install(
         &self,
         lifecycle: &mut Lifecycle<TestUdev, TestUnitInspector, TestProcessInspector>,
         revision: &str,
     ) -> super::model::Manifest {
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: self.identity(revision),
-                cli_source: &self.cli,
-                daemon_source: &self.daemon,
-                desktop: None,
-            })
-            .unwrap()
+        lifecycle.setup(&self.request(revision)).unwrap()
     }
 }
 
@@ -217,13 +219,7 @@ fn upgrade_refuses_modified_owned_paths_without_mutation() {
     write_executable(&fixture.cli, b"cli-v2");
     let active = fs::read_link(&manifest.active_link).unwrap();
 
-    let result = lifecycle.setup(&InstallRequest {
-        device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-        identity: fixture.identity("revision-2"),
-        cli_source: &fixture.cli,
-        daemon_source: &fixture.daemon,
-        desktop: None,
-    });
+    let result = lifecycle.setup(&fixture.request("revision-2"));
 
     assert!(result.is_err());
     assert_eq!(fs::read(&manifest.unit_path).unwrap(), b"locally-changed");
@@ -248,13 +244,7 @@ fn upgrade_refuses_a_corrupt_carried_backup_without_mutation() {
     write_executable(&fixture.cli, b"cli-v2");
     let installed_unit = fs::read(&unit).unwrap();
 
-    let result = lifecycle.setup(&InstallRequest {
-        device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-        identity: fixture.identity("revision-2"),
-        cli_source: &fixture.cli,
-        daemon_source: &fixture.daemon,
-        desktop: None,
-    });
+    let result = lifecycle.setup(&fixture.request("revision-2"));
 
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(unit).unwrap(), installed_unit);
@@ -272,15 +262,9 @@ fn setup_failure_rolls_back_files_links_directories_and_udev() {
     fs::create_dir_all(&paths.data_root).unwrap();
     symlink(&original_target, paths.data_root.join("active")).unwrap();
     let mut lifecycle = fixture.lifecycle();
-    lifecycle.inject_failure_after_apply();
+    lifecycle.fail_after_apply = true;
 
-    let result = lifecycle.setup(&InstallRequest {
-        device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-        identity: fixture.identity("revision-1"),
-        cli_source: &fixture.cli,
-        daemon_source: &fixture.daemon,
-        desktop: None,
-    });
+    let result = lifecycle.setup(&fixture.request("revision-1"));
 
     assert!(result.is_err());
     assert_eq!(fs::read(original_unit).unwrap(), b"original-unit");
@@ -292,18 +276,62 @@ fn setup_failure_rolls_back_files_links_directories_and_udev() {
 }
 
 #[test]
+fn interrupted_rollback_keeps_snapshots_until_user_edits_are_resolved() {
+    let fixture = Fixture::new();
+    let paths = test_paths(&fixture.root);
+    write_file(&paths.unit(), b"user unit");
+    let mut lifecycle = fixture.lifecycle();
+    lifecycle.inject_mutation_before_apply(paths.unit(), b"edited".to_vec());
+    let error = lifecycle.setup(&fixture.request("revision-1")).unwrap_err();
+    assert!(error.to_string().contains("rollback stopped"));
+    let journal = lifecycle.read_journal().unwrap().unwrap();
+    assert_eq!(journal.phase, Phase::BackedUp);
+    let unit =
+        journal.rollback_paths.iter().find(|entry| entry.destination == paths.unit()).unwrap();
+    assert_eq!(fs::read(unit.saved_content.as_ref().unwrap()).unwrap(), b"user unit");
+    assert_eq!(fs::read(paths.unit()).unwrap(), b"edited");
+    write_file(&paths.unit(), b"user unit");
+    let mut resumed = fixture.lifecycle();
+    resumed.recover_for_setup().unwrap();
+    assert_eq!(fs::read(paths.unit()).unwrap(), b"user unit");
+    assert!(!paths.journal().exists());
+}
+
+#[test]
+fn rollback_cleanup_resumes_without_replaying_removed_snapshots() {
+    let fixture = Fixture::new();
+    let paths = test_paths(&fixture.root);
+    let blocker = paths.state_root.join("transactions/setup/keep");
+    write_file(&paths.unit(), b"user unit");
+    write_file(&blocker, b"user data");
+    let mut lifecycle = fixture.lifecycle();
+    lifecycle.fail_after_apply = true;
+    let error = lifecycle.setup(&fixture.request("revision-1")).unwrap_err();
+    assert!(error.to_string().contains("injected failure after artifact application"));
+    assert_eq!(fs::read(paths.unit()).unwrap(), b"user unit");
+    assert_eq!(fs::read(&blocker).unwrap(), b"user data");
+    let journal = lifecycle.read_journal().unwrap().unwrap();
+    assert_eq!(journal.phase, Phase::RolledBack);
+    let unit =
+        journal.rollback_paths.iter().find(|entry| entry.destination == paths.unit()).unwrap();
+    assert!(!unit.saved_content.as_ref().unwrap().exists());
+
+    fs::remove_file(blocker).unwrap();
+    let mut resumed = fixture.lifecycle();
+    fixture.install(&mut resumed, "revision-2");
+    assert!(!paths.journal().exists());
+    assert_eq!(resumed.uninstall(false).unwrap(), UninstallOutcome::Removed { kept: Vec::new() });
+    assert_eq!(fs::read(paths.unit()).unwrap(), b"user unit");
+}
+
+#[test]
 fn foreign_udev_collision_fails_without_mutation() {
     let fixture = Fixture::new();
     let paths = test_paths(&fixture.root);
     write_file(&paths.udev_rule, b"foreign-rule");
+    fs::set_permissions(&paths.udev_rule, fs::Permissions::from_mode(0o644)).unwrap();
     let mut lifecycle = fixture.lifecycle();
-    let result = lifecycle.setup(&InstallRequest {
-        device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-        identity: fixture.identity("revision-1"),
-        cli_source: &fixture.cli,
-        daemon_source: &fixture.daemon,
-        desktop: None,
-    });
+    let result = lifecycle.setup(&fixture.request("revision-1"));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&paths.udev_rule).unwrap(), b"foreign-rule");
     assert!(!paths.manifest().exists());
@@ -317,17 +345,7 @@ fn first_install_refuses_an_unmanifested_planned_build_directory() {
     fs::create_dir_all(&planned).unwrap();
     let mut lifecycle = fixture.lifecycle();
 
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-1")).is_err());
     assert!(planned.is_dir());
     assert!(!paths.manifest().exists());
     assert!(!paths.udev_rule.exists());
@@ -381,16 +399,7 @@ fn setup_rejects_a_symlink_at_the_fixed_udev_path_before_mutation() {
     let mut lifecycle = fixture.lifecycle();
 
     assert_eq!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .unwrap_err()
-            .kind(),
+        lifecycle.setup(&fixture.request("revision-1")).unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
     assert!(!paths.manifest().exists());
@@ -440,14 +449,23 @@ fn interrupted_uninstall_resumes_after_backup_cleanup() {
     let mut lifecycle = fixture.lifecycle();
     fixture.install(&mut lifecycle, "revision-1");
     lifecycle.inject_failure_after_backup_cleanup();
+    let foreign = paths.backup_root().join("keep");
+    write_file(&foreign, b"user backup");
 
-    assert!(lifecycle.uninstall(false).is_err());
+    assert_eq!(
+        lifecycle.uninstall(false).unwrap_err().to_string(),
+        "injected failure after backup cleanup"
+    );
     assert_eq!(fs::read(&unit).unwrap(), b"user-unit");
     assert!(!paths.manifest().exists());
     assert!(paths.journal().exists());
 
     let mut lifecycle = fixture.lifecycle();
-    assert_eq!(lifecycle.uninstall(false).unwrap(), UninstallOutcome::Removed { kept: Vec::new() });
+    assert_eq!(
+        lifecycle.uninstall(false).unwrap(),
+        UninstallOutcome::Removed { kept: vec![foreign.clone()] }
+    );
+    assert_eq!(fs::read(foreign).unwrap(), b"user backup");
     assert!(!paths.manifest().exists());
     assert!(!paths.journal().exists());
 }
@@ -535,13 +553,7 @@ fn corrupted_journal_cannot_escape_transaction_roots() {
     )
     .unwrap();
 
-    let result = lifecycle.setup(&InstallRequest {
-        device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-        identity: fixture.identity("revision-1"),
-        cli_source: &fixture.cli,
-        daemon_source: &fixture.daemon,
-        desktop: None,
-    });
+    let result = lifecycle.setup(&fixture.request("revision-1"));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(outside).unwrap(), b"keep");
 }
@@ -552,24 +564,29 @@ fn uninstall_journal_requires_complete_operation_state() {
     let paths = test_paths(&fixture.root);
     let mut lifecycle = fixture.lifecycle();
     let manifest = fixture.install(&mut lifecycle, "revision-1");
-    super::fs_ops::atomic_json(
-        &paths.journal(),
-        &Journal {
-            schema_version: MANIFEST_SCHEMA,
-            operation: Operation::Uninstall,
-            phase: Phase::Applied,
-            previous: None,
-            next: None,
-            rollback_paths: Vec::new(),
-            udev_refresh_pending: true,
-            purge_profiles: false,
-        },
-    )
-    .unwrap();
-
-    assert_eq!(lifecycle.uninstall(false).unwrap_err().kind(), io::ErrorKind::InvalidData);
-    assert!(manifest.active_link.exists());
-    assert!(manifest.udev_policy_path.exists());
+    let valid = Journal {
+        schema_version: MANIFEST_SCHEMA,
+        operation: Operation::Uninstall,
+        phase: Phase::Applied,
+        previous: Some(manifest.clone()),
+        next: None,
+        rollback_paths: Vec::new(),
+        udev_refresh_pending: false,
+        purge_profiles: false,
+    };
+    lifecycle.write_journal(&valid).unwrap();
+    assert_eq!(lifecycle.read_journal().unwrap().as_ref(), Some(&valid));
+    for invalid in [
+        Journal { previous: None, ..valid.clone() },
+        Journal { udev_refresh_pending: true, ..valid.clone() },
+        Journal { phase: Phase::RolledBack, ..valid },
+    ] {
+        super::fs_ops::atomic_json(&paths.journal(), &invalid).unwrap();
+        assert_eq!(lifecycle.read_journal().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(lifecycle.uninstall(false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(manifest.active_link.exists());
+        assert!(manifest.udev_policy_path.exists());
+    }
 }
 
 #[test]
@@ -646,6 +663,30 @@ fn file_symlink_directory_and_udev_snapshots_restore_exactly() {
     udev.remove_and_refresh(&udev_path).unwrap();
     super::fs_ops::restore_udev_snapshot(&mut udev, &udev_path, &udev_snapshot).unwrap();
     assert_eq!(fs::read(udev_path).unwrap(), exact.as_bytes());
+}
+
+#[test]
+fn failed_staging_keeps_installed_files_and_links_intact() {
+    let fixture = Fixture::new();
+    let destination = fixture.root.join("a".repeat(250));
+    let backup = fixture.root.join("backup");
+    write_file(&destination, b"original");
+    let original = super::fs_ops::prepare_snapshot(&destination, backup.clone()).unwrap();
+    super::fs_ops::atomic_copy_new(&destination, &backup, 0o600).unwrap();
+    write_file(&destination, b"installed");
+    let error = super::fs_ops::restore_snapshot(&destination, &original).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidFilename);
+    assert_eq!(fs::read(&destination).unwrap(), b"installed");
+    assert_eq!(fs::read(&backup).unwrap(), b"original");
+
+    fs::remove_file(&destination).unwrap();
+    symlink("original", &destination).unwrap();
+    let original = super::fs_ops::prepare_snapshot(&destination, backup).unwrap();
+    fs::remove_file(&destination).unwrap();
+    symlink("installed", &destination).unwrap();
+    let error = super::fs_ops::restore_snapshot(&destination, &original).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidFilename);
+    assert_eq!(fs::read_link(destination).unwrap(), Path::new("installed"));
 }
 
 #[test]
@@ -763,17 +804,7 @@ fn setup_and_uninstall_stop_before_mutation_for_runtime_owners() {
         TestUnitInspector { enabled: true, active: false },
         TestProcessInspector::default(),
     );
-    assert!(
-        blocked_setup
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(blocked_setup.setup(&fixture.request("revision-1")).is_err());
     assert!(!paths.manifest().exists());
 
     let mut lifecycle = fixture.lifecycle();
@@ -796,17 +827,7 @@ fn stale_wireplumber_policy_blocks_setup_before_mutation() {
     let paths = test_paths(&fixture.root);
     write_file(&paths.wireplumber(), b"stale");
     let mut lifecycle = fixture.lifecycle();
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-1")).is_err());
     assert!(!paths.manifest().exists());
 }
 
@@ -820,17 +841,7 @@ fn backup_parent_symlinks_cannot_escape_the_state_root() {
     symlink(&outside, paths.backup_root()).unwrap();
     write_file(&paths.unit(), b"user-unit");
     let mut lifecycle = fixture.lifecycle();
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-1")).is_err());
     assert!(fs::read_dir(outside).unwrap().next().is_none());
     assert!(!paths.udev_rule.exists());
 }
@@ -848,17 +859,7 @@ fn transaction_parent_symlink_stops_upgrade_before_mutation() {
     write_executable(&fixture.cli, b"cli-v2");
     let active = fs::read_link(&manifest.active_link).unwrap();
 
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-2"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-2")).is_err());
     assert_eq!(fs::read_link(&manifest.active_link).unwrap(), active);
     assert!(fs::read_dir(outside).unwrap().next().is_none());
 }
@@ -898,17 +899,7 @@ fn foreign_transaction_content_is_never_removed_by_recovery() {
     let foreign = paths.state_root.join("transactions/setup/foreign");
     write_file(&foreign, b"keep");
 
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-1")).is_err());
     assert_eq!(fs::read(foreign).unwrap(), b"keep");
 }
 
@@ -947,17 +938,7 @@ fn setup_refuses_a_destination_changed_after_preflight() {
     let mut lifecycle = fixture.lifecycle();
     lifecycle.inject_mutation_before_apply(paths.udev_rule.clone(), b"foreign-race".to_vec());
 
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-1")).is_err());
     assert_eq!(fs::read(&paths.udev_rule).unwrap(), b"foreign-race");
     assert!(!paths.manifest().exists());
 }
@@ -969,17 +950,7 @@ fn setup_refuses_a_source_binary_changed_after_initial_validation() {
     let mut lifecycle = fixture.lifecycle();
     lifecycle.inject_mutation_before_apply(fixture.cli.clone(), b"changed-cli".to_vec());
 
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-1")).is_err());
     assert!(!paths.manifest().exists());
     assert!(!paths.active_link().exists());
 }
@@ -993,17 +964,7 @@ fn setup_never_overwrites_a_stale_original_backup() {
     write_file(&stale, b"foreign-backup");
     let mut lifecycle = fixture.lifecycle();
 
-    assert!(
-        lifecycle
-            .setup(&InstallRequest {
-                device_access: crate::lifecycle::model::DeviceAccess::Persistent,
-                identity: fixture.identity("revision-1"),
-                cli_source: &fixture.cli,
-                daemon_source: &fixture.daemon,
-                desktop: None,
-            })
-            .is_err()
-    );
+    assert!(lifecycle.setup(&fixture.request("revision-1")).is_err());
     assert_eq!(fs::read(stale).unwrap(), b"foreign-backup");
     assert_eq!(fs::read(paths.unit()).unwrap(), b"user-unit");
     assert!(!paths.udev_rule.exists());
