@@ -3129,14 +3129,17 @@ context.modules = [
             assert_eq!(graph.changed_quantum(), None);
             server.force_quantum(64);
             let deadline = Instant::now() + Duration::from_secs(3);
-            while !graph.diagnostics().failed {
+            let diagnostics = loop {
+                let diagnostics = graph.diagnostics();
+                if diagnostics.failed {
+                    break diagnostics;
+                }
                 assert!(
                     Instant::now() < deadline,
                     "forced quantum change did not fault the attempt"
                 );
                 graph.iterate(Duration::from_millis(10));
-            }
-            let diagnostics = graph.diagnostics();
+            };
             assert_eq!(
                 diagnostics.faults[0].map(|record| record.fault),
                 Some(ProcessFault::Pause),

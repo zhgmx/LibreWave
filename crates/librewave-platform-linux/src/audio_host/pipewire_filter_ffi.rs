@@ -105,7 +105,6 @@ pub(super) enum ProcessFault {
     Panic = 9,
     Pause = 10,
     SystemPriming = 12,
-    SystemDrain = 13,
     SystemLatency = 14,
     BufferExtentOverflow = 15,
     FilterError = 16,
@@ -165,7 +164,6 @@ impl FaultSlot {
             9 => ProcessFault::Panic,
             10 => ProcessFault::Pause,
             12 => ProcessFault::SystemPriming,
-            13 => ProcessFault::SystemDrain,
             14 => ProcessFault::SystemLatency,
             15 => ProcessFault::BufferExtentOverflow,
             16 => ProcessFault::FilterError,
@@ -644,6 +642,7 @@ impl<P: GraphProcessor> FilterHandle<P> {
     }
 
     pub(super) fn diagnostics(&self) -> FilterDiagnostics {
+        let failed = self.callbacks.failed.load(Ordering::Acquire);
         let (faults, dropped_faults) = self.callbacks.faults.snapshot();
         FilterDiagnostics {
             process_cycles: self.callbacks.process_cycles.load(Ordering::Relaxed),
@@ -656,7 +655,7 @@ impl<P: GraphProcessor> FilterHandle<P> {
             startup_quantum: self.callbacks.startup_quantum.load(Ordering::Relaxed),
             startup_driver: self.callbacks.startup_driver.load(Ordering::Relaxed),
             filter_state: self.callbacks.filter_state.load(Ordering::Acquire),
-            failed: self.callbacks.failed.load(Ordering::Acquire),
+            failed,
             faults,
             dropped_faults,
         }
