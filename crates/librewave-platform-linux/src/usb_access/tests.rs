@@ -1,6 +1,5 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const BASIC: &str = "user::rw-\ngroup::r--\nother::---\n";
 
@@ -45,14 +44,17 @@ fn malformed_and_duplicate_permission_records_are_not_defaults() {
     for invalid_acl in [
         "user::rw-\ngroup::r--\n",
         "user::rw-\ngroup::r--\nother::---\nuser::r--\n",
-        "user::rw-\ngroup::r--\nother:1000:r--\n",
+        "user::rw-\ngroup::r--\nmask::r--\nother::---\nother:1000:r--\n",
         "user::rw-\ngroup::r--\nother::rwa\n",
         "user::rw-\nuser:1000:r--\ngroup::r--\nother::---\n",
         "# file: /etc/passwd\nuser::rw-\ngroup::r--\nother::---\n",
     ] {
         assert!(canonical_acl(invalid_acl).is_err(), "{invalid_acl:?}");
     }
-    assert!(canonical_acl(&"a".repeat(8193)).is_err());
+    let mut acl = format!("{BASIC}{}", "\n".repeat(8192 - BASIC.len()));
+    assert_eq!(canonical_acl(&acl).expect("ACL at limit"), BASIC);
+    acl.push('\n');
+    assert_eq!(canonical_acl(&acl).expect_err("ACL past limit").to_string(), "ACL is too large");
     let saved = snapshot();
     validate_snapshots(std::slice::from_ref(&saved)).expect("exact snapshot");
     for path in [
@@ -73,12 +75,7 @@ fn malformed_and_duplicate_permission_records_are_not_defaults() {
 
 #[test]
 fn acl_restoration_uses_the_pinned_inode_and_exact_mask() {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "librewave-acl-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let root = std::env::temp_dir().join(format!("librewave-pinned-acl-{}", std::process::id()));
     fs::create_dir(&root).expect("create isolated ACL fixture");
     let node = root.join("node");
     fs::write(&node, b"fixture").expect("create fixture");
@@ -91,6 +88,12 @@ fn acl_restoration_uses_the_pinned_inode_and_exact_mask() {
     let path = descriptor_path(&file);
     let original = read_acl(&path).expect("baseline");
     let grant = granted_acl(&original, 1000).expect("grant model");
+    let masked = "user::rw-\nuser:1000:rw-\ngroup::r--\nmask::r--\nother::---\n";
+    set_acl(&path, masked).expect("masked fixture grant");
+    let observed = read_acl(&path).expect("read masked grant");
+    assert_eq!(observed, masked);
+    assert!(verify_unrecorded_acl(&node, &observed, 1000, AccessState::Granted).is_err());
+    assert!(verify_unrecorded_acl(&node, &observed, 1000, AccessState::Restored).is_err());
     set_acl(&path, &grant).expect("isolated file ACL grant");
     assert_eq!(read_acl(&path).expect("granted ACL"), grant);
     fs::rename(&node, root.join("original-node")).expect("replace pathname");
@@ -107,10 +110,53 @@ fn acl_restoration_uses_the_pinned_inode_and_exact_mask() {
 }
 
 #[test]
-fn privileged_helper_bounds_input_and_requires_invoking_credentials() {
-    assert!(restore_access_input(&mut &b"not JSON"[..]).is_err());
-    assert!(restore_access_input(&mut &vec![b' '; 65_537][..]).is_err());
-    if std::env::var_os("PKEXEC_UID").is_none() {
-        assert!(restore_access_input(&mut &b"[]"[..]).is_err());
+fn restoration_input_checks_size_before_decoding_and_caller_before_mutation() {
+    let error = read_access_input(&mut &b"not JSON"[..]).expect_err("invalid JSON");
+    assert!(error.get_ref().expect("decoding error").is::<serde_json::Error>());
+    let records = [snapshot()];
+    let mut input = serde_json::to_vec(&records).expect("valid input");
+    input.resize(65_536, b' ');
+    assert_eq!(read_access_input(&mut input.as_slice()).expect("input at limit"), records);
+    input.push(b' ');
+    assert_eq!(
+        read_access_input(&mut input.as_slice()).expect_err("oversized input").to_string(),
+        "access restoration input is too large"
+    );
+    for caller in [None, Some(""), Some("invalid")] {
+        assert_eq!(
+            verify_caller(&records, caller).expect_err("missing caller").to_string(),
+            "the privileged access helper has no invoking user"
+        );
     }
+    assert_eq!(
+        verify_caller(&records, Some("1001")).expect_err("other user").to_string(),
+        "access records belong to another invoking user"
+    );
+    verify_caller(&records, Some("1000")).expect("record owner");
+    if !rustix::process::geteuid().is_root() {
+        let denied = restore_access_input(&mut &b"[]"[..]).expect_err("unprivileged caller");
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn unrecorded_grants_must_be_effective_but_masked_entries_still_block_removal() {
+    let node = snapshot().node;
+    for (mask, effective) in
+        [("rw-", true), ("rwx", true), ("r--", false), ("-w-", false), ("---", false)]
+    {
+        let acl = format!("user::rw-\nuser:1000:rw-\ngroup::r--\nmask::{mask}\nother::---\n");
+        assert_eq!(
+            verify_unrecorded_acl(&node, &acl, 1000, AccessState::Granted).is_ok(),
+            effective,
+            "{mask}"
+        );
+        assert!(verify_unrecorded_acl(&node, &acl, 1000, AccessState::Restored).is_err());
+        verify_unrecorded_acl(&node, &acl, 1000, AccessState::Restorable)
+            .expect("no change to unowned ACL");
+        assert!(verify_unrecorded_acl(&node, &acl, 1001, AccessState::Granted).is_err());
+    }
+    let read_only = "user::rw-\nuser:1000:r--\ngroup::r--\nmask::rw-\nother::---\n";
+    assert!(verify_unrecorded_acl(&node, read_only, 1000, AccessState::Granted).is_err());
+    verify_unrecorded_acl(&node, BASIC, 1000, AccessState::Restored).expect("no user grant");
 }
