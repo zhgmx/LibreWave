@@ -17,6 +17,35 @@ impl Default for AudioSession {
     }
 }
 impl AudioSession {
+    pub fn confirm_restoration(&mut self, current: &DesktopDefaults) {
+        if let Some(saved) = &mut self.defaults {
+            for (baseline, observed) in [
+                (&mut saved.configured_sink, &current.configured_sink),
+                (&mut saved.configured_source, &current.configured_source),
+            ] {
+                if self.selected || observed.as_deref().is_some_and(usb_derived) {
+                    baseline.clone_from(observed);
+                }
+            }
+        }
+        self.selected = false;
+    }
+
+    pub fn persistent_state(&self) -> Self {
+        let mut state = self.clone();
+        if !state.selected
+            && !state.enabled
+            && let Some(defaults) = &mut state.defaults
+        {
+            for name in [&mut defaults.configured_sink, &mut defaults.configured_source] {
+                if name.as_deref().is_some_and(usb_derived) {
+                    *name = None;
+                }
+            }
+        }
+        state
+    }
+
     pub fn validate(&self) -> Result<(), PersistenceError> {
         if self.schema != 1 {
             return Err(PersistenceError::UnsupportedSchema(self.schema));
@@ -32,6 +61,10 @@ impl AudioSession {
         Ok(())
     }
 }
+fn usb_derived(name: &str) -> bool {
+    name.starts_with("alsa_output.usb-") || name.starts_with("alsa_input.usb-")
+}
+
 pub(super) fn validate_baseline(defaults: &DesktopDefaults) -> Result<(), PersistenceError> {
     librewave_platform_linux::desktop_defaults::validate_defaults(defaults)?;
     if defaults.configured_sink.as_deref() == Some("librewave.system")
@@ -44,7 +77,7 @@ pub(super) fn validate_baseline(defaults: &DesktopDefaults) -> Result<(), Persis
         || [&defaults.configured_sink, &defaults.configured_source]
             .into_iter()
             .flatten()
-            .any(|name| name.starts_with("alsa_output.usb-") || name.starts_with("alsa_input.usb-"))
+            .any(|name| usb_derived(name))
     {
         return Err(PersistenceError::InvalidState(
             "USB-derived default names cannot be saved without risking a device serial; use automatic or stable virtual defaults before takeover".into()));

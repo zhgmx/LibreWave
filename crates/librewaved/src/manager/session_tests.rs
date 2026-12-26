@@ -204,6 +204,56 @@ fn new_default_choices_survive_restoration_and_selection_requires_readiness() {
 }
 
 #[test]
+fn usb_choices_survive_policy_replay_without_becoming_persistent_names() {
+    for (sink, source) in [
+        ("alsa_output.usb-fixture", "user-source"),
+        ("user-sink", "alsa_input.usb-fixture"),
+        ("alsa_output.usb-fixture", "alsa_input.usb-fixture"),
+    ] {
+        let fixture = Fixture::new();
+        let mut daemon = fixture.daemon();
+        Fixture::request(&mut daemon, Command::CaptureDesktopDefaults).expect("capture");
+        let mut active = Snapshot::empty();
+        active.mixer = MixerSnapshot::active(MixerProfile::default());
+        daemon.state.replace(active, librewave_core::Origin::Recovery);
+        Fixture::request(&mut daemon, Command::SelectDesktopDefaults).expect("select");
+        let product = fixture.value.borrow().clone();
+        let chosen = DesktopDefaults {
+            configured_sink: Some(sink.into()),
+            configured_source: Some(source.into()),
+            ..DesktopDefaults::default()
+        };
+        *fixture.value.borrow_mut() = chosen.clone();
+        Fixture::request(&mut daemon, Command::StopAudio).expect("stop");
+        Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("restore");
+        assert_eq!(*fixture.value.borrow(), chosen);
+        let saved = fixture.store().load().expect("restartable state");
+        assert!(!saved.selected);
+        let baseline = saved.defaults.expect("baseline");
+        assert_eq!(baseline.configured_sink.as_deref(), (sink == "user-sink").then_some(sink));
+        assert_eq!(
+            baseline.configured_source.as_deref(),
+            (source == "user-source").then_some(source)
+        );
+        assert!(
+            !std::fs::read_to_string(fixture.store().0).expect("session").contains("usb-fixture")
+        );
+
+        *fixture.value.borrow_mut() = product.clone();
+        Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("policy replay");
+        assert_eq!(*fixture.value.borrow(), chosen);
+        let mut restarted = fixture.daemon();
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults).expect("resume");
+        *fixture.value.borrow_mut() = product;
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
+            .expect("replay after resume");
+        Fixture::request(&mut restarted, Command::CompleteDesktopRestore).expect("complete");
+        assert_eq!(*fixture.value.borrow(), chosen);
+        assert_eq!(fixture.store().load().expect("completed"), AudioSession::default());
+    }
+}
+
+#[test]
 fn an_active_or_incompletely_restored_session_cannot_discard_the_baseline() {
     let fixture = Fixture::new();
     let mut daemon = fixture.daemon();

@@ -340,7 +340,7 @@ impl Daemon {
     }
 
     fn save_audio_session(&mut self, session: AudioSession) -> Result<(), IpcError> {
-        if let Err(error) = self.audio_session_store.save(&session) {
+        if let Err(error) = self.audio_session_store.save(&session.persistent_state()) {
             if matches!(error, PersistenceError::SaveAfterRename(_)) {
                 self.audio_session = session;
             }
@@ -578,7 +578,9 @@ impl Daemon {
                 Ok(Response::AudioStopped { mixer: self.snapshot().mixer.clone() })
             }
             Command::CheckAudioAccess => self.check_audio_access(origin),
-            Command::GetDesktopDefaults => self.read_desktop_defaults(),
+            Command::GetDesktopDefaults => {
+                Ok(Response::DesktopDefaults { defaults: self.read_desktop_defaults()? })
+            }
             Command::GetAudioEndpoints => self.read_audio_endpoints(),
             Command::CaptureDesktopDefaults => self.capture_desktop_defaults(),
             Command::SelectDesktopDefaults => self.select_desktop_defaults(),
