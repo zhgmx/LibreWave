@@ -1061,7 +1061,7 @@ pub(in crate::audio_host) mod tests {
 
     fn admit(calls: &Calls) -> impl FnMut(&UsbDeviceCandidate) -> Result<(), LinuxAudioError> + '_ {
         |_| {
-            record(calls, "read-only admission");
+            record(calls, "device admission");
             Ok(())
         }
     }
@@ -1476,7 +1476,7 @@ pub(in crate::audio_host) mod tests {
             *calls.lock().expect("calls"),
             [
                 "verify hidden",
-                "read-only admission",
+                "device admission",
                 "select card",
                 "open capture",
                 "start capture",
@@ -1523,14 +1523,14 @@ pub(in crate::audio_host) mod tests {
             );
             let mut lifecycle = crate::audio_lifecycle::AudioLifecycle::new();
             let mut rejected = |_: &UsbDeviceCandidate| {
-                record(&calls, "read-only admission rejected");
+                record(&calls, "device admission rejected");
                 Err(LinuxAudioError::DeviceAdmission(error.clone()))
             };
             assert!(matches!(lifecycle.start(&mut host, Some(&candidate()), &mut rejected),
             Err(crate::audio_lifecycle::LifecycleError::Host { state: crate::audio_lifecycle::DegradedState::DeviceAdmissionFailed, source: LinuxAudioError::DeviceAdmission(observed) }) if observed == error));
             assert_eq!(
                 *calls.lock().expect("calls"),
-                ["verify hidden", "read-only admission rejected", "disconnect PipeWire",]
+                ["verify hidden", "device admission rejected", "disconnect PipeWire",]
             );
         }
     }
@@ -1545,7 +1545,7 @@ pub(in crate::audio_host) mod tests {
             *calls.lock().expect("calls"),
             [
                 "verify hidden",
-                "read-only admission",
+                "device admission",
                 "select card",
                 "open capture",
                 "start capture",
