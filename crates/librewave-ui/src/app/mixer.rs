@@ -63,12 +63,14 @@ impl MixerEdit {
 }
 
 impl FaderEdit {
+    fn from_key(source: SourceId, target: MixTarget, shown: FaderGain, key: &str) -> Option<Self> {
+        let fader = if key == "enter" { FaderGain::UNITY } else { keyboard_fader(shown, key)? };
+        Some(Self { source, target, fader })
+    }
+
     pub(super) fn command(self, snapshot: &Snapshot) -> Option<Command> {
         let controls = snapshot.mixer.profile.source(self.source)?.controls;
-        let route = match self.target {
-            MixTarget::Monitor => controls.monitor(),
-            MixTarget::Stream => controls.stream(),
-        };
+        let route = controls.route(self.target);
         if self.fader == route.fader() {
             return None;
         }
@@ -267,6 +269,7 @@ impl Shell {
     ) -> Div {
         let id = source.controls.source();
         card()
+            .debug_selector(move || format!("input-strip-{id}"))
             .drag_over::<ChannelDrag>(|style, _, _, _| style.bg(rgb(RAISED)))
             .on_drop(cx.listener(move |this, drag: &ChannelDrag, _, cx| {
                 this.move_channel(drag.source, position, cx);
@@ -442,10 +445,7 @@ impl Shell {
         let id = source.controls.source();
         let name = |target| {
             let (color, glyph, _) = mix_identity(target);
-            let route = match target {
-                MixTarget::Monitor => source.controls.monitor(),
-                MixTarget::Stream => source.controls.stream(),
-            };
+            let route = source.controls.route(target);
             let color = if route.enabled() { color } else { FAINT };
             identified(&format!("mix-{}-{target}", id.get()))
                 .w(px(LANE_WIDTH))
@@ -506,10 +506,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = source.controls.source();
-        let route = match target {
-            MixTarget::Monitor => source.controls.monitor(),
-            MixTarget::Stream => source.controls.stream(),
-        };
+        let route = source.controls.route(target);
         let (color, _, mix) = mix_identity(target);
         let key = format!("fader-{}-{target}", id.get());
         let label = format!("{} {mix} level", source.name);
@@ -532,8 +529,6 @@ impl Shell {
                 label,
                 id,
                 target,
-                route,
-                generation,
                 shown,
                 if muted { FAINT } else { color },
                 open && !self.busy(),
@@ -817,18 +812,7 @@ fn output_track(
     );
     if enabled {
         track = track.on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-            let fader = match event.keystroke.key.as_str() {
-                "home" => Some(FaderGain::MIN),
-                "end" => Some(FaderGain::MAX),
-                "left" | "down" => {
-                    FaderGain::from_half_decibel_steps(shown.half_decibel_steps() - 1).ok()
-                }
-                "right" | "up" => {
-                    FaderGain::from_half_decibel_steps(shown.half_decibel_steps() + 1).ok()
-                }
-                _ => None,
-            };
-            if let Some(fader) = fader {
+            if let Some(fader) = keyboard_fader(shown, &event.keystroke.key) {
                 cx.stop_propagation();
                 this.send_fader(MixerEdit::Output { target, fader }, cx);
             }
@@ -905,8 +889,6 @@ fn fader_track(
     label: String,
     source: SourceId,
     target: MixTarget,
-    route: MixRoute,
-    generation: MixerGeneration,
     shown: FaderGain,
     color: u32,
     enabled: bool,
@@ -967,11 +949,9 @@ fn fader_track(
     );
     if enabled {
         track = track.on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-            if let Some(command) =
-                route_key_command(source, target, route, generation, &event.keystroke.key)
-            {
+            if let Some(edit) = FaderEdit::from_key(source, target, shown, &event.keystroke.key) {
                 cx.stop_propagation();
-                this.send(command, cx);
+                this.send_fader(edit, cx);
             }
         }));
     }
@@ -1046,55 +1026,22 @@ fn fader_from_fraction(fraction: f32) -> Option<FaderGain> {
     FaderGain::from_half_decibel_steps(steps).ok()
 }
 
-pub(super) fn fader_fraction(fader: FaderGain) -> f32 {
+fn fader_fraction(fader: FaderGain) -> f32 {
     f32::from(fader.half_decibel_steps() - FaderGain::MIN.half_decibel_steps())
         / f32::from(FaderGain::MAX.half_decibel_steps() - FaderGain::MIN.half_decibel_steps())
 }
 
-pub(super) fn route_key_command(
-    source: SourceId,
-    target: MixTarget,
-    route: MixRoute,
-    generation: MixerGeneration,
-    key: &str,
-) -> Option<Command> {
+fn keyboard_fader(shown: FaderGain, key: &str) -> Option<FaderGain> {
     match key {
-        "up" | "right" => route_step_command(source, target, route, generation, 1),
-        "down" | "left" => route_step_command(source, target, route, generation, -1),
-        "home" => route_position_command(source, target, route, generation, 0.),
-        "end" => route_position_command(source, target, route, generation, 1.),
-        "enter" => route_position_command(
-            source,
-            target,
-            route,
-            generation,
-            fader_fraction(FaderGain::UNITY),
-        ),
+        "home" => Some(FaderGain::MIN),
+        "end" => Some(FaderGain::MAX),
+        "left" | "down" => FaderGain::from_half_decibel_steps(shown.half_decibel_steps() - 1).ok(),
+        "right" | "up" => FaderGain::from_half_decibel_steps(shown.half_decibel_steps() + 1).ok(),
         _ => None,
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
-pub(super) fn route_position_command(
-    source: SourceId,
-    target: MixTarget,
-    route: MixRoute,
-    expected_generation: MixerGeneration,
-    fraction: f32,
-) -> Option<Command> {
-    let fader = fader_from_fraction(fraction)?;
-    if fader == route.fader() {
-        return None;
-    }
-    Some(Command::SetMixerRoute {
-        expected_generation,
-        source,
-        target,
-        route: MixRoute::new(route.enabled(), fader),
-    })
-}
-
-pub(super) fn route_toggle_command(
+fn route_toggle_command(
     source: SourceId,
     target: MixTarget,
     route: MixRoute,
@@ -1108,26 +1055,104 @@ pub(super) fn route_toggle_command(
     }
 }
 
-pub(super) fn route_step_command(
-    source: SourceId,
-    target: MixTarget,
-    route: MixRoute,
-    expected_generation: MixerGeneration,
-    delta: i16,
-) -> Option<Command> {
-    let steps = route.fader().half_decibel_steps().checked_add(delta)?;
-    let fader = FaderGain::from_half_decibel_steps(steps).ok()?;
-    Some(Command::SetMixerRoute {
-        expected_generation,
-        source,
-        target,
-        route: MixRoute::new(route.enabled(), fader),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use librewave_core::SYSTEM_SOURCE_ID;
+
+    fn muted_route(target: MixTarget, gain: FaderGain) -> Snapshot {
+        let mut snapshot = Snapshot::empty();
+        snapshot.mixer.profile = snapshot
+            .mixer
+            .profile
+            .with_route(SYSTEM_SOURCE_ID, target, MixRoute::new(false, gain))
+            .expect("mute");
+        snapshot
+    }
+
+    #[test]
+    fn software_route_commands_keep_source_target_and_other_route_values() {
+        let source = SYSTEM_SOURCE_ID;
+        let route = MixRoute::new(false, FaderGain::from_decibels(-3.5).expect("test level"));
+        let generation = MixerGeneration(9);
+        assert_eq!(
+            route_toggle_command(source, MixTarget::Monitor, route, generation),
+            Command::SetMixerRoute {
+                expected_generation: generation,
+                source,
+                target: MixTarget::Monitor,
+                route: MixRoute::new(true, route.fader()),
+            }
+        );
+        let snapshot = muted_route(MixTarget::Stream, route.fader());
+        let up = FaderEdit::from_key(source, MixTarget::Stream, route.fader(), "up").expect("step");
+        assert_eq!(
+            up.command(&snapshot),
+            Some(Command::SetMixerRoute {
+                expected_generation: MixerGeneration(1),
+                source,
+                target: MixTarget::Stream,
+                route: MixRoute::new(false, FaderGain::from_decibels(-3.).expect("next level")),
+            })
+        );
+        assert!(FaderEdit::from_key(source, MixTarget::Stream, FaderGain::MAX, "up").is_none());
+    }
+
+    #[test]
+    fn fader_positions_round_trip_every_step_and_preserve_muted_route_identity() {
+        let source = SYSTEM_SOURCE_ID;
+        for target in [MixTarget::Monitor, MixTarget::Stream] {
+            let snapshot = muted_route(target, FaderGain::MIN);
+            let command = |fraction| {
+                let fader = fader_from_fraction(fraction)?;
+                FaderEdit { source, target, fader }.command(&snapshot)
+            };
+            let expected = |fader| {
+                Some(Command::SetMixerRoute {
+                    expected_generation: MixerGeneration(1),
+                    source,
+                    target,
+                    route: MixRoute::new(false, fader),
+                })
+            };
+            assert_eq!(command(fader_fraction(FaderGain::MIN)), None);
+            for steps in -119..=24 {
+                let fader = FaderGain::from_half_decibel_steps(steps).expect("valid step");
+                assert_eq!(command(fader_fraction(fader)), expected(fader));
+            }
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert!(fader_from_fraction(invalid).is_none());
+            }
+            assert_eq!(command(2.), expected(FaderGain::MAX));
+            assert_eq!(command(-1.), None);
+        }
+    }
+
+    #[test]
+    fn keyboard_fader_changes_use_checked_levels_without_enabling_muted_audio() {
+        let source = SYSTEM_SOURCE_ID;
+        let target = MixTarget::Stream;
+        let snapshot = muted_route(target, FaderGain::MIN);
+        let command =
+            |key| FaderEdit::from_key(source, target, FaderGain::MIN, key)?.command(&snapshot);
+        for (key, steps) in [("up", -119), ("right", -119), ("end", 24), ("enter", 0)] {
+            assert_eq!(
+                command(key),
+                Some(Command::SetMixerRoute {
+                    expected_generation: MixerGeneration(1),
+                    source,
+                    target,
+                    route: MixRoute::new(
+                        false,
+                        FaderGain::from_half_decibel_steps(steps).expect("checked level")
+                    ),
+                })
+            );
+        }
+        for key in ["down", "left", "home", "unknown"] {
+            assert!(command(key).is_none());
+        }
+    }
 
     #[test]
     fn horizontal_output_pointer_positions_round_trip_every_step_and_reject_invalid_bounds() {
@@ -1215,6 +1240,38 @@ mod tests {
             assert!(FaderGain::from_decibels(f32::from(level)).is_ok());
         }
         assert!(mixer_min_width() > 2. * STRIP_WIDTH);
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn both_strips_fit_with_usable_faders_at_minimum_widths(cx: &mut gpui::TestAppContext) {
+        use crate::app::stage::{INSET, STAGE_WIDTH};
+        let (_, cx) = cx.add_window_view(|_, _| crate::app::tests::shell_with(Snapshot::empty()));
+        for width in [850., STAGE_WIDTH + mixer_min_width() + 2. * INSET] {
+            cx.simulate_resize(gpui::size(px(width), px(650.)));
+            let mixer = cx.debug_bounds("mixer").expect("mixer");
+            let left = cx.debug_bounds("input-strip-1").expect("microphone");
+            let right = cx.debug_bounds("input-strip-2").expect("system");
+            assert!(left.left() >= mixer.left() && right.right() <= mixer.right());
+            assert!(right.left() - left.right() >= px(SPACE_MD));
+            for (strip, monitor, stream, mute) in [
+                (left, "fader-1-monitor", "fader-1-stream", "fader-1-stream-toggle"),
+                (right, "fader-2-monitor", "fader-2-stream", "fader-2-stream-toggle"),
+            ] {
+                assert_eq!(strip.size.width, px(STRIP_WIDTH));
+                let monitor = cx.debug_bounds(monitor).expect("monitor");
+                let stream = cx.debug_bounds(stream).expect("stream");
+                let mute = cx.debug_bounds(mute).expect("mute");
+                assert!(monitor.right() < stream.left());
+                for fader in [monitor, stream] {
+                    assert_eq!(fader.size.width, px(FADER_WIDTH));
+                    assert!(fader.size.height >= px(FADER_MIN));
+                    assert!(fader.left() >= strip.left() && fader.right() <= strip.right());
+                    assert!(fader.top() >= strip.top() && fader.bottom() < mute.top());
+                }
+                assert!(mute.bottom() <= strip.bottom());
+            }
+        }
     }
 }
 
