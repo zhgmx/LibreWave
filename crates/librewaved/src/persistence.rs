@@ -102,42 +102,22 @@ impl DesiredWave3Controls {
         }
     }
 
-    pub(crate) fn controls(&self) -> Vec<Wave3Control> {
-        let mut controls = Vec::new();
-        if let Some(value) = self.input_gain {
-            controls.push(Wave3Control::InputGain(value));
-        }
-        if let Some(value) = self.microphone_mute {
-            controls.push(Wave3Control::MicrophoneMute(value));
-        }
-        if let Some(value) = self.clipguard {
-            controls.push(Wave3Control::Clipguard(value));
-        }
-        if let Some(value) = self.low_cut {
-            controls.push(Wave3Control::LowCut(value));
-        }
-        if let Some(value) = self.headphone_level {
-            controls.push(Wave3Control::HeadphoneLevel(value));
-        }
-        if let Some(value) = self.headphone_mute {
-            controls.push(Wave3Control::HeadphoneMute(value));
-        }
-        if let Some(value) = self.monitor_mix {
-            controls.push(Wave3Control::MonitorMix(value));
-        }
-        if let Some(value) = self.knob_target {
-            controls.push(Wave3Control::KnobTarget(value));
-        }
-        if let Some(value) = self.all_leds_off {
-            controls.push(Wave3Control::AllLedsOff(value));
-        }
-        if let Some(value) = self.leds_flip {
-            controls.push(Wave3Control::LedsFlip(value));
-        }
-        if let Some(value) = self.gain_lock {
-            controls.push(Wave3Control::GainLock(value));
-        }
-        controls
+    pub(crate) fn controls(&self) -> impl Iterator<Item = Wave3Control> {
+        [
+            self.input_gain.map(Wave3Control::InputGain),
+            self.microphone_mute.map(Wave3Control::MicrophoneMute),
+            self.clipguard.map(Wave3Control::Clipguard),
+            self.low_cut.map(Wave3Control::LowCut),
+            self.headphone_level.map(Wave3Control::HeadphoneLevel),
+            self.headphone_mute.map(Wave3Control::HeadphoneMute),
+            self.monitor_mix.map(Wave3Control::MonitorMix),
+            self.knob_target.map(Wave3Control::KnobTarget),
+            self.all_leds_off.map(Wave3Control::AllLedsOff),
+            self.leds_flip.map(Wave3Control::LedsFlip),
+            self.gain_lock.map(Wave3Control::GainLock),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -509,10 +489,27 @@ mod tests {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn fixture_path(name: &str) -> PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
+        std::env::temp_dir().join(format!("librewave-{name}-{}-{nonce}", std::process::id()))
+    }
+
+    fn partial_write(path: &Path) -> PathBuf {
+        let pending = pending_path(path);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)
+            .expect("create pending file");
+        file.write_all(b"partial").expect("write pending file");
+        drop(file);
+        pending
+    }
+
     #[test]
     fn profile_check_preserves_missing_current_old_and_pending_state() {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
-        let root = std::env::temp_dir().join(format!("librewave-config-check-{nonce}"));
+        let root = fixture_path("config-check");
         check_profiles(&root).expect("missing profiles use defaults");
         assert!(!root.exists(), "validation must not create a directory");
         let path = root.join("mixer-state.json");
@@ -546,8 +543,7 @@ mod tests {
 
     #[test]
     fn profile_check_uses_startup_hardware_intent_and_audio_validators() {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos();
-        let root = std::env::temp_dir().join(format!("librewave-config-invalid-{nonce}"));
+        let root = fixture_path("config-invalid");
         let path = root.join("device-state.json");
         let mut store = FileDesiredStateStore::new(path.clone());
         let mut desired = DesiredState::default();
@@ -566,9 +562,7 @@ mod tests {
 
     #[test]
     fn file_store_round_trips_only_the_current_strict_schema() {
-        let nonce =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before epoch").as_nanos();
-        let root = std::env::temp_dir().join(format!("librewave-desired-state-{nonce}"));
+        let root = fixture_path("desired-state");
         let path = root.join("device-state.json");
         let mut store = FileDesiredStateStore::new(path.clone());
         let mut state = DesiredState::default();
@@ -587,9 +581,7 @@ mod tests {
 
     #[test]
     fn file_store_rejects_wrong_type_mode_and_symlink_without_following_it() {
-        let nonce =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before epoch").as_nanos();
-        let root = std::env::temp_dir().join(format!("librewave-state-shape-{nonce}"));
+        let root = fixture_path("state-shape");
         let path = root.join("device-state.json");
         let mut store = FileDesiredStateStore::new(path.clone());
         store.save(&DesiredState::default()).expect("create private state");
@@ -611,20 +603,10 @@ mod tests {
 
     #[test]
     fn stale_uncommitted_temp_is_removed_before_load() {
-        let nonce =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before epoch").as_nanos();
-        let root = std::env::temp_dir().join(format!("librewave-state-crash-{nonce}"));
+        let root = fixture_path("state-crash");
         fs::DirBuilder::new().mode(0o700).create(&root).expect("create private root");
         let path = root.join("device-state.json");
-        let pending = pending_path(&path);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)
-            .expect("create stale pending file");
-        file.write_all(b"partial").expect("write stale pending file");
-        drop(file);
+        let pending = partial_write(&path);
         let mut store = FileDesiredStateStore::new(path);
         assert_eq!(store.load().expect("recover stale pending file"), DesiredState::default());
         assert!(!pending.exists());
@@ -647,9 +629,7 @@ mod tests {
 
     #[test]
     fn mixer_store_uses_the_exact_direct_schema_and_rejects_wrong_identity() {
-        let nonce =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before epoch").as_nanos();
-        let root = std::env::temp_dir().join(format!("librewave-mixer-state-{nonce}"));
+        let root = fixture_path("mixer-state");
         let path = root.join("mixer-state.json");
         let mut store = FileMixerStateStore::new(path.clone());
         let profile = MixerProfile::default();
@@ -702,17 +682,16 @@ mod tests {
         );
         assert_eq!(store.load().expect("load mixer state"), profile);
 
-        let mut swapped = value;
+        let mut swapped = value.clone();
         swapped["sources"][0]["controls"]["source"] = json!(2);
         fs::write(&path, serde_json::to_vec(&swapped).expect("encode swapped sources"))
             .expect("write swapped sources");
         assert!(matches!(store.load(), Err(PersistenceError::InvalidState(_))));
 
-        fs::write(
-            &path,
-            br#"{"schema":3,"generation":0,"microphone_source":1,"sources":[],"outputs":{"monitor":{"enabled":true,"fader":{"half_decibel_steps":0}},"stream":{"enabled":true,"fader":{"half_decibel_steps":0}}},"old":true}"#,
-        )
-        .expect("write unknown field");
+        let mut extended = value;
+        extended["old"] = json!(true);
+        fs::write(&path, serde_json::to_vec(&extended).expect("encode unknown field"))
+            .expect("write unknown field");
         assert!(matches!(store.load(), Err(PersistenceError::Invalid(_))));
 
         fs::write(
@@ -729,9 +708,7 @@ mod tests {
 
     #[test]
     fn mixer_store_enforces_file_safety_and_removes_an_uncommitted_temp() {
-        let nonce =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("clock before epoch").as_nanos();
-        let root = std::env::temp_dir().join(format!("librewave-mixer-safety-{nonce}"));
+        let root = fixture_path("mixer-safety");
         let path = root.join("mixer-state.json");
         let mut store = FileMixerStateStore::new(path.clone());
         store.save(&MixerProfile::default()).expect("save mixer state");
@@ -739,15 +716,7 @@ mod tests {
         assert!(matches!(store.load(), Err(PersistenceError::Io(_))));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore mode");
 
-        let pending = pending_path(&path);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)
-            .expect("create stale pending mixer file");
-        file.write_all(b"partial").expect("write pending mixer file");
-        drop(file);
+        let pending = partial_write(&path);
         assert_eq!(store.load().expect("recover pending mixer file"), MixerProfile::default());
         assert!(!pending.exists());
 

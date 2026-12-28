@@ -200,6 +200,7 @@ mod tests {
         let (converted, mode) = read_regular(&path).expect("read");
         assert_eq!(mode, 0o600);
         let mut current: serde_json::Value = serde_json::from_slice(&converted).expect("current");
+        assert_eq!(current["schema"], 3);
         assert_eq!(current["next_source_id"], 3);
         assert_eq!(current["assignments"], serde_json::json!([]));
         current.as_object_mut().expect("object").remove("next_source_id");
@@ -299,8 +300,17 @@ mod tests {
     #[test]
     fn malformed_or_unknown_profiles_create_no_backup() {
         let fixture = Fixture::new();
-        let (paths, _) = prepare(&fixture);
-        fs::write(paths.profiles().join("mixer-state.json"), b"{}").expect("invalid fixture");
+        let (paths, bytes) = prepare(&fixture);
+        let mut old: serde_json::Value = serde_json::from_slice(&bytes).expect("old profile");
+        old["schema"] = 1.into();
+        let path = paths.profiles().join("mixer-state.json");
+        fs::write(&path, serde_json::to_vec(&old).expect("old shape")).expect("wrong schema");
+        assert_eq!(
+            apply(&paths, false).expect_err("wrong schema").to_string(),
+            "profile conversion requires schema 2"
+        );
+        assert!(!paths.state_root.join("mixer-schema-2-backup.json").exists());
+        fs::write(path, b"{}").expect("invalid fixture");
         assert!(apply(&paths, false).is_err());
         assert!(!paths.state_root.join("mixer-schema-2-backup.json").exists());
         assert!(convert(&serde_json::to_vec(&MixerProfile::default()).expect("profile")).is_err());
