@@ -179,15 +179,6 @@ impl RuntimeHost for Host {
                 let mut baseline = self.defaults.clone();
                 baseline.effective_sink = None;
                 baseline.effective_source = None;
-                if [&baseline.configured_sink, &baseline.configured_source]
-                    .into_iter()
-                    .flatten()
-                    .any(|name| {
-                        name.starts_with("alsa_output.usb-") || name.starts_with("alsa_input.usb-")
-                    })
-                {
-                    return Err(io::Error::other("serial-derived baseline"));
-                }
                 self.baseline.get_or_insert(baseline);
                 Ok(Response::DesktopDefaults { defaults: self.defaults.clone() })
             }
@@ -382,6 +373,7 @@ fn startup_and_partial_default_failures_restore_every_owned_change() {
         "service StartDaemon",
         "service RestartWirePlumber",
         "request GetDesktopDefaults",
+        "request CaptureDefaults",
         "request StartAudio",
         "request SelectDefaults",
         "partial",
@@ -394,6 +386,10 @@ fn startup_and_partial_default_failures_restore_every_owned_change() {
             host.failure = Some(phase.into());
         }
         assert!(start(&paths, Some(&fragment), &mut host).is_err(), "{phase}");
+        if phase == "request CaptureDefaults" {
+            assert!(host.events.iter().any(|event| event == phase));
+            assert!(!host.events.iter().any(|event| event == "service RestartWirePlumber"));
+        }
         restored(&paths, &fragment, &host);
         assert!(!host.active);
         assert_eq!(host.defaults.configured_sink.as_deref(), Some("wave3-sink"));
@@ -514,16 +510,6 @@ fn malicious_paths_symlinks_and_concurrent_operations_stop_before_mutation() {
     assert!(stop(&paths, &mut host).is_err());
     assert_eq!(host.events.len(), count);
     assert_eq!(fs::read_to_string(outside).unwrap(), "foreign");
-}
-
-#[test]
-fn serial_derived_default_names_fail_before_configuration_takeover() {
-    let (_fixture, paths, fragment) = fixture();
-    let mut host = Host::new();
-    host.defaults.configured_sink = Some("alsa_output.usb-sanitized-example".into());
-    assert!(start(&paths, Some(&fragment), &mut host).is_err());
-    restored(&paths, &fragment, &host);
-    assert!(!host.events.iter().any(|event| event == "service RestartWirePlumber"));
 }
 
 #[test]
@@ -660,6 +646,62 @@ fn setup_and_uninstall_refuse_recorded_audio_and_concurrent_ownership_operations
     stop(&paths, &mut host).unwrap();
     installer.uninstall(false).unwrap();
 }
+#[test]
+fn installed_requests_ignore_development_socket_overrides() {
+    let probe = "LIBREWAVE_TEST_SESSION_SOCKET";
+    if let Some(expected) = std::env::var_os(probe) {
+        let error = ProductionHost.request(Command::GetMixer).unwrap_err();
+        let ClientError::Connection { path, .. } = error.get_ref().unwrap().downcast_ref().unwrap()
+        else {
+            panic!("unexpected IPC error: {error}");
+        };
+        assert_eq!(path, &PathBuf::from(expected));
+        return;
+    }
+    let fixture = Fixture::new();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env("XDG_RUNTIME_DIR", &fixture.root)
+        .env("LIBREWAVE_SOCKET", fixture.root.join("development.sock"))
+        .env(probe, fixture.root.join("librewave.sock"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+fn doctor_requires_exact_named_inputs_but_ignores_internal_nodes() {
+    let profile = librewave_core::MixerProfile::default()
+        .with_input(librewave_core::InputName::try_new("Game").unwrap())
+        .unwrap();
+    let mut nodes = [
+        "librewave.system",
+        "librewave.microphone",
+        "librewave.monitor-mix",
+        "librewave.stream-mix",
+        "librewave.input.internal",
+        "librewave.input.3.monitor",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    assert_eq!(
+        check_endpoints(&profile, &nodes).unwrap_err().to_string(),
+        "expected one product node: librewave.input.3"
+    );
+    nodes.push("librewave.input.3".into());
+    check_endpoints(&profile, &nodes).unwrap();
+    nodes.push("librewave.input.7".into());
+    assert_eq!(
+        check_endpoints(&profile, &nodes).unwrap_err().to_string(),
+        "unexpected product node: librewave.input.7"
+    );
+    *nodes.last_mut().unwrap() = "librewave.input.3".into();
+    assert_eq!(
+        check_endpoints(&profile, &nodes).unwrap_err().to_string(),
+        "expected one product node: librewave.input.3"
+    );
+}
+
 #[test]
 fn doctor_checks_the_recorded_runtime_and_reports_modified_ownership_files() {
     let (_fixture, paths, fragment) = fixture();

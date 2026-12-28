@@ -388,7 +388,7 @@ pub(super) fn validate_parent_chain(path: &Path, _paths: &InstallPaths) -> io::R
     Ok(())
 }
 
-fn valid_hash(value: &str) -> bool {
+pub(super) fn valid_hash(value: &str) -> bool {
     value.len() == 64
         && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
