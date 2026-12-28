@@ -6,7 +6,7 @@ use super::panels::Panel;
 use super::stage::{INSET, STAGE_WIDTH};
 use super::theme::{
     BACKGROUND, BODY, BODY_LINE, DANGER, FAINT, HEADING, HEADING_LINE, ICON, INK, MONITOR, MUTED,
-    RADIUS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TITLE, TITLE_LINE, WARNING, alpha,
+    RADIUS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TITLE, TITLE_LINE, WARNING, alpha,
 };
 use super::{Shell, TITLEBAR};
 use gpui::{Context, Div, FontWeight, IntoElement, div, prelude::*, px, rgb, rgba};
@@ -15,39 +15,46 @@ use librewave_core::MixerRuntimeState;
 impl Shell {
     pub(super) fn frame(&self, viewport: gpui::Size<gpui::Pixels>, cx: &mut Context<Self>) -> Div {
         let compact = f32::from(viewport.width) < STAGE_WIDTH + mixer_min_width() + 2. * INSET;
-        let body = if compact {
+        let work_area = self.work_area(compact, cx);
+        let contents = if compact {
             div()
-                .id("canvas")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(self.stage(true, viewport.height.into(), cx))
-                        .child(self.work_area(true, cx)),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_h_0()
                 .flex()
-                .child(Panel::DeviceStage.view(cx))
-                .child(
+                .flex_col()
+                .child(self.stage(true, viewport.height.into(), cx))
+                .child(work_area)
+        } else {
+            work_area
+        };
+        let mut page = div().flex_1().min_w_0().min_h_0().flex().flex_col();
+        if self.settings_modal.is_none()
+            && let Some(error) = self.action_error.clone()
+        {
+            page = page.child(
+                div()
+                    .id("page-error")
+                    .flex_shrink_0()
+                    .px(px(INSET))
+                    .max_h(px(128.))
+                    .overflow_y_scroll()
+                    .child(error_banner(error, true, cx)),
+            );
+        }
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .when(!compact, |view| view.child(Panel::DeviceStage.view(cx)))
+            .child(
+                page.child(
                     div()
                         .id("canvas")
                         .flex_1()
-                        .min_w_0()
-                        .h_full()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .restrict_scroll_to_axis()
-                        .child(self.work_area(false, cx)),
-                )
-                .into_any_element()
-        };
+                        .child(contents),
+                ),
+            );
         div()
             .size_full()
             .relative()
@@ -133,6 +140,8 @@ impl Shell {
         } else if event.keystroke.key == "escape" && this.channel.is_some() {
             this.close_channel(window, cx);
             cx.stop_propagation();
+        } else if this.level_gesture.is_some() {
+            cx.stop_propagation();
         } else if event.keystroke.key == "tab" {
             if event.keystroke.modifiers.shift {
                 window.focus_prev(cx);
@@ -149,19 +158,13 @@ impl Shell {
     }
 
     fn work_area(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let mut area = div()
+        let area = div()
             .w_full()
             .when(!compact, |view| view.h_full().min_h(px(MIXER_MIN_HEIGHT + 2. * INSET)))
             .p(px(INSET))
             .when(compact, gpui::Styled::pt_0)
             .flex()
-            .flex_col()
-            .gap(px(SPACE_XL));
-        if self.settings_modal.is_none()
-            && let Some(error) = self.action_error.clone()
-        {
-            area = area.child(error_banner(error, true, cx));
-        }
+            .flex_col();
         match &self.snapshot {
             Some(snapshot) => area.child(self.mixer_section(snapshot, compact, cx)),
             None => area.child(self.offline_notice(cx)),

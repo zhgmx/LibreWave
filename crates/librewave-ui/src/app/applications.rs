@@ -1358,7 +1358,7 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(view.channel.is_none());
             assert!(!view.pending);
-            assert!(view.in_flight_fader.is_none() && view.queued_fader.is_none());
+            assert!(view.in_flight_fader.is_none() && view.level_commits.is_empty());
         });
         assert!(cx.debug_bounds("channel-menu").is_none());
     }
