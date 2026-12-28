@@ -80,14 +80,6 @@ impl WorkerIoPolicy {
         }
         Ok(Self { wait_timeout_millis, transient_retry_limit })
     }
-
-    pub(super) const fn wait_timeout_millis(self) -> u32 {
-        self.wait_timeout_millis
-    }
-
-    pub(super) const fn transient_retry_limit(self) -> u32 {
-        self.transient_retry_limit
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,17 +166,24 @@ impl WorkerSignals {
         self.phase.store(phase as u8, Ordering::Release);
     }
 
-    pub(super) fn begin_primed_park(&self) {
+    fn park_until_active(&self, state: impl Fn() -> BridgeState) -> bool {
         self.resume_requested.store(false, Ordering::Release);
         self.set_phase(WorkerPhase::PrimedParked);
+        loop {
+            if self.stopped() {
+                return false;
+            }
+            if self.resume_requested.swap(false, Ordering::AcqRel) && state() == BridgeState::Active
+            {
+                self.set_phase(WorkerPhase::Running);
+                return true;
+            }
+            std::thread::park();
+        }
     }
 
     pub(super) fn request_resume(&self) {
         self.resume_requested.store(true, Ordering::Release);
-    }
-
-    pub(super) fn take_resume_request(&self) -> bool {
-        self.resume_requested.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -225,9 +224,8 @@ fn verify_worker_resume(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TransientKind {
-    Again,
-    Interrupted,
+pub(super) enum WorkerJoinError {
+    Panicked,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -241,17 +239,16 @@ impl TransientBudget {
         Self { attempts: 0, limit }
     }
 
-    fn record(&mut self, error: PcmIoError) -> Result<(), TransientKind> {
-        let kind = match error {
-            PcmIoError::Again => TransientKind::Again,
-            PcmIoError::Interrupted => TransientKind::Interrupted,
+    fn record(&mut self, error: PcmIoError) -> Result<(), PcmIoError> {
+        match error {
+            PcmIoError::Again | PcmIoError::Interrupted => {}
             PcmIoError::Xrun
             | PcmIoError::Suspended
             | PcmIoError::Disconnected
             | PcmIoError::Failed { .. } => return Ok(()),
-        };
+        }
         if self.attempts >= self.limit {
-            return Err(kind);
+            return Err(error);
         }
         self.attempts += 1;
         Ok(())

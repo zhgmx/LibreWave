@@ -4,8 +4,8 @@ use super::super::pcm::{
     PACKED_S24_SAMPLE_BYTES, PcmDirection, WAVE3_CAPTURE_CHANNELS, WAVE3_PCM_RATE_HZ,
 };
 use super::{
-    CapturePcm, PcmIoError, PcmStatusError, PcmWait, TransientBudget, TransientKind,
-    WorkerIoPolicy, WorkerPhase, WorkerResumeError, WorkerSignals, WorkerStartError,
+    CapturePcm, PcmIoError, PcmStatusError, PcmWait, TransientBudget, WorkerIoPolicy,
+    WorkerJoinError, WorkerPhase, WorkerResumeError, WorkerSignals, WorkerStartError,
     allocate_zeroed, geometry_period_frames, validate_capture_status, verify_worker_resume,
 };
 use std::sync::Arc;
@@ -118,10 +118,10 @@ impl CaptureWorker {
 
     pub(in crate::audio_host) fn park_and_join(
         self,
-    ) -> Result<CaptureWorkerShutdown, CaptureWorkerJoinError> {
+    ) -> Result<CaptureWorkerShutdown, WorkerJoinError> {
         self.request_stop();
         let CaptureThreadExit { mut pcm, ingress, terminal } =
-            self.join.join().map_err(|_| CaptureWorkerJoinError::Panicked)?;
+            self.join.join().map_err(|_| WorkerJoinError::Panicked)?;
         let drop_stream_result = pcm.drop_stream();
         drop(pcm);
         Ok(CaptureWorkerShutdown { terminal, drop_stream_result, ingress })
@@ -133,11 +133,6 @@ pub(in crate::audio_host) struct CaptureWorkerShutdown {
     pub terminal: CaptureWorkerTerminal,
     pub drop_stream_result: Result<(), PcmIoError>,
     pub ingress: CaptureIngress,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::audio_host) enum CaptureWorkerJoinError {
-    Panicked,
 }
 
 struct CaptureThreadExit {
@@ -176,7 +171,7 @@ impl CaptureLoop {
     }
 
     fn start_pcm(&mut self) -> Result<(), CaptureWorkerTerminal> {
-        let mut retry = TransientBudget::new(self.policy.transient_retry_limit());
+        let mut retry = TransientBudget::new(self.policy.transient_retry_limit);
         loop {
             if self.signals.stopped() {
                 return Err(CaptureWorkerTerminal::Stopped);
@@ -187,7 +182,7 @@ impl CaptureLoop {
                     if let Some(terminal) = capture_retry_terminal(&mut retry, error) {
                         return Err(terminal);
                     }
-                    match self.pcm.wait(self.policy.wait_timeout_millis()) {
+                    match self.pcm.wait(self.policy.wait_timeout_millis) {
                         Ok(PcmWait::Ready | PcmWait::TimedOut) => {}
                         Err(wait_error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
                             if let Some(terminal) = capture_retry_terminal(&mut retry, wait_error) {
@@ -204,13 +199,15 @@ impl CaptureLoop {
 
     #[allow(clippy::too_many_lines)]
     fn run_started(&mut self) -> CaptureWorkerTerminal {
-        let mut retry = TransientBudget::new(self.policy.transient_retry_limit());
+        let mut retry = TransientBudget::new(self.policy.transient_retry_limit);
         'worker: loop {
             if self.signals.stopped() {
                 break CaptureWorkerTerminal::Stopped;
             }
             match self.ingress.worker_state() {
-                BridgeState::Primed if !self.park_until_active() => {
+                BridgeState::Primed
+                    if !self.signals.park_until_active(|| self.ingress.worker_state()) =>
+                {
                     break CaptureWorkerTerminal::Stopped;
                 }
                 BridgeState::Quiescing | BridgeState::Stopped => {
@@ -218,7 +215,7 @@ impl CaptureLoop {
                 }
                 _ => {}
             }
-            match self.pcm.wait(self.policy.wait_timeout_millis()) {
+            match self.pcm.wait(self.policy.wait_timeout_millis) {
                 Ok(PcmWait::TimedOut) => continue,
                 Ok(PcmWait::Ready) => {}
                 Err(error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
@@ -233,13 +230,7 @@ impl CaptureLoop {
                 break CaptureWorkerTerminal::Stopped;
             }
             let frames_read = match self.pcm.read_frames(&mut self.bytes) {
-                Ok(0) => {
-                    break CaptureWorkerTerminal::InvalidProgress {
-                        actual_frames: 0,
-                        maximum_frames: self.period_frames,
-                    };
-                }
-                Ok(frames) if frames <= self.period_frames => frames,
+                Ok(frames) if (1..=self.period_frames).contains(&frames) => frames,
                 Ok(frames) => {
                     break CaptureWorkerTerminal::InvalidProgress {
                         actual_frames: frames,
@@ -258,7 +249,7 @@ impl CaptureLoop {
             let read = loop {
                 match self.ingress.worker_state() {
                     BridgeState::Primed => {
-                        if !self.park_until_active() {
+                        if !self.signals.park_until_active(|| self.ingress.worker_state()) {
                             break 'worker CaptureWorkerTerminal::Stopped;
                         }
                     }
@@ -299,7 +290,7 @@ impl CaptureLoop {
                         if let Some(terminal) = capture_retry_terminal(&mut retry, error) {
                             break 'worker terminal;
                         }
-                        match self.pcm.wait(self.policy.wait_timeout_millis()) {
+                        match self.pcm.wait(self.policy.wait_timeout_millis) {
                             Ok(PcmWait::Ready | PcmWait::TimedOut) => {}
                             Err(wait_error @ (PcmIoError::Again | PcmIoError::Interrupted)) => {
                                 if let Some(terminal) =
@@ -336,33 +327,13 @@ impl CaptureLoop {
                 .try_publish(CaptureWorkerProgress { report, delay_frames: status.delay_frames });
         }
     }
-
-    fn park_until_active(&self) -> bool {
-        self.signals.begin_primed_park();
-        loop {
-            if self.signals.stopped() {
-                return false;
-            }
-            if self.signals.take_resume_request()
-                && self.ingress.worker_state() == BridgeState::Active
-            {
-                self.signals.set_phase(WorkerPhase::Running);
-                return true;
-            }
-            thread::park();
-        }
-    }
 }
 
 fn capture_retry_terminal(
     retry: &mut TransientBudget,
     error: PcmIoError,
 ) -> Option<CaptureWorkerTerminal> {
-    match retry.record(error) {
-        Ok(()) => None,
-        Err(TransientKind::Again) => Some(CaptureWorkerTerminal::AgainRetryLimit),
-        Err(TransientKind::Interrupted) => Some(CaptureWorkerTerminal::InterruptedRetryLimit),
-    }
+    retry.record(error).err().map(terminal_from_pcm)
 }
 
 fn terminal_from_pcm(error: PcmIoError) -> CaptureWorkerTerminal {

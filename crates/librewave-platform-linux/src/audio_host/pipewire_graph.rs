@@ -1117,6 +1117,21 @@ mod tests {
     use crate::audio_host::endpoint_plans;
     use librewave_core::EndpointId;
 
+    impl<P: GraphProcessor> ActiveGraph<P> {
+        pub(in crate::audio_host) fn callback_counter(&self) -> &std::sync::atomic::AtomicU32 {
+            self.inner.filter.callback_counter()
+        }
+
+        pub(in crate::audio_host) fn assert_published_nodes(&self, endpoints: &[EndpointId]) {
+            let state = self.inner.registry_state.borrow();
+            validate_endpoint_count(&state, endpoints.len()).expect("public endpoint count");
+            for plan in endpoint_plans(endpoints).expect("expected endpoints") {
+                let id = state.node_id(&plan.node_name).expect("published adapter");
+                assert_eq!(state.node_class(id), Some(plan.media_class));
+            }
+        }
+    }
+
     #[test]
     fn exact_endpoint_contract_is_required() {
         let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("deliberate endpoints");
