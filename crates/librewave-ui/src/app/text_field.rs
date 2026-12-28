@@ -544,6 +544,20 @@ mod tests {
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
+    fn undo_selects_the_restored_grapheme_for_replacement(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| TextField::new("abc", cx));
+        cx.update(|window, cx| view.read(cx).focus.clone().focus(window, cx));
+        cx.simulate_keystrokes("end backspace ctrl-z");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.value(), "abc");
+            assert_eq!(view.text.selection(), 2..3);
+        });
+        cx.simulate_input("X");
+        assert_eq!(view.read_with(cx, |view, _| view.value().to_owned()), "abX");
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
     fn word_shortcuts_clipboard_undo_and_submit_work_from_the_keyboard(
         cx: &mut gpui::TestAppContext,
     ) {

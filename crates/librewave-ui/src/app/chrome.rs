@@ -89,15 +89,16 @@ impl Shell {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        let advance_focus = if event.keystroke.modifiers.shift {
+            gpui::Window::focus_prev
+        } else {
+            gpui::Window::focus_next
+        };
         if this.confirmation.is_some() {
             match event.keystroke.key.as_str() {
                 "escape" => this.cancel_confirmation(cx),
                 "tab" => {
-                    if event.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
+                    advance_focus(window, cx);
                     if let Some(confirmation) = &this.confirmation
                         && !confirmation.focus.contains_focused(window, cx)
                     {
@@ -112,11 +113,7 @@ impl Shell {
             match event.keystroke.key.as_str() {
                 "escape" => this.close_settings(window, cx),
                 "tab" => {
-                    if event.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
-                    }
+                    advance_focus(window, cx);
                     if let Some(modal) = &this.settings_modal
                         && !modal.focus.contains_focused(window, cx)
                     {
@@ -143,11 +140,7 @@ impl Shell {
         } else if this.level_gesture.is_some() {
             cx.stop_propagation();
         } else if event.keystroke.key == "tab" {
-            if event.keystroke.modifiers.shift {
-                window.focus_prev(cx);
-            } else {
-                window.focus_next(cx);
-            }
+            advance_focus(window, cx);
             if let Some(menu) = &this.channel
                 && !menu.focus.contains_focused(window, cx)
             {

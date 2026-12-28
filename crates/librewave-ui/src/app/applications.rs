@@ -33,6 +33,21 @@ pub(super) enum Installed {
 }
 
 impl Installed {
+    #[cfg(all(test, feature = "gpui-tests"))]
+    pub(super) fn players(count: usize) -> Self {
+        Self::Ready(
+            (0..count)
+                .map(|i| InstalledApplication {
+                    id: format!("org.example.Player{i}"),
+                    name: format!("Music player {i}"),
+                    executable: None,
+                    icon: None,
+                    categories: Vec::new(),
+                })
+                .collect(),
+        )
+    }
+
     fn list(&self) -> &[InstalledApplication] {
         match self {
             Self::Ready(applications) => applications,
@@ -1326,17 +1341,7 @@ mod tests {
     ) {
         let (view, cx) = cx.add_window_view(|_, _| {
             let mut shell = shell_with(Snapshot::empty());
-            shell.installed_applications = Installed::Ready(
-                (0..100)
-                    .map(|i| InstalledApplication {
-                        id: format!("org.example.Player{i}"),
-                        name: format!("Music player {i}"),
-                        executable: None,
-                        icon: None,
-                        categories: Vec::new(),
-                    })
-                    .collect(),
-            );
+            shell.installed_applications = Installed::players(100);
             shell
         });
         let edit = cx.debug_bounds("edit-input-2").expect("edit");

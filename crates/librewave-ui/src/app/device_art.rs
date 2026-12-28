@@ -407,6 +407,21 @@ mod tests {
         }
     }
 
+    fn assert_observed_positions(pattern: [bool; 7], observation: &serde_json::Value) {
+        let positions: Vec<_> = pattern
+            .iter()
+            .enumerate()
+            .filter_map(|(index, lit)| lit.then_some(index + 1))
+            .collect();
+        let observed_positions: Vec<_> = observation["positions"]
+            .as_array()
+            .expect("positions")
+            .iter()
+            .map(|position| usize::try_from(position.as_u64().expect("position")).expect("LED"))
+            .collect();
+        assert_eq!(positions, observed_positions);
+    }
+
     #[test]
     fn headphone_positions_match_every_physical_observation() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -425,18 +440,7 @@ mod tests {
                 .expect("seven LEDs fit");
             let pattern = level_pattern(&config, Some(ApiVersion::new(5, 4)))
                 .expect("observed headphone pattern");
-            let positions: Vec<_> = pattern
-                .iter()
-                .enumerate()
-                .filter_map(|(index, lit)| lit.then_some(index + 1))
-                .collect();
-            let observed_positions: Vec<_> = observation["positions"]
-                .as_array()
-                .expect("positions")
-                .iter()
-                .map(|position| usize::try_from(position.as_u64().expect("position")).expect("LED"))
-                .collect();
-            assert_eq!(positions, observed_positions);
+            assert_observed_positions(pattern, observation);
             assert_eq!(headphone_level_count(&config, Some(ApiVersion::new(5, 4))), Some(count));
             assert_eq!(lights(Some(&config), Some(ApiVersion::new(5, 4)), 360.).len(), count + 2);
         }
@@ -484,19 +488,12 @@ mod tests {
                     .expect("Q8.8 blend fits");
             let pattern =
                 level_pattern(&config, Some(ApiVersion::new(5, 4))).expect("observed Mix pattern");
-            let positions: Vec<_> = pattern
-                .iter()
-                .enumerate()
-                .filter_map(|(index, lit)| lit.then_some(index + 1))
-                .collect();
-            let observed_positions: Vec<_> = observation["positions"]
-                .as_array()
-                .expect("positions")
-                .iter()
-                .map(|position| usize::try_from(position.as_u64().expect("position")).expect("LED"))
-                .collect();
-            assert_eq!(positions, observed_positions);
-            assert_eq!(positions.len(), 1, "Mix moves one dot instead of filling a bar");
+            assert_observed_positions(pattern, observation);
+            assert_eq!(
+                pattern.into_iter().filter(|lit| *lit).count(),
+                1,
+                "Mix moves one dot instead of filling a bar"
+            );
             assert_eq!(lights(Some(&config), Some(ApiVersion::new(5, 4)), 360.).len(), 3);
         }
     }
@@ -578,15 +575,17 @@ mod tests {
         let mut config = config();
         config.input_gain.raw = 4096;
         config.headphone_volume.raw = -1152;
-        config.direct_monitor.raw = 12800;
+        config.direct_monitor.raw = 1280;
         for target in
             [VolumeSelection::Microphone, VolumeSelection::Headphone, VolumeSelection::Mix]
         {
             config.volume_select = target;
             config.leds_flip = false;
-            let mut expected =
+            let original =
                 level_pattern(&config, Some(ApiVersion::new(5, 4))).expect("measured pattern");
+            let mut expected = original;
             expected.reverse();
+            assert_ne!(original, expected);
             config.leds_flip = true;
             assert_eq!(level_pattern(&config, Some(ApiVersion::new(5, 4))), Some(expected));
         }
@@ -617,6 +616,7 @@ mod tests {
     #[test]
     fn microphone_mute_changes_only_the_ring_in_every_mode() {
         let mut config = config();
+        config.input_gain.raw = 4096;
         config.headphone_volume.raw = -1152;
         config.direct_monitor.raw = 12800;
         for target in
@@ -627,7 +627,7 @@ mod tests {
             let live = Lights::observed(Some(&config), Some(ApiVersion::new(5, 4)));
             config.input_mute = true;
             let muted = Lights::observed(Some(&config), Some(ApiVersion::new(5, 4)));
-            assert!(live.levels.is_some());
+            assert!(live.levels.is_some_and(|levels| levels.contains(&true)));
             assert_eq!(muted.levels, live.levels);
             assert_eq!(muted.ring(), Some(DANGER));
             assert!(level_hint(Some(&config), Some(ApiVersion::new(5, 4))).is_none());
@@ -651,6 +651,10 @@ mod tests {
 
     #[test]
     fn the_glow_backdrop_matches_the_drawn_light_and_ends_at_the_rim() {
+        use gpui::{DevicePixels, SvgRenderer, SvgSize};
+
+        let renderer = SvgRenderer::new(Arc::new(crate::assets::Assets));
+        let size = SvgSize::ExactSize(gpui::size(DevicePixels(200), DevicePixels(200)));
         let area = gpui::Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(200.), px(200.)));
         let background = 0x0007_080A;
         let plain = rgb(background);
@@ -664,9 +668,24 @@ mod tests {
                 let rim = glow.backdrop(area, at, background);
                 assert!((rim.r - plain.r).abs() < 1e-4 && (rim.b - plain.b).abs() < 1e-4);
             }
-            let near = glow.backdrop(area, gpui::point(px(130.), px(100.)), background);
-            let far = glow.backdrop(area, gpui::point(px(170.), px(100.)), background);
-            assert!(near.r >= far.r && far.r >= plain.r);
+            let parsed = renderer.parse_svg(&glow.image().bytes).expect("glow SVG");
+            let image = renderer.render_parsed(&parsed, size).expect("rendered glow");
+            let pixels = image.as_bytes(0).expect("glow pixels");
+            for x in 0_u16..200 {
+                let offset = (100 * 200 + usize::from(x)) * 4;
+                let [b, g, r, a]: [u8; 4] = pixels[offset..offset + 4].try_into().expect("BGRA");
+                let pixel = plain.blend(gpui::rgba(u32::from_be_bytes([r, g, b, a])));
+                let at = gpui::point(px(f32::from(x) + 0.5), px(100.5));
+                let backdrop = glow.backdrop(area, at, background);
+                for (actual, expected) in
+                    [(pixel.r, backdrop.r), (pixel.g, backdrop.g), (pixel.b, backdrop.b)]
+                {
+                    assert!(
+                        (actual - expected).abs() <= 1.5 / 255.,
+                        "{glow:?} at {x}: {pixel:?} vs {backdrop:?}"
+                    );
+                }
+            }
         }
     }
 
