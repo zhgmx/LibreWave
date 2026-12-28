@@ -53,7 +53,9 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
                     .ok_or_else(|| io::Error::other("GUI hash missing"))?,
                 0o755,
             ));
-            for (path, content, mode) in super::desktop::files(&self.paths, &desktop.config)? {
+            for (path, content, mode) in
+                super::desktop::requested_files(&self.paths, &desktop.config)?
+            {
                 owned_paths.push(file_entry(path, hash::bytes(content.as_bytes()), mode));
             }
         }
@@ -150,18 +152,12 @@ impl<U: UdevSystem, S: UnitInspector, P: ProcessInspector> Lifecycle<U, S, P> {
                     }
                     atomic_copy(source, &owned.path, 0o755)?;
                 }
-                OwnedKind::File if desktop_files.iter().any(|(path, _, _)| *path == owned.path) => {
-                    let (_, content, mode) = desktop_files
-                        .iter()
-                        .find(|(path, _, _)| *path == owned.path)
-                        .expect("matched desktop artifact");
-                    atomic_write(&owned.path, content.as_bytes(), *mode)?;
-                }
                 OwnedKind::File => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unknown file artifact",
-                    ));
+                    let (_, content, mode) =
+                        desktop_files.iter().find(|(path, _, _)| *path == owned.path).ok_or_else(
+                            || io::Error::new(io::ErrorKind::InvalidData, "unknown file artifact"),
+                        )?;
+                    atomic_write(&owned.path, content.as_bytes(), *mode)?;
                 }
                 OwnedKind::Symlink => atomic_symlink(
                     owned.link_target.as_deref().ok_or_else(|| {

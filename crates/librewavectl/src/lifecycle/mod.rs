@@ -161,7 +161,7 @@ fn run_setup(
         .transpose()?;
     write_setup_plan(output, &lifecycle.paths, options.device_access)?;
     if let Some(config) = &desktop_config {
-        for (path, _, _) in desktop::files(&lifecycle.paths, config)? {
+        for (path, _, _) in desktop::requested_files(&lifecycle.paths, config)? {
             writeln!(output, "Desktop artifact: {}", path.display())?;
         }
         writeln!(
@@ -346,31 +346,23 @@ impl Options {
         command: CommandKind,
     ) -> io::Result<bool> {
         match arguments[*index].as_str() {
-            "--desktop" if matches!(command, CommandKind::Setup | CommandKind::Doctor) => {
-                self.desktop
-                    .get_or_insert(model::DesktopConfig { autostart: false, suspend_config: None });
-            }
+            "--desktop" if matches!(command, CommandKind::Setup | CommandKind::Doctor) => {}
             "--autostart" | "--no-autostart" if command == CommandKind::Setup => {
                 self.login_startup = Some(arguments[*index] == "--autostart");
-                self.desktop
-                    .get_or_insert(model::DesktopConfig { autostart: false, suspend_config: None })
-                    .autostart = self.login_startup == Some(true);
             }
             "--suspend-config" if command == CommandKind::Setup => {
                 *index += 1;
-                let path = PathBuf::from(required_value(arguments, *index, "--suspend-config")?);
-                self.desktop
-                    .get_or_insert(model::DesktopConfig { autostart: false, suspend_config: None })
-                    .suspend_config = Some(path);
+                let path = required_value(arguments, *index, "--suspend-config")?;
+                self.desktop.get_or_insert_default().suspend_config = Some(path.into());
+                return Ok(true);
             }
             "--gui-path" if matches!(command, CommandKind::Setup | CommandKind::Doctor) => {
                 *index += 1;
                 self.gui_path = Some(required_value(arguments, *index, "--gui-path")?.into());
-                self.desktop
-                    .get_or_insert(model::DesktopConfig { autostart: false, suspend_config: None });
             }
             _ => return Ok(false),
         }
+        self.desktop.get_or_insert_default();
         Ok(true)
     }
 
@@ -432,7 +424,13 @@ impl Options {
                 }
                 "--target" if matches!(command, CommandKind::Setup | CommandKind::Doctor) => {
                     index += 1;
-                    options.target = Some(required_value(arguments, index, "--target")?.to_owned());
+                    let target = required_value(arguments, index, "--target")?;
+                    if !target.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        || !target.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                    {
+                        return Err(invalid("--target requires a Rust target triple"));
+                    }
+                    options.target = Some(target.to_owned());
                 }
                 "--daemon-path" if matches!(command, CommandKind::Setup | CommandKind::Doctor) => {
                     index += 1;
@@ -475,6 +473,7 @@ fn required_value<'a>(arguments: &'a [String], index: usize, option: &str) -> io
     arguments
         .get(index)
         .map(String::as_str)
+        .filter(|value| !value.is_empty() && !value.starts_with("--"))
         .ok_or_else(|| invalid(format!("{option} requires a value")))
 }
 

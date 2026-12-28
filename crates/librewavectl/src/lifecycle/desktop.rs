@@ -22,6 +22,16 @@ pub(super) fn is_shared_path(path: &std::path::Path, paths: &InstallPaths) -> io
     Ok(path == application_entry(paths)? || path == application_icon(paths)?)
 }
 
+pub(super) fn requested_files(
+    paths: &InstallPaths,
+    config: &DesktopConfig,
+) -> io::Result<Vec<(PathBuf, String, u32)>> {
+    if let Some(path) = &config.suspend_config {
+        super::runtime::validate_fragment_path(paths, path)?;
+    }
+    files(paths, config)
+}
+
 pub(super) fn files(
     paths: &InstallPaths,
     config: &DesktopConfig,
@@ -91,6 +101,45 @@ mod tests {
     };
     use std::fs;
 
+    fn request<'a>(
+        fixture: &'a Fixture,
+        revision: &str,
+        config: DesktopConfig,
+    ) -> InstallRequest<'a> {
+        let mut identity = fixture.identity(revision);
+        identity.gui_sha256 = Some(hash::file(&fixture.cli).expect("GUI fixture hash"));
+        InstallRequest {
+            device_access: DeviceAccess::Persistent,
+            identity,
+            cli_source: &fixture.cli,
+            daemon_source: &fixture.daemon,
+            desktop: Some(DesktopInstall { gui_source: &fixture.cli, config }),
+        }
+    }
+
+    #[test]
+    fn only_user_fragments_can_be_suspended_by_new_desktop_units() {
+        let fixture = Fixture::new();
+        let mut lifecycle = fixture.lifecycle();
+        let policy = lifecycle.paths.wireplumber();
+        for path in [
+            fixture.root.join("legacy.conf"),
+            policy.clone(),
+            policy.with_file_name("legacy.txt"),
+            policy.with_file_name("legacy.conf/"),
+        ] {
+            let config = DesktopConfig { autostart: false, suspend_config: Some(path) };
+            files(&lifecycle.paths, &config).expect("existing manifests remain readable");
+            let error = lifecycle
+                .setup(&request(&fixture, "invalid", config))
+                .expect_err("invalid fragment");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("WirePlumber fragment"));
+            assert!(!lifecycle.paths.manifest().exists());
+            assert!(!lifecycle.paths.journal().exists());
+        }
+    }
+
     #[test]
     fn failed_service_reload_rolls_back_desktop_artifacts() {
         struct FailFirstReload(std::cell::Cell<bool>);
@@ -114,22 +163,12 @@ mod tests {
             FailFirstReload(std::cell::Cell::new(true)),
             base.process_inspector,
         );
-        let mut identity = fixture.identity("reload-failure");
-        identity.gui_sha256 = Some(hash::file(&fixture.cli).expect("hash"));
-        assert!(
-            lifecycle
-                .setup(&InstallRequest {
-                    device_access: DeviceAccess::Persistent,
-                    identity,
-                    cli_source: &fixture.cli,
-                    daemon_source: &fixture.daemon,
-                    desktop: Some(DesktopInstall {
-                        gui_source: &fixture.cli,
-                        config: DesktopConfig { autostart: true, suspend_config: None }
-                    }),
-                })
-                .is_err()
-        );
+        let config = DesktopConfig { autostart: true, suspend_config: None };
+        let error = lifecycle
+            .setup(&request(&fixture, "reload-failure", config))
+            .expect_err("injected failure");
+        assert_eq!(error.to_string(), "injected reload failure");
+        assert!(!lifecycle.paths.journal().exists());
         assert!(!lifecycle.paths.active_link().exists());
         assert!(!lifecycle.paths.bin_root.join("librewave").exists());
         assert!(!application_entry(&lifecycle.paths).expect("path").exists());
@@ -158,28 +197,15 @@ mod tests {
         fs::write(&entry, b"original desktop entry").expect("original");
         let config = DesktopConfig {
             autostart: true,
-            suspend_config: Some(fixture.root.join("legacy.conf")),
+            suspend_config: Some(lifecycle.paths.wireplumber().with_file_name("legacy.conf")),
         };
-        let install = |lifecycle: &mut crate::lifecycle::engine::Lifecycle<_, _, _>,
-                       revision: &str| {
-            let mut identity = fixture.identity(revision);
-            identity.gui_sha256 = Some(hash::file(&fixture.cli).expect("GUI fixture hash"));
-            lifecycle
-                .setup(&InstallRequest {
-                    device_access: DeviceAccess::Persistent,
-                    identity,
-                    cli_source: &fixture.cli,
-                    daemon_source: &fixture.daemon,
-                    desktop: Some(DesktopInstall {
-                        gui_source: &fixture.cli,
-                        config: config.clone(),
-                    }),
-                })
-                .expect("install desktop")
-        };
-        let first = install(&mut lifecycle, "desktop-1");
+        let first = lifecycle
+            .setup(&request(&fixture, "desktop-1", config.clone()))
+            .expect("install desktop");
         assert!(first.active_build_directory.join("bin/librewave").is_file());
-        let second = install(&mut lifecycle, "desktop-2");
+        let second = lifecycle
+            .setup(&request(&fixture, "desktop-2", config.clone()))
+            .expect("upgrade desktop");
         assert!(!first.active_build_directory.exists());
         assert_eq!(second.desktop, Some(config));
         assert!(
@@ -209,22 +235,12 @@ mod tests {
         fs::create_dir_all(entry.parent().expect("parent")).expect("directory");
         fs::write(&entry, b"original").expect("entry");
         lifecycle.fail_after_apply = true;
-        let mut identity = fixture.identity("failed-desktop");
-        identity.gui_sha256 = Some(hash::file(&fixture.cli).expect("hash"));
-        assert!(
-            lifecycle
-                .setup(&InstallRequest {
-                    device_access: DeviceAccess::Persistent,
-                    identity,
-                    cli_source: &fixture.cli,
-                    daemon_source: &fixture.daemon,
-                    desktop: Some(DesktopInstall {
-                        gui_source: &fixture.cli,
-                        config: DesktopConfig { autostart: true, suspend_config: None }
-                    }),
-                })
-                .is_err()
-        );
+        let config = DesktopConfig { autostart: true, suspend_config: None };
+        let error = lifecycle
+            .setup(&request(&fixture, "failed-desktop", config))
+            .expect_err("injected failure");
+        assert_eq!(error.to_string(), "injected failure after artifact application");
+        assert!(!lifecycle.paths.journal().exists());
         assert_eq!(fs::read(&entry).expect("restored"), b"original");
         assert!(!lifecycle.paths.active_link().exists());
         assert!(!lifecycle.paths.bin_root.join("librewave").exists());
@@ -237,9 +253,9 @@ mod tests {
         let lifecycle = fixture.lifecycle();
         let config = DesktopConfig {
             autostart: false,
-            suspend_config: Some(fixture.root.join("legacy.conf")),
+            suspend_config: Some(lifecycle.paths.wireplumber().with_file_name("legacy.conf")),
         };
-        let files = files(&lifecycle.paths, &config).expect("render");
+        let files = requested_files(&lifecycle.paths, &config).expect("render");
         let unit = &files[0].1;
         assert!(unit.contains("start --suspend-config"));
         assert!(unit.contains("legacy.conf"));
