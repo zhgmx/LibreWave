@@ -17,7 +17,11 @@ fn main() -> ExitCode {
 fn run() -> io::Result<i32> {
     let mut arguments = env::args_os();
     let _program = arguments.next();
-    let command = arguments.next().and_then(|value| value.into_string().ok());
+    let command = arguments
+        .next()
+        .map(OsString::into_string)
+        .transpose()
+        .map_err(|_| invalid("command must be UTF-8"))?;
     let access = parse_access(command.as_deref(), &arguments.collect::<Vec<_>>())?;
     let lifecycle_command = match command.as_deref() {
         Some("dev-install") => "setup",
@@ -37,42 +41,23 @@ fn run() -> io::Result<i32> {
     let needs_daemon = lifecycle_command != "uninstall";
     let (cli, daemon) = build_runnable_binaries(&root, &target, needs_daemon)?;
     require_file(&cli)?;
-    if let Some(daemon) = daemon.as_ref() {
-        require_file(daemon)?;
-    }
     let mut command = Command::new(&cli);
     command.arg(lifecycle_command);
-    match lifecycle_command {
-        "setup" => {
-            let daemon = daemon
-                .as_ref()
-                .ok_or_else(|| invalid("development install requires the daemon artifact"))?;
-            command
-                .args(["--source-root", root.to_string_lossy().as_ref()])
-                .args(["--profile", "debug"])
-                .args(["--target", &target])
-                .arg("--daemon-path")
-                .arg(daemon)
-                .arg("--yes");
-            command.args(["--device-access", access]);
-        }
-        "doctor" => {
-            let daemon = daemon
-                .as_ref()
-                .ok_or_else(|| invalid("development status requires the daemon artifact"))?;
-            command
-                .args(["--source-root", root.to_string_lossy().as_ref()])
-                .args(["--profile", "debug"])
-                .args(["--target", &target])
-                .arg("--daemon-path")
-                .arg(daemon)
-                .arg("--expect-current");
-        }
-        "uninstall" => {
-            command.arg("--yes");
-        }
-        _ => unreachable!(),
+    if needs_daemon {
+        let daemon = daemon.ok_or_else(|| invalid("missing daemon artifact"))?;
+        require_file(&daemon)?;
+        command
+            .arg("--source-root")
+            .arg(&root)
+            .args(["--profile", "debug", "--target", &target, "--daemon-path"])
+            .arg(daemon);
     }
+    match lifecycle_command {
+        "setup" => command.args(["--yes", "--device-access", access]),
+        "doctor" => command.arg("--expect-current"),
+        "uninstall" => command.arg("--yes"),
+        _ => unreachable!(),
+    };
     let status = command.status()?;
     Ok(status.code().unwrap_or(1))
 }
@@ -98,7 +83,11 @@ fn build_runnable_binaries(
     if !output.status.success() {
         eprint!("{}", rendered_diagnostics(&output.stdout));
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
-        return Err(io::Error::other(build_failure_message(needs_daemon)));
+        return Err(io::Error::other(if needs_daemon {
+            "cargo did not build the current runnable CLI and daemon binaries"
+        } else {
+            "cargo did not build the current runnable CLI binary"
+        }));
     }
     let (cli, daemon) = parse_artifacts(&output.stdout, needs_daemon)?;
     Ok((absolute_artifact(root, cli), daemon.map(|path| absolute_artifact(root, path))))
@@ -115,14 +104,6 @@ fn rendered_diagnostics(messages: &[u8]) -> String {
                 .map(str::to_owned)
         })
         .collect()
-}
-
-fn build_failure_message(needs_daemon: bool) -> &'static str {
-    if needs_daemon {
-        "cargo did not build the current runnable CLI and daemon binaries"
-    } else {
-        "cargo did not build the current runnable CLI binary"
-    }
 }
 
 fn absolute_artifact(root: &Path, path: PathBuf) -> PathBuf {
@@ -273,17 +254,5 @@ mod tests {
 {"reason":"build-finished","success":false}
 "#;
         assert_eq!(rendered_diagnostics(messages), "error: broken daemon\n");
-    }
-
-    #[test]
-    fn build_failure_names_only_required_artifacts() {
-        assert_eq!(
-            build_failure_message(true),
-            "cargo did not build the current runnable CLI and daemon binaries"
-        );
-        assert_eq!(
-            build_failure_message(false),
-            "cargo did not build the current runnable CLI binary"
-        );
     }
 }
