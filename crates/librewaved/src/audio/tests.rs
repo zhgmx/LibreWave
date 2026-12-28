@@ -28,6 +28,14 @@ pub(crate) struct Control {
 
 pub(crate) struct FakeHost(pub(crate) Rc<Control>);
 
+impl AudioSupervisor<FakeHost> {
+    pub(crate) fn elapse_retry_delay(&mut self, failure_started: Instant, delay: Duration) {
+        let expected = failure_started + delay..=Instant::now() + delay;
+        assert!(expected.contains(&self.retry_at), "retry due outside {expected:?}");
+        self.retry_at -= delay;
+    }
+}
+
 impl AudioHost for FakeHost {
     type Error = LinuxAudioError;
     fn verify_physical_nodes_hidden(

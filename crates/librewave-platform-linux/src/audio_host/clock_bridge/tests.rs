@@ -2511,25 +2511,33 @@ fn assert_rejected_graph_boundary(missed_period: bool) {
     ));
 }
 
+fn process_first_block(quantum: usize) {
+    let mut parts = simulation_parts();
+    parts.control.start_capture().expect("start capture");
+    let mut positions = Positions::new();
+    while parts.control.state() == BridgeState::CapturePriming {
+        publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
+    }
+    let mut output = OutputStorage::new();
+    parts
+        .graph
+        .process(
+            graph_observation(0, 0, quantum),
+            &[GraphInput { source: SYSTEM_SOURCE_ID, signal: GraphInputSignal::unconnected() }],
+            output.buffers(quantum),
+        )
+        .expect("first fixed quantum");
+}
+
 #[test]
 fn each_supported_quantum_is_valid_per_attempt_but_changes_are_terminal() {
-    for quantum in 32..=SIMULATION_MAXIMUM_GRAPH_QUANTUM {
-        let mut parts = simulation_parts();
-        parts.control.start_capture().expect("start capture");
-        let mut positions = Positions::new();
-        while parts.control.state() == BridgeState::CapturePriming {
-            publish_capture(&mut parts, &mut positions, SIMULATION_CAPTURE_PERIOD, 0.0);
+    let workers = thread::available_parallelism().map_or(1, usize::from);
+    thread::scope(|scope| {
+        for offset in 0..workers {
+            let quanta = (32..=SIMULATION_MAXIMUM_GRAPH_QUANTUM).skip(offset).step_by(workers);
+            scope.spawn(move || quanta.for_each(process_first_block));
         }
-        let mut output = OutputStorage::new();
-        parts
-            .graph
-            .process(
-                graph_observation(0, 0, quantum),
-                &[GraphInput { source: SYSTEM_SOURCE_ID, signal: GraphInputSignal::unconnected() }],
-                output.buffers(quantum),
-            )
-            .expect("first fixed quantum");
-    }
+    });
 
     assert_eq!(
         GraphClockObservation::try_new(clock(0, 0), 0),

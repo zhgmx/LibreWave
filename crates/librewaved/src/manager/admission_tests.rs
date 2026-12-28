@@ -108,6 +108,13 @@ fn integrated() -> (Harness, Rc<Bus>, AudioSupervisor<FakeHost>, Rc<Control>) {
     (h, bus, audio, control)
 }
 
+fn retry_audio(h: &mut Harness, audio: &mut AudioSupervisor<FakeHost>, failure_started: Instant) {
+    let delay = Duration::from_secs(2);
+    audio.elapse_retry_delay(failure_started, delay);
+    h.daemon.next_inventory -= delay;
+    h.daemon.supervise_audio(audio, true);
+}
+
 #[test]
 fn observed_claim_is_retained_through_preflight_start_and_automatic_audio_retry() {
     let (mut h, bus, mut audio, control) = integrated();
@@ -134,12 +141,12 @@ fn observed_claim_is_retained_through_preflight_start_and_automatic_audio_retry(
     h.daemon.supervise_audio(&mut audio, true);
     assert_eq!(bus.reads.get(), 2, "an active graph must not restart its admission");
     control.progress_error.set(true);
+    let lost = Instant::now();
     h.daemon.supervise_audio(&mut audio, true);
     assert_eq!(bus.claims.get(), 1, "audio teardown must not release the control claim");
     control.progress_error.set(false);
-    std::thread::sleep(Duration::from_millis(2050));
     bus.config.borrow_mut().input_gain.raw = 3938;
-    h.daemon.supervise_audio(&mut audio, true);
+    retry_audio(&mut h, &mut audio, lost);
     assert_eq!(audio.runtime(), MixerRuntimeState::Active);
     assert_eq!(bus.reads.get(), 3);
     assert_eq!(*h.connections.borrow(), 1);
@@ -175,12 +182,13 @@ fn disconnect_permission_failure_and_reconnect_require_fresh_owned_admission() {
     h.daemon.observe_controls(due);
     assert_eq!(bus.claims.get(), 0, "the disconnected handle must be dropped");
     control.progress_error.set(true);
+    let lost = Instant::now();
     h.daemon.supervise_audio(&mut audio, true);
     control.progress_error.set(false);
     bus.deny.set(true);
-    std::thread::sleep(Duration::from_millis(2050));
     let captures = control.events.borrow().iter().filter(|s| **s == "capture").count();
-    h.daemon.supervise_audio(&mut audio, true);
+    let denied = Instant::now();
+    retry_audio(&mut h, &mut audio, lost);
     assert_eq!(
         audio.runtime(),
         MixerRuntimeState::Inactive { reason: MixerInactiveReason::DeviceAccessDenied }
@@ -194,8 +202,7 @@ fn disconnect_permission_failure_and_reconnect_require_fresh_owned_admission() {
     assert_eq!(*h.connections.borrow(), 1);
     bus.deny.set(false);
     bus.config.borrow_mut().volume_select = librewave_core::VolumeSelection::Headphone;
-    std::thread::sleep(Duration::from_millis(2050));
-    h.daemon.supervise_audio(&mut audio, true);
+    retry_audio(&mut h, &mut audio, denied);
     assert_eq!(audio.runtime(), MixerRuntimeState::Active);
     assert_eq!(*h.connections.borrow(), 2);
     assert_eq!(bus.claims.get(), 1);
