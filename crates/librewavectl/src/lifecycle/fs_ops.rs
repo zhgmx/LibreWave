@@ -63,26 +63,21 @@ pub(super) fn restore_snapshot(destination: &Path, snapshot: &Snapshot) -> io::R
                 fs::create_dir_all(destination)
             }
         }
-        Some(OwnedKind::Symlink) => {
-            remove_any(destination)?;
-            ensure_parent(destination)?;
-            symlink(
-                snapshot.link_target.as_ref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "backup target is missing")
-                })?,
-                destination,
-            )
-        }
-        Some(OwnedKind::File) => {
-            remove_any(destination)?;
-            atomic_copy(
-                snapshot.saved_content.as_deref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "saved file content is missing")
-                })?,
-                destination,
-                snapshot.mode.unwrap_or(0o644),
-            )
-        }
+        Some(OwnedKind::Symlink) => atomic_symlink(
+            snapshot
+                .link_target
+                .as_deref()
+                .ok_or_else(|| invalid_data("backup target is missing"))?,
+            destination,
+        ),
+        Some(OwnedKind::File) => atomic_copy(
+            snapshot
+                .saved_content
+                .as_deref()
+                .ok_or_else(|| invalid_data("saved file content is missing"))?,
+            destination,
+            snapshot.mode.unwrap_or(0o644),
+        ),
     }
 }
 
@@ -114,39 +109,9 @@ pub(super) fn restore_udev_snapshot<U: UdevSystem>(
 
 pub(super) fn restore_or_remove(owned: &OwnedPath) -> io::Result<()> {
     match owned.original.as_ref() {
-        Some(original) => restore_original(&owned.path, original),
+        Some(original) => restore_snapshot(&owned.path, original),
         None if matches!(owned.kind, OwnedKind::Directory) && !owned.created_by_librewave => Ok(()),
         None => remove_entry(&owned.path, &owned.kind),
-    }
-}
-
-pub(super) fn restore_original(destination: &Path, backup: &Snapshot) -> io::Result<()> {
-    if destination != backup.destination {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "original destination mismatch"));
-    }
-    if !saved_snapshot_is_valid(backup)? {
-        return Err(invalid_data("refused to restore a missing or corrupt original backup"));
-    }
-    remove_any(destination)?;
-    match backup.kind {
-        Some(OwnedKind::File) => atomic_copy(
-            backup.saved_content.as_deref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "saved original content is missing")
-            })?,
-            destination,
-            backup.mode.unwrap_or(0o644),
-        ),
-        Some(OwnedKind::Symlink) => {
-            ensure_parent(destination)?;
-            symlink(
-                backup.link_target.as_ref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "backup target is missing")
-                })?,
-                destination,
-            )
-        }
-        Some(OwnedKind::Directory) => fs::create_dir_all(destination),
-        None => Ok(()),
     }
 }
 
@@ -378,11 +343,7 @@ pub(super) fn remove_any(path: &Path) -> io::Result<()> {
 
 pub(super) fn remove_entry(path: &Path, kind: &OwnedKind) -> io::Result<()> {
     match kind {
-        OwnedKind::Directory => match fs::remove_dir(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        },
+        OwnedKind::Directory => remove_empty(path),
         OwnedKind::File | OwnedKind::Symlink => remove_if_exists(path),
     }
 }
