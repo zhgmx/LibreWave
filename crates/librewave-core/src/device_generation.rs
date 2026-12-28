@@ -12,6 +12,11 @@ impl DeviceGeneration {
     pub const fn new(epoch: [u8; 16], revision: u64) -> Self {
         Self { epoch, revision }
     }
+
+    #[must_use]
+    pub fn same_epoch(self, other: Self) -> bool {
+        self.epoch == other.epoch
+    }
 }
 
 impl fmt::Display for DeviceGeneration {

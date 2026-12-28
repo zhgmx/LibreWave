@@ -383,12 +383,16 @@ impl Shell {
 
     fn discard_level_edits(&mut self) {
         self.level_commits.clear();
+        self.wheel_control = None;
         self.level_gesture = None;
         self.preview = None;
     }
 
     fn edit_command(&self, edit: MixerEdit) -> Option<Command> {
         let snapshot = self.snapshot.as_ref()?;
+        if matches!(edit, MixerEdit::Hardware { .. }) && self.hardware_state_stale {
+            return None;
+        }
         if let MixerEdit::Input(input) = edit
             && self.linked_faders.contains(&input.source)
         {
@@ -606,6 +610,7 @@ impl Shell {
                 self.session_expectation = SessionExpectation::Connect;
                 self.connection_error = None;
                 self.hardware_state_stale = false;
+                self.reconcile_hardware_edits(None);
                 return changed;
             }
             Ok(_) => {
@@ -631,8 +636,10 @@ impl Shell {
                 self.snapshot = Some(snapshot);
                 self.hardware_state_stale = false;
             }
-            (Command::InspectDevice { .. }, Response::DeviceInspection { device })
-            | (Command::SetWave3Control { .. }, Response::ControlChanged { device }) => {
+            (Command::InspectDevice { id }, Response::DeviceInspection { device })
+            | (Command::SetWave3Control { id, .. }, Response::ControlChanged { device })
+                if device.id == id =>
+            {
                 if let Some(snapshot) = &mut self.snapshot
                     && let Some(current) =
                         snapshot.devices.iter_mut().find(|current| current.id == device.id)
@@ -663,6 +670,12 @@ impl Shell {
                 return false;
             }
         }
+        self.reconcile_hardware_edits(match command {
+            Command::SetWave3Control { id, expected_generation, .. } => {
+                Some(hardware::DeviceSession::new(id, expected_generation))
+            }
+            _ => None,
+        });
         if let Some(snapshot) = &self.snapshot {
             self.linked_faders.retain(|id| snapshot.mixer.profile.source(*id).is_some());
         }
@@ -876,20 +889,32 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-tests")]
+    const DOTS: [&str; 7] = [
+        "device-level-0",
+        "device-level-1",
+        "device-level-2",
+        "device-level-3",
+        "device-level-4",
+        "device-level-5",
+        "device-level-6",
+    ];
+
+    #[cfg(feature = "gpui-tests")]
+    fn fixture_config(snapshot: &mut Snapshot) -> &mut librewave_core::Wave3ConfigSnapshot {
+        let librewave_core::DeviceAdmissionSnapshot::Admitted { config: Some(config), .. } =
+            &mut snapshot.devices[0].admission
+        else {
+            panic!("loaded fixture")
+        };
+        config
+    }
+
+    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn microphone_dots_follow_snapshots_and_the_knob_face_is_centered_in_the_ring(
         cx: &mut gpui::TestAppContext,
     ) {
         use librewave_core::VolumeSelection;
-        const DOTS: [&str; 7] = [
-            "device-level-0",
-            "device-level-1",
-            "device-level-2",
-            "device-level-3",
-            "device-level-4",
-            "device-level-5",
-            "device-level-6",
-        ];
         let (view, cx) =
             cx.add_window_view(|_, _| shell_with(snapshot_with_controls(DeviceWriteAccess::Ready)));
         for selector in &DOTS[..3] {
@@ -905,13 +930,7 @@ mod tests {
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 let mut snapshot = snapshot_with_controls(DeviceWriteAccess::Ready);
-                let librewave_core::DeviceAdmissionSnapshot::Admitted {
-                    config: Some(config), ..
-                } = &mut snapshot.devices[0].admission
-                else {
-                    panic!("loaded fixture");
-                };
-                config.input_gain.raw = 10240;
+                fixture_config(&mut snapshot).input_gain.raw = 10240;
                 view.snapshot = Some(snapshot);
                 cx.notify();
             });
@@ -921,13 +940,8 @@ mod tests {
         }
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
-                let librewave_core::DeviceAdmissionSnapshot::Admitted {
-                    config: Some(config), ..
-                } = &mut view.snapshot.as_mut().expect("snapshot").devices[0].admission
-                else {
-                    panic!("loaded fixture");
-                };
-                config.volume_select = VolumeSelection::Headphone;
+                fixture_config(view.snapshot.as_mut().expect("snapshot")).volume_select =
+                    VolumeSelection::Headphone;
                 cx.notify();
             });
         });
@@ -942,15 +956,6 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use librewave_core::VolumeSelection;
-        const DOTS: [&str; 7] = [
-            "device-level-0",
-            "device-level-1",
-            "device-level-2",
-            "device-level-3",
-            "device-level-4",
-            "device-level-5",
-            "device-level-6",
-        ];
         let (view, cx) =
             cx.add_window_view(|_, _| shell_with(snapshot_with_controls(DeviceWriteAccess::Ready)));
         for (target, microphone_mute, blend_raw, expected) in [
@@ -963,13 +968,7 @@ mod tests {
             cx.update(|_, cx| {
                 view.update(cx, |view, cx| {
                     let mut snapshot = snapshot_with_controls(DeviceWriteAccess::Ready);
-                    let librewave_core::DeviceAdmissionSnapshot::Admitted {
-                        config: Some(config),
-                        ..
-                    } = &mut snapshot.devices[0].admission
-                    else {
-                        panic!("loaded fixture");
-                    };
+                    let config = fixture_config(&mut snapshot);
                     config.volume_select = target;
                     config.input_gain.raw = 4096;
                     config.input_mute = microphone_mute;
@@ -1083,7 +1082,7 @@ mod tests {
             }) if monitor == FaderGain::MIN && stream == FaderGain::MIN
         ));
         let hardware = MixerEdit::Hardware {
-            device: DeviceId(1),
+            session: hardware::DeviceSession::new(DeviceId(1), DeviceGeneration::new([1; 16], 7)),
             control: librewave_core::Wave3Control::LowCut(true),
         };
         assert!(shell.preview_command(hardware).is_none());
@@ -1390,6 +1389,178 @@ mod tests {
         );
         assert_eq!(shell.snapshot.as_ref().map(|snapshot| &snapshot.mixer), Some(&mixer));
     }
+
+    #[cfg(feature = "gpui-tests")]
+    fn observed_controls(epoch: u8, revision: u64) -> Snapshot {
+        let mut snapshot = snapshot_with_controls(DeviceWriteAccess::Ready);
+        let librewave_core::DeviceAdmissionSnapshot::Admitted { generation, .. } =
+            &mut snapshot.devices[0].admission
+        else {
+            panic!("loaded fixture");
+        };
+        *generation = DeviceGeneration::new([epoch; 16], revision);
+        snapshot
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn a_held_gain_does_not_follow_a_new_session_or_device(cx: &mut gpui::TestAppContext) {
+        use librewave_core::{DeviceConnection, DeviceWriteLockReason};
+        let ready = || snapshot_with_controls(DeviceWriteAccess::Ready);
+        let restarted = observed_controls(2, 7);
+        let changed = observed_controls(1, 8);
+        let mut replaced = ready();
+        replaced.devices[0].id = DeviceId(2);
+        let mut unplugged = ready();
+        unplugged.devices[0].connection = DeviceConnection::Disconnected;
+        let locked = snapshot_with_controls(DeviceWriteAccess::Locked {
+            reason: DeviceWriteLockReason::NoOwnedConnection,
+        });
+        for snapshot in [restarted, changed, replaced, unplugged, locked, Snapshot::empty()] {
+            let (view, cx) = cx.add_window_view(|_, _| shell_with(ready()));
+            let gain = cx.debug_bounds("gain-slider").expect("gain");
+            let start = gpui::point(gain.right() - px(2.), gain.center().y);
+            cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+            view.update(cx, |view, cx| {
+                let edit = view.preview.as_ref().expect("gain preview").edit;
+                assert!(view.level_gesture.is_some() && view.edit_command(edit).is_some());
+                assert!(view.apply_poll_result(0, Ok(Response::Status { snapshot })));
+                assert!(
+                    view.edit_command(edit).is_none(),
+                    "a previous gain cannot be sent to a new target"
+                );
+                cx.notify();
+            });
+            cx.simulate_mouse_move(gain.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+            cx.simulate_mouse_up(gain.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.request_epoch, 0);
+                assert!(view.preview.is_none() && view.level_gesture.is_none());
+                assert!(view.level_commits.is_empty());
+            });
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn held_and_queued_gain_only_follow_acknowledged_writes(cx: &mut gpui::TestAppContext) {
+        use librewave_core::Wave3Control;
+        for (epoch, held) in [(1, false), (2, false), (1, true), (2, true)] {
+            let mut next = observed_controls(epoch, 8);
+            fixture_config(&mut next).input_mute = true;
+            let mut shell = shell_with(snapshot_with_controls(DeviceWriteAccess::Ready));
+            shell.pending = true;
+            let server = (epoch == 1).then(|| {
+                let mut applied = observed_controls(1, 9);
+                let changed = FixedPointValue { raw: 20 * 256, fractional_bits: 8 };
+                fixture_config(&mut applied).input_gain = changed;
+                fixture_config(&mut applied).input_mute = true;
+                respond_to_levels(&mut shell, 1, move |command| {
+                    assert_eq!(
+                        command,
+                        Command::SetWave3Control {
+                            id: DeviceId(1),
+                            expected_generation: DeviceGeneration::new([1; 16], 8),
+                            control: Wave3Control::InputGain(changed)
+                        }
+                    );
+                    Ok(Response::ControlChanged { device: applied.devices[0].clone() })
+                })
+            });
+            let (view, cx) = cx.add_window_view(|_, _| shell);
+            let slider = cx.debug_bounds("gain-slider").expect("gain");
+            if held {
+                let start = gpui::point(slider.right() - px(2.), slider.center().y);
+                cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+            } else {
+                press_and_release(cx, "gain-slider");
+            }
+            view.update(cx, |view, cx| {
+                assert_eq!(view.level_gesture.is_some(), held);
+                assert_eq!(view.level_commits.len(), usize::from(!held));
+                assert_eq!(view.request_epoch, 0);
+                view.finish_command(
+                    Command::SetWave3Control {
+                        id: DeviceId(1),
+                        expected_generation: DeviceGeneration::new([1; 16], 7),
+                        control: Wave3Control::MicrophoneMute(true),
+                    },
+                    Ok(Response::ControlChanged { device: next.devices.remove(0) }),
+                    cx,
+                );
+                if held {
+                    assert_eq!(view.level_gesture.is_some(), epoch == 1);
+                    assert_eq!(
+                        view.preview
+                            .as_ref()
+                            .and_then(|preview| view.edit_command(preview.edit))
+                            .is_some(),
+                        epoch == 1
+                    );
+                }
+            });
+            if held {
+                cx.simulate_mouse_move(
+                    slider.center(),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::none(),
+                );
+                cx.simulate_mouse_up(
+                    slider.center(),
+                    gpui::MouseButton::Left,
+                    gpui::Modifiers::none(),
+                );
+            }
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert!(view.level_commits.is_empty() && !view.pending);
+                assert!(view.action_error.is_none());
+                assert_eq!(view.request_epoch, u64::from(epoch == 1));
+                let device = &view.snapshot.as_ref().expect("connected").devices[0];
+                assert_eq!(
+                    device.admission.config().expect("observed").input_gain.raw,
+                    if epoch == 1 { 20 * 256 } else { 4_726 }
+                );
+            });
+            if let Some(server) = server {
+                server.join().expect("server");
+            }
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn hardware_preview_and_release_respect_write_access(cx: &mut gpui::TestAppContext) {
+        use librewave_core::DeviceWriteLockReason;
+        let locked = DeviceWriteAccess::Locked { reason: DeviceWriteLockReason::NoOwnedConnection };
+        for (access, stale) in
+            [(locked, false), (DeviceWriteAccess::Ready, true), (DeviceWriteAccess::Ready, false)]
+        {
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut shell = shell_with(snapshot_with_controls(access));
+                shell.hardware_state_stale = stale;
+                shell.pending = true;
+                shell
+            });
+            let slider = cx.debug_bounds("headphone-slider").expect("headphone");
+            cx.simulate_mouse_down(
+                slider.center(),
+                gpui::MouseButton::Left,
+                gpui::Modifiers::none(),
+            );
+            let allowed = !stale && access == DeviceWriteAccess::Ready;
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.level_gesture.is_some(), allowed);
+                assert_eq!(view.preview.is_some(), allowed);
+            });
+            cx.simulate_mouse_up(slider.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.level_commits.len(), usize::from(allowed));
+                assert_eq!(view.request_epoch, 0);
+            });
+        }
+    }
+
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn grabbing_the_thumb_preserves_the_level_and_tracks_from_the_grab_point(
