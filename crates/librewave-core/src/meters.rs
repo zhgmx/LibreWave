@@ -67,18 +67,21 @@ mod tests {
 
     #[test]
     fn meter_wire_rejects_unbounded_duplicate_and_invalid_sources() {
-        let source = json!({"source":1,"levels":{"peak_left":0,"peak_right":0,
-            "rms_left":0,"rms_right":0}});
-        let outputs = vec![source["levels"].clone(); 3];
-        let valid = json!({"sequence":1,"sources":[source.clone()],"outputs":outputs});
-        assert!(serde_json::from_value::<MeterFrame>(valid.clone()).is_ok());
-        for sources in [vec![], vec![source.clone(); 2], vec![source; MAX_MIXER_SOURCES + 1]] {
-            let mut invalid = valid.clone();
-            invalid["sources"] = json!(sources);
-            assert!(serde_json::from_value::<MeterFrame>(invalid).is_err());
-        }
-        let mut invalid = valid;
-        invalid["sequence"] = json!(0);
-        assert!(serde_json::from_value::<MeterFrame>(invalid).is_err());
+        let levels = json!({"peak_left":0,"peak_right":0,"rms_left":0,"rms_right":0});
+        let source = |id: u16| json!({"source": id, "levels": levels});
+        let frame = |sequence: u64, sources: Vec<_>| {
+            serde_json::from_value::<MeterFrame>(json!({
+                "sequence": sequence,
+                "sources": sources,
+                "outputs": [levels, levels, levels],
+            }))
+        };
+        assert!(frame(1, vec![source(1)]).is_ok());
+        assert!(frame(1, (1..=12).map(source).collect()).is_ok());
+        assert!(frame(1, (1..=13).map(source).collect()).is_err());
+        assert!(frame(1, vec![]).is_err());
+        assert!(frame(1, vec![source(0)]).is_err());
+        assert!(frame(1, vec![source(1), source(1)]).is_err());
+        assert!(frame(0, vec![source(1)]).is_err());
     }
 }

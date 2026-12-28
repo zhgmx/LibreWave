@@ -441,7 +441,9 @@ impl MixerProfile {
         for expected in PRODUCT_SOURCES {
             let source =
                 self.source(expected.id).ok_or(MixerProfileError::UnknownSource(expected.id))?;
-            validate_source(source, expected)?;
+            if source.role != expected.role || source.name != expected.name {
+                return Err(MixerProfileError::SourceIdentity { id: expected.id });
+            }
         }
         if self.source(self.microphone_source).is_some_and(|mic| mic.controls.low_latency) {
             return Err(MixerProfileError::MicrophoneLatency);
@@ -652,24 +654,9 @@ impl MixerProfile {
             .find(|candidate| candidate.controls.source() == source)
             .ok_or(MixerProfileError::UnknownSource(source))?;
         source_snapshot.controls = source_snapshot.controls.with_route(target, route);
-        next.generation = MixerGeneration(
-            self.generation.0.checked_add(1).ok_or(MixerProfileError::GenerationExhausted)?,
-        );
+        next.advance_generation()?;
         Ok(next)
     }
-}
-
-fn validate_source(
-    source: &MixerSourceSnapshot,
-    expected: ProductSource,
-) -> Result<(), MixerProfileError> {
-    if source.controls.source() != expected.id
-        || source.role != expected.role
-        || source.name != expected.name
-    {
-        return Err(MixerProfileError::SourceIdentity { id: expected.id });
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1061,12 +1048,13 @@ mod output_tests {
             .with_route(SYSTEM_SOURCE_ID, MixTarget::Stream, MixRoute::new(false, FaderGain::MAX))
             .expect("mute");
         let next =
-            profile.with_faders(SYSTEM_SOURCE_ID, FaderGain::MIN, FaderGain::MIN).expect("pair");
+            profile.with_faders(SYSTEM_SOURCE_ID, FaderGain::MIN, FaderGain::UNITY).expect("pair");
         assert_eq!(next.generation, MixerGeneration(2));
         let controls = next.source(SYSTEM_SOURCE_ID).expect("source").controls;
         assert!(controls.monitor().enabled());
         assert!(!controls.stream().enabled());
-        assert_eq!(controls.monitor().fader(), controls.stream().fader());
+        assert_eq!(controls.monitor().fader(), FaderGain::MIN);
+        assert_eq!(controls.stream().fader(), FaderGain::UNITY);
         assert_eq!(next.outputs, profile.outputs);
         let value = serde_json::to_value(&next).expect("encode");
         assert_eq!(

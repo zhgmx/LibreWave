@@ -762,24 +762,17 @@ mod tests {
         let unknown_state = r#"{"Paused":{}}"#;
         assert!(serde_json::from_str::<DeviceAdmissionSnapshot>(unknown_state).is_err());
 
-        let unknown_api_field = r#"{
+        let mut admission = serde_json::json!({
             "Admitted": {
-                "api":{"major":5,"minor":4,"extra":true},
-                "config":{
-                    "input_gain":{"raw":0,"fractional_bits":8},
-                    "input_mute":false,
-                    "clipguard_enable":false,
-                    "lowcut_enable":false,
-                    "headphone_volume":{"raw":0,"fractional_bits":8},
-                    "headphone_mute":false,
-                    "direct_monitor":{"raw":0,"fractional_bits":8},
-                    "volume_select":"Microphone",
-                    "all_leds_off":false,
-                    "leds_flip":false,
-                    "gain_lock":false
-                }
+                "api": {"major":5, "minor":4},
+                "generation": DeviceGeneration::new([3; 16], 1),
+                "write_access": "Ready",
+                "config": null
             }
-        }"#;
-        assert!(serde_json::from_str::<DeviceAdmissionSnapshot>(unknown_api_field).is_err());
+        });
+        serde_json::from_value::<DeviceAdmissionSnapshot>(admission.clone())
+            .expect("valid admission");
+        admission["Admitted"]["api"]["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<DeviceAdmissionSnapshot>(admission).is_err());
     }
 }
