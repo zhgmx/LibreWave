@@ -356,14 +356,7 @@ impl Daemon {
             return;
         }
         let mut snapshot = self.snapshot().clone();
-        let profile = snapshot.mixer.profile;
-        snapshot.mixer = match runtime {
-            Some(MixerRuntimeState::Active) => MixerSnapshot::active(profile),
-            Some(MixerRuntimeState::Inactive { reason }) => {
-                MixerSnapshot::inactive_for(profile, reason)
-            }
-            None => MixerSnapshot::inactive(profile),
-        };
+        snapshot.mixer = mixer_snapshot(snapshot.mixer.profile, runtime);
         ignore_reconciliation_event(self.state.replace(snapshot, origin));
     }
 
@@ -517,48 +510,59 @@ impl Daemon {
             }
             Command::AddMixerInput { expected_generation, name } => {
                 self.prepare_input_change(expected_generation)?;
-                let next = self.snapshot().mixer.profile.with_input(name).map_err(|error| {
-                    IpcError { kind: IpcErrorKind::InvalidRequest, message: error.to_string() }
-                })?;
+                let next =
+                    self.snapshot().mixer.profile.with_input(name).map_err(mixer_request_error)?;
                 Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
             }
             Command::RemoveMixerInput { expected_generation, source } => {
                 self.prepare_input_change(expected_generation)?;
-                let next =
-                    self.snapshot().mixer.profile.without_input(source).map_err(|error| {
-                        IpcError { kind: IpcErrorKind::InvalidRequest, message: error.to_string() }
-                    })?;
+                let next = self
+                    .snapshot()
+                    .mixer
+                    .profile
+                    .without_input(source)
+                    .map_err(mixer_request_error)?;
                 Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
             }
             Command::RenameMixerInput { expected_generation, source, name } => {
                 self.check_mixer_generation(expected_generation)?;
-                let next = self.snapshot().mixer.profile.renamed(source, name).map_err(|e| {
-                    IpcError { kind: IpcErrorKind::InvalidRequest, message: e.to_string() }
-                })?;
+                let next = self
+                    .snapshot()
+                    .mixer
+                    .profile
+                    .renamed(source, name)
+                    .map_err(mixer_request_error)?;
                 Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
             }
             Command::MoveMixerInput { expected_generation, source, position } => {
                 self.check_mixer_generation(expected_generation)?;
-                let next =
-                    self.snapshot().mixer.profile.moved(source, usize::from(position)).map_err(
-                        |e| IpcError { kind: IpcErrorKind::InvalidRequest, message: e.to_string() },
-                    )?;
+                let next = self
+                    .snapshot()
+                    .mixer
+                    .profile
+                    .moved(source, usize::from(position))
+                    .map_err(mixer_request_error)?;
                 Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
             }
             Command::ResetMixer { expected_generation } => {
                 self.prepare_input_change(expected_generation)?;
                 let applications = (self.detect_applications)();
-                let next = self.snapshot().mixer.profile.reset(&applications).map_err(|e| {
-                    IpcError { kind: IpcErrorKind::InvalidRequest, message: e.to_string() }
-                })?;
+                let next = self
+                    .snapshot()
+                    .mixer
+                    .profile
+                    .reset(&applications)
+                    .map_err(mixer_request_error)?;
                 Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
             }
             Command::SetApplicationAssignment { expected_generation, application, source } => {
                 self.check_mixer_generation(expected_generation)?;
-                let next =
-                    self.snapshot().mixer.profile.assigned(application, source).map_err(|e| {
-                        IpcError { kind: IpcErrorKind::InvalidRequest, message: e.to_string() }
-                    })?;
+                let next = self
+                    .snapshot()
+                    .mixer
+                    .profile
+                    .assigned(application, source)
+                    .map_err(mixer_request_error)?;
                 Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
             }
             Command::GetMeters => Ok(Response::Meters {
@@ -625,10 +629,7 @@ impl Daemon {
         level: librewave_core::MixerLevel,
     ) -> Result<Response, IpcError> {
         self.check_mixer_generation(expected_generation)?;
-        let preview = level.apply(&self.snapshot().mixer.profile).map_err(|error| IpcError {
-            kind: IpcErrorKind::InvalidRequest,
-            message: error.to_string(),
-        })?;
+        let preview = level.apply(&self.snapshot().mixer.profile).map_err(mixer_request_error)?;
         apply_to_engine(self.audio.as_mut(), &preview)?;
         self.preview = Some(Preview::PlayingSince(Instant::now()));
         Ok(Response::Mixer { mixer: self.snapshot().mixer.clone() })
@@ -711,19 +712,8 @@ impl Daemon {
         route: MixRoute,
         origin: librewave_core::Origin,
     ) -> Result<MixerSnapshot, IpcError> {
+        self.check_mixer_generation(expected_generation)?;
         let current = &self.snapshot().mixer.profile;
-        if expected_generation != current.generation {
-            return Err(IpcError {
-                kind: IpcErrorKind::StaleMixerGeneration {
-                    expected: expected_generation,
-                    actual: current.generation,
-                },
-                message: format!(
-                    "mixer generation {expected_generation} is stale; current generation is {}",
-                    current.generation
-                ),
-            });
-        }
         let source_snapshot = current.source(source).ok_or_else(|| IpcError {
             kind: IpcErrorKind::MixerSourceNotFound { id: source },
             message: format!("mixer source {source} is not configured"),
@@ -732,13 +722,7 @@ impl Daemon {
             self.end_preview()?;
             return Ok(self.snapshot().mixer.clone());
         }
-        let next = current.with_route(source, target, route).map_err(|error| match error {
-            librewave_core::MixerProfileError::GenerationExhausted => IpcError {
-                kind: IpcErrorKind::MixerGenerationExhausted,
-                message: "mixer generation is exhausted".to_owned(),
-            },
-            other => internal_error(format!("validated mixer profile update failed: {other}")),
-        })?;
+        let next = current.with_route(source, target, route).map_err(mixer_profile_error)?;
         self.commit_mixer_profile(next, origin)
     }
 
@@ -783,13 +767,7 @@ impl Daemon {
         }
         self.preview = None;
         let mut snapshot = self.snapshot().clone();
-        snapshot.mixer = match self.audio.as_ref().map(AudioSupervisor::runtime) {
-            Some(MixerRuntimeState::Active) => MixerSnapshot::active(next),
-            Some(MixerRuntimeState::Inactive { reason }) => {
-                MixerSnapshot::inactive_for(next, reason)
-            }
-            None => MixerSnapshot::inactive(next),
-        };
+        snapshot.mixer = mixer_snapshot(next, self.audio.as_ref().map(AudioSupervisor::runtime));
         let event = self.state.replace(snapshot, origin);
         if event.is_none() {
             return Err(internal_error(
@@ -963,23 +941,9 @@ impl Daemon {
                 }
             }
         }
-        match outcome {
+        let (generation, config) = match outcome {
             ConnectionRefreshOutcome::Changed(config) => {
-                let generation = self.next_device_generation(&topology)?;
-                let write_access = locked.map_or(DeviceWriteAccess::Ready, |reason| {
-                    DeviceWriteAccess::Locked { reason }
-                });
-                self.update_admission(
-                    id,
-                    DeviceConnection::Connected,
-                    DeviceAdmissionSnapshot::Admitted {
-                        api,
-                        generation,
-                        write_access,
-                        config: Some(config),
-                    },
-                    librewave_core::Origin::Device,
-                )
+                (self.next_device_generation(&topology)?, config)
             }
             ConnectionRefreshOutcome::Unchanged(config) => {
                 let generation = self
@@ -987,25 +951,25 @@ impl Daemon {
                     .admission
                     .generation()
                     .ok_or_else(|| write_locked(DeviceWriteLockReason::NoOwnedConnection))?;
-                let write_access = locked.map_or(DeviceWriteAccess::Ready, |reason| {
-                    DeviceWriteAccess::Locked { reason }
-                });
-                self.update_admission(
-                    id,
-                    DeviceConnection::Connected,
-                    DeviceAdmissionSnapshot::Admitted {
-                        api,
-                        generation,
-                        write_access,
-                        config: Some(config),
-                    },
-                    librewave_core::Origin::Device,
-                )
+                (generation, config)
             }
             ConnectionRefreshOutcome::Failed(error) => {
-                self.fail_admission(id, error, librewave_core::Origin::Device)
+                return self.fail_admission(id, error, librewave_core::Origin::Device);
             }
-        }
+        };
+        let write_access =
+            locked.map_or(DeviceWriteAccess::Ready, |reason| DeviceWriteAccess::Locked { reason });
+        self.update_admission(
+            id,
+            DeviceConnection::Connected,
+            DeviceAdmissionSnapshot::Admitted {
+                api,
+                generation,
+                write_access,
+                config: Some(config),
+            },
+            librewave_core::Origin::Device,
+        )
     }
 
     fn fail_admission(
@@ -1098,8 +1062,7 @@ impl Daemon {
                 ),
             });
         }
-        let mut requested = current.clone();
-        apply_control_snapshot(&mut requested, control).map_err(invalid_control)?;
+        control::validate_control(control).map_err(invalid_control)?;
         let topology = self
             .connections
             .get(&id)
@@ -1186,13 +1149,7 @@ impl Daemon {
                     _ => outcome_observed(outcome).or(Some(current)),
                 };
                 if matches!(outcome, ConnectionOutcome::Disconnected) {
-                    self.connections.remove(&id);
-                    self.update_admission(
-                        id,
-                        DeviceConnection::Disconnected,
-                        DeviceAdmissionSnapshot::Failed { error: AdmissionError::Disconnected },
-                        origin,
-                    )?;
+                    self.fail_admission(id, AdmissionError::Disconnected, origin)?;
                 } else {
                     self.lock_pending(id, topology, observed, origin)?;
                 }
@@ -1271,11 +1228,9 @@ impl Daemon {
                 })
             }
             ConnectionOutcome::Disconnected => {
-                self.connections.remove(&id);
-                self.update_admission(
+                self.fail_admission(
                     id,
-                    DeviceConnection::Disconnected,
-                    DeviceAdmissionSnapshot::Failed { error: AdmissionError::Disconnected },
+                    AdmissionError::Disconnected,
                     librewave_core::Origin::Device,
                 )?;
                 Err(IpcError {
@@ -1289,19 +1244,11 @@ impl Daemon {
                 } else {
                     DeviceWriteLockReason::RestoreFailed
                 };
-                if let Some(owned) = self.connections.get_mut(&id) {
-                    owned.locked = Some(reason);
-                }
-                let generation = self.next_device_generation(topology)?;
-                self.update_admission(
+                self.lock_connection(
                     id,
-                    DeviceConnection::Connected,
-                    DeviceAdmissionSnapshot::Admitted {
-                        api,
-                        generation,
-                        write_access: DeviceWriteAccess::Locked { reason },
-                        config: observed,
-                    },
+                    topology,
+                    observed,
+                    reason,
                     librewave_core::Origin::Recovery,
                 )?;
                 Err(IpcError { kind: IpcErrorKind::TransactionFailed, message })
@@ -1333,13 +1280,12 @@ impl Daemon {
         reason: DeviceWriteLockReason,
         origin: librewave_core::Origin,
     ) -> Result<(), IpcError> {
-        let api = self.connections.get(&id).map(|owned| owned.connection.api());
-        if let Some(owned) = self.connections.get_mut(&id) {
-            owned.locked = Some(reason);
-        }
-        let Some(api) = api else {
-            return Err(write_locked(DeviceWriteLockReason::NoOwnedConnection));
-        };
+        let owned = self
+            .connections
+            .get_mut(&id)
+            .ok_or_else(|| write_locked(DeviceWriteLockReason::NoOwnedConnection))?;
+        let api = owned.connection.api();
+        owned.locked = Some(reason);
         let generation = self.next_device_generation(topology)?;
         self.update_admission(
             id,
@@ -1616,27 +1562,6 @@ impl MixerStateStore for MemoryMixerStore {
     }
 }
 
-fn apply_control_snapshot(
-    config: &mut Wave3ConfigSnapshot,
-    control: Wave3Control,
-) -> Result<(), String> {
-    control::validate_control(control)?;
-    match control {
-        Wave3Control::InputGain(value) => config.input_gain = value,
-        Wave3Control::MicrophoneMute(value) => config.input_mute = value,
-        Wave3Control::Clipguard(value) => config.clipguard_enable = value,
-        Wave3Control::LowCut(value) => config.lowcut_enable = value,
-        Wave3Control::HeadphoneLevel(value) => config.headphone_volume = value,
-        Wave3Control::HeadphoneMute(value) => config.headphone_mute = value,
-        Wave3Control::MonitorMix(value) => config.direct_monitor = value,
-        Wave3Control::KnobTarget(value) => config.volume_select = value,
-        Wave3Control::AllLedsOff(value) => config.all_leds_off = value,
-        Wave3Control::LedsFlip(value) => config.leds_flip = value,
-        Wave3Control::GainLock(value) => config.gain_lock = value,
-    }
-    Ok(())
-}
-
 fn apply_to_engine<H: crate::audio::SupervisedAudioHost>(
     audio: Option<&mut AudioSupervisor<H>>,
     profile: &MixerProfile,
@@ -1788,6 +1713,24 @@ fn invalid_control(message: String) -> IpcError {
 fn internal_error(message: String) -> IpcError {
     IpcError { kind: IpcErrorKind::Internal, message }
 }
+
+fn mixer_snapshot(profile: MixerProfile, runtime: Option<MixerRuntimeState>) -> MixerSnapshot {
+    match runtime {
+        Some(MixerRuntimeState::Active) => MixerSnapshot::active(profile),
+        Some(MixerRuntimeState::Inactive { reason }) => {
+            MixerSnapshot::inactive_for(profile, reason)
+        }
+        None => MixerSnapshot::inactive(profile),
+    }
+}
+
+fn mixer_request_error(error: librewave_core::MixerProfileError) -> IpcError {
+    match error {
+        librewave_core::MixerProfileError::GenerationExhausted => mixer_profile_error(error),
+        _ => IpcError { kind: IpcErrorKind::InvalidRequest, message: error.to_string() },
+    }
+}
+
 fn mixer_profile_error(error: librewave_core::MixerProfileError) -> IpcError {
     match error {
         librewave_core::MixerProfileError::GenerationExhausted => {

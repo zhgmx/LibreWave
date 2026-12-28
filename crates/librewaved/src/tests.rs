@@ -11,41 +11,21 @@ use std::os::unix::fs::symlink;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-struct FakeConnection {
-    config: Wave3ConfigSnapshot,
-    outcomes: VecDeque<ConnectionOutcome>,
-}
-
-impl ManagedWave3Connection for FakeConnection {
-    fn api(&self) -> librewave_core::ApiVersion {
-        librewave_core::ApiVersion::new(5, 4)
-    }
-
-    fn observed(&self) -> Result<Wave3ConfigSnapshot, String> {
-        Ok(self.config.clone())
-    }
-
-    fn refresh(&mut self) -> ConnectionRefreshOutcome {
-        ConnectionRefreshOutcome::Unchanged(self.config.clone())
-    }
-
-    fn apply(&mut self, _control: Wave3Control) -> ConnectionOutcome {
-        let outcome = self
-            .outcomes
-            .pop_front()
-            .unwrap_or_else(|| ConnectionOutcome::Unchanged(self.config.clone()));
-        match &outcome {
-            ConnectionOutcome::Applied(config)
-            | ConnectionOutcome::Unchanged(config)
-            | ConnectionOutcome::StaleBaseline(config) => self.config = config.clone(),
-            ConnectionOutcome::Failed { observed: Some(config), .. } => {
-                self.config = config.clone();
-            }
-            ConnectionOutcome::Invalid(_)
-            | ConnectionOutcome::Disconnected
-            | ConnectionOutcome::Failed { observed: None, .. } => {}
-        }
-        outcome
+fn wave3_snapshot(id: DeviceId) -> Snapshot {
+    Snapshot {
+        generation: 0,
+        devices: vec![DeviceSnapshot {
+            id,
+            model: librewave_core::DeviceModel::Wave3,
+            connection: DeviceConnection::Connected,
+            audio_cards: Vec::new(),
+            admission: DeviceAdmissionSnapshot::not_inspected(),
+        }],
+        audio: AudioSnapshot {
+            pipewire: ServiceState::Available,
+            wireplumber: ServiceState::Available,
+        },
+        mixer: librewave_core::MixerSnapshot::default(),
     }
 }
 
@@ -112,14 +92,21 @@ impl MixerStateStore for FakeMixerStore {
 fn mixer_daemon(
     actions: Vec<SaveAction>,
 ) -> (Daemon, Rc<RefCell<MixerProfile>>, Rc<RefCell<usize>>) {
-    let profile = Rc::new(RefCell::new(MixerProfile::default()));
+    mixer_daemon_from(Snapshot::empty(), actions)
+}
+
+fn mixer_daemon_from(
+    snapshot: Snapshot,
+    actions: Vec<SaveAction>,
+) -> (Daemon, Rc<RefCell<MixerProfile>>, Rc<RefCell<usize>>) {
+    let profile = Rc::new(RefCell::new(snapshot.mixer.profile.clone()));
     let saves = Rc::new(RefCell::new(0));
     let store = FakeMixerStore {
         profile: Rc::clone(&profile),
         actions: Rc::new(RefCell::new(VecDeque::from(actions))),
         saves: Rc::clone(&saves),
     };
-    let daemon = Daemon::with_mixer_store(Snapshot::empty(), Box::new(store));
+    let daemon = Daemon::with_mixer_store(snapshot, Box::new(store));
     (daemon, profile, saves)
 }
 
@@ -262,21 +249,7 @@ fn harness(
         .next()
         .expect("fixture candidate");
     let topology = candidate.topology.clone();
-    let snapshot = Snapshot {
-        generation: 0,
-        devices: vec![DeviceSnapshot {
-            id: DeviceId(1),
-            model: librewave_core::DeviceModel::Wave3,
-            connection: DeviceConnection::Connected,
-            audio_cards: Vec::new(),
-            admission: DeviceAdmissionSnapshot::not_inspected(),
-        }],
-        audio: AudioSnapshot {
-            pipewire: ServiceState::Available,
-            wireplumber: ServiceState::Available,
-        },
-        mixer: librewave_core::MixerSnapshot::default(),
-    };
+    let snapshot = wave3_snapshot(DeviceId(1));
     let calls = Rc::new(RefCell::new(Vec::new()));
     let connections = Rc::new(RefCell::new(0));
     let refreshes = Rc::new(RefCell::new(VecDeque::new()));
@@ -319,6 +292,17 @@ fn harness(
     daemon.level_host = Box::new(levels.clone());
     daemon.level_store = Box::new(levels.clone());
     Harness { levels, daemon, calls, connections, refreshes, store_state, saves, _fixture: fixture }
+}
+
+fn enable_clipguard(daemon: &mut Daemon) -> Result<Response, IpcError> {
+    daemon.handle(
+        Command::SetWave3Control {
+            id: DeviceId(1),
+            expected_generation: FIRST_GENERATION,
+            control: Wave3Control::Clipguard(true),
+        },
+        Origin::Client,
+    )
 }
 
 fn inspect(daemon: &mut Daemon) -> DeviceSnapshot {
@@ -530,28 +514,60 @@ fn mixer_route_rejects_stale_generation_and_unknown_source_without_saving() {
 #[test]
 fn exhausted_mixer_generation_rejects_without_saving_or_changing_state() {
     let mut snapshot = Snapshot::empty();
-    snapshot.mixer.profile.generation = MixerGeneration(u64::MAX);
-    let profile = Rc::new(RefCell::new(snapshot.mixer.profile.clone()));
-    let saves = Rc::new(RefCell::new(0));
-    let store = FakeMixerStore {
-        profile: Rc::clone(&profile),
-        actions: Rc::new(RefCell::new(VecDeque::new())),
-        saves: Rc::clone(&saves),
-    };
-    let mut daemon = Daemon::with_mixer_store(snapshot, Box::new(store));
+    let expected_generation = MixerGeneration(u64::MAX);
+    let source = SourceId::new(3);
+    let name = librewave_core::InputName::try_new("Player").expect("input name");
+    snapshot.mixer.profile = snapshot
+        .mixer
+        .profile
+        .with_input(librewave_core::InputName::try_new("Music").expect("name"))
+        .expect("software input");
+    snapshot.mixer.profile.generation = expected_generation;
+    let (mut daemon, profile, saves) = mixer_daemon_from(snapshot, vec![]);
     let before = daemon.snapshot().clone();
+    let target = MixTarget::Monitor;
+    let route = MixRoute::new(false, FaderGain::UNITY);
+    for command in [
+        Command::SetMixerRoute { expected_generation, source, target, route },
+        Command::AddMixerInput { expected_generation, name },
+        Command::RemoveMixerInput { expected_generation, source },
+        Command::RenameMixerInput { expected_generation, source, name },
+        Command::MoveMixerInput { expected_generation, source, position: 1 },
+        Command::ResetMixer { expected_generation },
+        Command::SetApplicationAssignment {
+            expected_generation,
+            application: librewave_core::ApplicationId::Executable(name),
+            source: Some(source),
+        },
+        Command::PreviewMixer {
+            expected_generation,
+            level: librewave_core::MixerLevel::Route { source, target, fader: FaderGain::MIN },
+        },
+        Command::SetMixerLowLatency { expected_generation, source, enabled: true },
+        Command::SetMixerFaders {
+            expected_generation,
+            source,
+            monitor: FaderGain::MIN,
+            stream: FaderGain::MAX,
+        },
+        Command::SetMixerOutput { expected_generation, target, route },
+    ] {
+        let error = daemon.handle(command, Origin::Client).expect_err("generation exhaustion");
+        assert_eq!(error.kind, IpcErrorKind::MixerGenerationExhausted, "{command:?}");
+        assert_eq!(daemon.snapshot(), &before);
+        assert!(daemon.preview.is_none());
+    }
     let error = daemon
         .handle(
-            Command::SetMixerRoute {
-                expected_generation: MixerGeneration(u64::MAX),
+            Command::RenameMixerInput {
+                expected_generation,
                 source: librewave_core::MICROPHONE_SOURCE_ID,
-                target: MixTarget::Monitor,
-                route: MixRoute::new(false, FaderGain::UNITY),
+                name,
             },
-            librewave_core::Origin::Client,
+            Origin::Client,
         )
-        .expect_err("generation exhaustion");
-    assert_eq!(error.kind, IpcErrorKind::MixerGenerationExhausted);
+        .expect_err("built-in input");
+    assert_eq!(error.kind, IpcErrorKind::InvalidRequest);
     assert_eq!(daemon.snapshot(), &before);
     assert_eq!(*saves.borrow(), 0);
     assert_eq!(profile.borrow().generation, MixerGeneration(u64::MAX));
@@ -603,21 +619,7 @@ fn mixer_post_rename_ambiguity_keeps_retained_state_and_retry_converges() {
 #[test]
 fn from_snapshot_seeds_allocator_above_existing_ids() {
     let fixture = discovery_fixture();
-    let snapshot = Snapshot {
-        generation: 0,
-        devices: vec![DeviceSnapshot {
-            id: DeviceId(9),
-            model: librewave_core::DeviceModel::Wave3,
-            connection: DeviceConnection::Connected,
-            audio_cards: Vec::new(),
-            admission: DeviceAdmissionSnapshot::not_inspected(),
-        }],
-        audio: AudioSnapshot {
-            pipewire: ServiceState::Available,
-            wireplumber: ServiceState::Available,
-        },
-        mixer: librewave_core::MixerSnapshot::default(),
-    };
+    let snapshot = wave3_snapshot(DeviceId(9));
     let mut daemon = Daemon::from_snapshot(snapshot);
     daemon.paths = fixture.paths.clone();
     let status = daemon.handle(Command::GetStatus, Origin::Client).expect("discover device");
@@ -636,32 +638,23 @@ fn listed_candidate_survives_disconnect_and_can_reconnect_without_refresh() {
         .into_iter()
         .next()
         .expect("fixture candidate");
-    let snapshot = Snapshot {
-        generation: 0,
-        devices: vec![DeviceSnapshot {
-            id: DeviceId(1),
-            model: librewave_core::DeviceModel::Wave3,
-            connection: DeviceConnection::Connected,
-            audio_cards: Vec::new(),
-            admission: DeviceAdmissionSnapshot::not_inspected(),
-        }],
-        audio: AudioSnapshot {
-            pipewire: ServiceState::Available,
-            wireplumber: ServiceState::Available,
-        },
-        mixer: librewave_core::MixerSnapshot::default(),
-    };
+    let snapshot = wave3_snapshot(DeviceId(1));
     let admitted = DeviceAdmissionSnapshot::Admitted {
         api: librewave_core::ApiVersion::new(5, 4),
         generation: DeviceGeneration::new([0; 16], 1),
         write_access: DeviceWriteAccess::Ready,
         config: Some(wave3_config()),
     };
+    let calls = Rc::new(RefCell::new(Vec::new()));
     let mut results: VecDeque<Result<Box<dyn ManagedWave3Connection>, AdmissionError>> =
         VecDeque::from([
             Err(AdmissionError::Disconnected),
-            Ok(Box::new(FakeConnection { config: wave3_config(), outcomes: VecDeque::new() })
-                as Box<dyn ManagedWave3Connection>),
+            Ok(Box::new(SharedConnection {
+                config: wave3_config(),
+                refreshes: Rc::default(),
+                outcomes: Rc::default(),
+                calls: Rc::clone(&calls),
+            }) as Box<dyn ManagedWave3Connection>),
         ]);
     let daemon_snapshot = snapshot.clone();
     let mut daemon = Daemon::with_connector(
@@ -694,6 +687,7 @@ fn listed_candidate_survives_disconnect_and_can_reconnect_without_refresh() {
     assert_eq!(device.connection, DeviceConnection::Connected);
     assert_eq!(device.admission, admitted);
     assert_eq!(daemon.snapshot().generation, 3);
+    assert_eq!(*calls.borrow(), []);
 
     let mut inconsistent = Daemon::with_connector(
         snapshot,
@@ -720,17 +714,7 @@ fn command_success_and_unchanged_promote_only_the_explicit_control() {
     );
     let device = inspect(&mut changed_harness.daemon);
     assert_eq!(device.admission.generation(), Some(DeviceGeneration::new([0; 16], 1)));
-    let response = changed_harness
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect("apply control");
+    let response = enable_clipguard(&mut changed_harness.daemon).expect("apply control");
     let Response::ControlChanged { device } = response else {
         panic!("unexpected control response")
     };
@@ -764,14 +748,19 @@ fn command_success_and_unchanged_promote_only_the_explicit_control() {
     let Response::ControlChanged { device } = response else {
         panic!("unexpected unchanged response")
     };
-    assert_eq!(device.admission.generation(), Some(DeviceGeneration::new([0; 16], 1)));
+    assert_eq!(device.admission.generation(), Some(FIRST_GENERATION));
+    let state = unchanged.store_state.borrow();
+    let desired = state.get("1-8.3").expect("managed topology");
+    assert_eq!(desired.managed.microphone_mute, Some(false));
+    assert_eq!(desired.pending, None);
+    assert_eq!(*unchanged.saves.borrow(), 2);
 }
 
 #[test]
 fn invalid_range_step_and_stale_generation_stop_before_persistence_and_usb() {
     for control in [
         Wave3Control::InputGain(librewave_core::FixedPointValue {
-            raw: 10_241,
+            raw: 10_368,
             fractional_bits: 8,
         }),
         Wave3Control::InputGain(librewave_core::FixedPointValue { raw: 1, fractional_bits: 8 }),
@@ -1001,27 +990,23 @@ fn recovery_locks_reopen_and_readmit_instead_of_using_configuration_refresh() {
         };
         let mut harness = harness(desired, wave3_config(), vec![failure.clone(), failure], vec![]);
 
-        let first = inspect(&mut harness.daemon);
-        assert!(matches!(
-            first.admission,
-            DeviceAdmissionSnapshot::Admitted {
-                write_access: DeviceWriteAccess::Locked { reason: actual },
-                ..
-            } if actual == reason
-        ));
-        assert_eq!(*harness.connections.borrow(), 1);
-
-        let second = inspect(&mut harness.daemon);
-        assert!(matches!(
-            second.admission,
-            DeviceAdmissionSnapshot::Admitted {
-                write_access: DeviceWriteAccess::Locked { reason: actual },
-                ..
-            } if actual == reason
-        ));
-        assert_eq!(*harness.connections.borrow(), 2);
-        assert_eq!(harness.calls.borrow().len(), 2);
-        assert!(harness.refreshes.borrow().is_empty());
+        harness
+            .refreshes
+            .borrow_mut()
+            .push_back(ConnectionRefreshOutcome::Failed(AdmissionError::TimedOut));
+        for expected_connections in [1, 2] {
+            let device = inspect(&mut harness.daemon);
+            assert!(matches!(
+                device.admission,
+                DeviceAdmissionSnapshot::Admitted {
+                    write_access: DeviceWriteAccess::Locked { reason: actual },
+                    ..
+                } if actual == reason
+            ));
+            assert_eq!(*harness.connections.borrow(), expected_connections);
+        }
+        assert_eq!(*harness.calls.borrow(), [Wave3Control::Clipguard(true); 2]);
+        assert_eq!(harness.refreshes.borrow().len(), 1);
     }
 }
 
@@ -1049,17 +1034,7 @@ fn persistence_failure_precedes_usb_and_disconnect_clears_pending() {
     let mut failed =
         harness(DesiredState::default(), wave3_config(), vec![], vec![SaveAction::Before]);
     inspect(&mut failed.daemon);
-    let error = failed
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect_err("persistence failure");
+    let error = enable_clipguard(&mut failed.daemon).expect_err("persistence failure");
     assert_eq!(error.kind, IpcErrorKind::Persistence);
     assert!(failed.calls.borrow().is_empty());
 
@@ -1070,17 +1045,7 @@ fn persistence_failure_precedes_usb_and_disconnect_clears_pending() {
         vec![],
     );
     inspect(&mut disconnected.daemon);
-    let error = disconnected
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect_err("disconnect");
+    let error = enable_clipguard(&mut disconnected.daemon).expect_err("disconnect");
     assert!(matches!(error.kind, IpcErrorKind::DeviceDisconnected { .. }));
     assert_eq!(
         disconnected.daemon.snapshot().devices[0].connection,
@@ -1272,17 +1237,12 @@ fn a_daemon_restart_on_the_same_connection_keeps_the_device_levels() {
         "1-8.3".to_owned(),
         DeviceLevels::read(Some(FIRST_CONNECTION.into()), &wave3_config()),
     );
-    h.daemon.levels = saved;
+    h.daemon.levels = saved.clone();
     h.daemon.observe_controls(Instant::now());
     assert!(h.calls.borrow().is_empty(), "the same connection writes nothing");
     assert_eq!(saved_levels(&h), Some(DeviceLevels::read(Some(FIRST_CONNECTION.into()), &device)));
 
     let mut h = harness(DesiredState::default(), device, vec![], vec![]);
-    let mut saved = SavedLevels::default();
-    saved.set(
-        "1-8.3".to_owned(),
-        DeviceLevels::read(Some(FIRST_CONNECTION.into()), &wave3_config()),
-    );
     h.daemon.levels = saved;
     *h.levels.connection.borrow_mut() = Some(SECOND_CONNECTION.to_owned());
     h.daemon.observe_controls(Instant::now());
@@ -1429,7 +1389,10 @@ fn reconnect_restores_sparse_controls_and_locks_after_partial_failure() {
     let device = inspect(&mut success.daemon);
     assert_eq!(device.admission.config(), Some(&restored));
     assert_eq!(device.admission.control_access(), librewave_core::ControlAccessState::Writable);
-    assert_eq!(success.calls.borrow().len(), 2);
+    assert_eq!(
+        *success.calls.borrow(),
+        [Wave3Control::Clipguard(true), Wave3Control::LowCut(true)]
+    );
 
     let mut partial = harness(
         desired,
@@ -1467,7 +1430,10 @@ fn reconnect_restores_sparse_controls_and_locks_after_partial_failure() {
         )
         .expect_err("write lockout");
     assert!(matches!(error.kind, IpcErrorKind::DeviceWriteLocked { .. }));
-    assert_eq!(partial.calls.borrow().len(), 2);
+    assert_eq!(
+        *partial.calls.borrow(),
+        [Wave3Control::Clipguard(true), Wave3Control::LowCut(true)]
+    );
 }
 
 #[test]
@@ -1527,17 +1493,7 @@ fn final_save_failure_leaves_pending_state_for_restart_lockout() {
         vec![SaveAction::Ok, SaveAction::Before],
     );
     inspect(&mut failed_promotion.daemon);
-    let error = failed_promotion
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect_err("promotion failure");
+    let error = enable_clipguard(&mut failed_promotion.daemon).expect_err("promotion failure");
     assert_eq!(error.kind, IpcErrorKind::PersistenceAmbiguous);
     let persisted = failed_promotion.store_state.borrow().clone();
     assert!(persisted.get("1-8.3").is_some_and(|state| state.pending.is_some()));
@@ -1553,17 +1509,7 @@ fn final_save_failure_leaves_pending_state_for_restart_lockout() {
         vec![SaveAction::Ok, SaveAction::Before],
     );
     inspect(&mut failed_cleanup.daemon);
-    let error = failed_cleanup
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect_err("pending cleanup failure");
+    let error = enable_clipguard(&mut failed_cleanup.daemon).expect_err("pending cleanup failure");
     assert_eq!(error.kind, IpcErrorKind::PersistenceAmbiguous);
     assert!(
         failed_cleanup
@@ -1579,17 +1525,7 @@ fn post_rename_save_failures_lock_without_false_acknowledgement() {
     let mut uncertain_stage =
         harness(DesiredState::default(), wave3_config(), vec![], vec![SaveAction::After]);
     inspect(&mut uncertain_stage.daemon);
-    let error = uncertain_stage
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect_err("uncertain pending stage");
+    let error = enable_clipguard(&mut uncertain_stage.daemon).expect_err("uncertain pending stage");
     assert_eq!(error.kind, IpcErrorKind::PersistenceAmbiguous);
     assert!(uncertain_stage.calls.borrow().is_empty());
     assert!(
@@ -1607,17 +1543,8 @@ fn post_rename_save_failures_lock_without_false_acknowledgement() {
         vec![SaveAction::Ok, SaveAction::After],
     );
     inspect(&mut uncertain_promotion.daemon);
-    let error = uncertain_promotion
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect_err("uncertain pending promotion");
+    let error =
+        enable_clipguard(&mut uncertain_promotion.daemon).expect_err("uncertain pending promotion");
     assert_eq!(error.kind, IpcErrorKind::PersistenceAmbiguous);
     assert_eq!(
         uncertain_promotion.daemon.snapshot().devices[0].admission.control_access(),
@@ -1638,17 +1565,8 @@ fn post_rename_save_failures_lock_without_false_acknowledgement() {
         vec![SaveAction::Ok, SaveAction::After],
     );
     inspect(&mut uncertain_cleanup.daemon);
-    let error = uncertain_cleanup
-        .daemon
-        .handle(
-            Command::SetWave3Control {
-                id: DeviceId(1),
-                expected_generation: DeviceGeneration::new([0; 16], 1),
-                control: Wave3Control::Clipguard(true),
-            },
-            librewave_core::Origin::Client,
-        )
-        .expect_err("uncertain pending cleanup");
+    let error =
+        enable_clipguard(&mut uncertain_cleanup.daemon).expect_err("uncertain pending cleanup");
     assert_eq!(error.kind, IpcErrorKind::PersistenceAmbiguous);
     assert_eq!(
         uncertain_cleanup.daemon.snapshot().devices[0].admission.control_access(),
@@ -1841,7 +1759,6 @@ fn stable_ids_survive_card_order_swaps_and_topology_reconnects() {
     let mut expected_ids = vec![id_a, id_b];
     expected_ids.sort_unstable();
     assert_eq!(ids, expected_ids);
-    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
 
     fs::remove_file(usb_bus.join("1-8.2")).expect("disconnect topology A");
     daemon.refresh_inventory(librewave_core::Origin::Recovery);
@@ -1868,8 +1785,6 @@ fn stable_ids_survive_card_order_swaps_and_topology_reconnects() {
         .find(|(_, candidate)| candidate.topology.as_str() == "1-8.4")
         .map(|(id, _)| *id)
         .expect("topology C ID");
-    assert_ne!(id_c, id_a);
-    assert_ne!(id_c, id_b);
     assert!(id_c > id_a && id_c > id_b);
 }
 
@@ -1948,17 +1863,7 @@ fn unverified_restoration_and_cleanup_failure_publish_no_observed_config() {
             vec![SaveAction::Ok, failure],
         );
         inspect(&mut h.daemon);
-        let error = h
-            .daemon
-            .handle(
-                Command::SetWave3Control {
-                    id: DeviceId(1),
-                    expected_generation: DeviceGeneration::new([0; 16], 1),
-                    control: Wave3Control::Clipguard(true),
-                },
-                librewave_core::Origin::Client,
-            )
-            .expect_err("ambiguous cleanup");
+        let error = enable_clipguard(&mut h.daemon).expect_err("ambiguous cleanup");
         assert_eq!(error.kind, IpcErrorKind::PersistenceAmbiguous);
         assert_eq!(
             h.daemon.snapshot().devices[0].admission.config(),
@@ -2500,7 +2405,8 @@ fn the_first_run_profile_is_saved_and_reloads_unchanged() {
 
 #[test]
 fn reset_replaces_the_layout_with_new_default_inputs_and_keeps_hardware_state() {
-    let (mut daemon, retained, saves) = mixer_daemon(vec![]);
+    let (mut daemon, retained, saves) = mixer_daemon_from(wave3_snapshot(DeviceId(1)), vec![]);
+    let devices = daemon.snapshot().devices.clone();
     let name = librewave_core::InputName::try_new("Extra").expect("name");
     daemon
         .handle(
@@ -2508,7 +2414,6 @@ fn reset_replaces_the_layout_with_new_default_inputs_and_keeps_hardware_state() 
             librewave_core::Origin::Client,
         )
         .expect("add input");
-    let devices = daemon.snapshot().devices.clone();
     daemon
         .handle(
             Command::ResetMixer { expected_generation: MixerGeneration(1) },
@@ -2535,30 +2440,10 @@ fn reset_replaces_the_layout_with_new_default_inputs_and_keeps_hardware_state() 
 }
 
 #[test]
-fn failed_input_saves_leave_the_retained_layout_unchanged() {
-    for action in [SaveAction::Before, SaveAction::After] {
-        let (mut daemon, _, saves) = mixer_daemon(vec![action]);
-        let before = daemon.snapshot().clone();
-        assert!(
-            daemon
-                .handle(
-                    Command::AddMixerInput {
-                        expected_generation: MixerGeneration(0),
-                        name: librewave_core::InputName::try_new("Music").expect("name")
-                    },
-                    librewave_core::Origin::Client
-                )
-                .is_err()
-        );
-        assert_eq!(daemon.snapshot(), &before);
-        assert_eq!(*saves.borrow(), 1);
-    }
-}
-
-#[test]
 fn paired_faders_and_software_outputs_use_one_durable_profile_revision() {
     use librewave_core::SYSTEM_SOURCE_ID;
-    let (mut daemon, retained, saves) = mixer_daemon(vec![]);
+    let (mut daemon, retained, saves) = mixer_daemon_from(wave3_snapshot(DeviceId(1)), vec![]);
+    let devices = daemon.snapshot().devices.clone();
     let muted = MixRoute::new(false, FaderGain::UNITY);
     daemon
         .handle(
@@ -2572,13 +2457,14 @@ fn paired_faders_and_software_outputs_use_one_durable_profile_revision() {
         )
         .expect("mute stream route");
     let level = FaderGain::from_decibels(-6.5).expect("level");
+    let stream = FaderGain::from_decibels(-3.0).expect("stream");
     daemon
         .handle(
             Command::SetMixerFaders {
                 expected_generation: MixerGeneration(1),
                 source: SYSTEM_SOURCE_ID,
                 monitor: level,
-                stream: level,
+                stream,
             },
             librewave_core::Origin::Client,
         )
@@ -2587,7 +2473,8 @@ fn paired_faders_and_software_outputs_use_one_durable_profile_revision() {
     assert!(controls.monitor().enabled());
     assert!(!controls.stream().enabled());
     assert_eq!(controls.monitor().fader(), level);
-    assert_eq!(controls.stream().fader(), level);
+    assert_eq!(controls.stream().fader(), stream);
+    assert_eq!(daemon.snapshot().devices, devices);
     assert_eq!(retained.borrow().generation, MixerGeneration(2));
     let before = daemon.snapshot().clone();
     let command = Command::SetMixerOutput {
@@ -2615,10 +2502,17 @@ fn paired_faders_and_software_outputs_use_one_durable_profile_revision() {
 }
 
 #[test]
-fn output_and_paired_fader_save_failures_do_not_advance_retained_state() {
+fn mixer_save_failures_do_not_advance_retained_state() {
     use librewave_core::SYSTEM_SOURCE_ID;
-    for action in [SaveAction::Before, SaveAction::After] {
+    for (action, expected) in [
+        (SaveAction::Before, IpcErrorKind::MixerPersistence),
+        (SaveAction::After, IpcErrorKind::MixerPersistenceAmbiguous),
+    ] {
         for command in [
+            Command::AddMixerInput {
+                expected_generation: MixerGeneration(0),
+                name: librewave_core::InputName::try_new("Music").expect("name"),
+            },
             Command::SetMixerFaders {
                 expected_generation: MixerGeneration(0),
                 source: SYSTEM_SOURCE_ID,
@@ -2633,7 +2527,8 @@ fn output_and_paired_fader_save_failures_do_not_advance_retained_state() {
         ] {
             let (mut daemon, _, saves) = mixer_daemon(vec![action]);
             let before = daemon.snapshot().clone();
-            assert!(daemon.handle(command, librewave_core::Origin::Client).is_err());
+            let error = daemon.handle(command, Origin::Client).expect_err("save failure");
+            assert_eq!(error.kind, expected, "{command:?}");
             assert_eq!(daemon.snapshot(), &before);
             assert_eq!(*saves.borrow(), 1);
         }

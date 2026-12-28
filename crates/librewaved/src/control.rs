@@ -96,24 +96,16 @@ fn transaction_outcome(
             message: error.to_string(),
         },
         TransactionOutcome::Failed { primary, restoration } => {
-            if disconnected(&primary)
-                && matches!(
-                    restoration.verification,
-                    Err(TransactionError::Transport {
-                        error: TransportError::Disconnected | TransportError::NotFound,
-                        ..
-                    })
-                )
+            if disconnected(&primary) && restoration.verification.as_ref().is_err_and(disconnected)
             {
                 return ConnectionOutcome::Disconnected;
             }
-            let restoration_unverified = restoration.verification.is_err();
             let observed = restoration
                 .verification
                 .ok()
                 .and_then(|config| wave3_config_snapshot(&config).ok());
             ConnectionOutcome::Failed {
-                restoration_unverified: restoration_unverified || observed.is_none(),
+                restoration_unverified: observed.is_none(),
                 observed,
                 message: primary.to_string(),
             }
