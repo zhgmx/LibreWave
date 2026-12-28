@@ -271,7 +271,7 @@ impl ComposedAudioHost {
     }
 
     /// # Errors
-    /// Returns an error for invalid policy or a changed endpoint layout.
+    /// Returns an error for invalid controls, a changed endpoint layout or a failed rename.
     pub fn prepare_retry(
         &mut self,
         epoch: ClockAttemptEpoch,
@@ -280,8 +280,9 @@ impl ComposedAudioHost {
         if self.cleanup != AttemptCleanup::Retain || self.layout.updated(profile) != self.layout {
             return Err(attempt_error("retry", "endpoint layout changed"));
         }
+        profile.validate().map_err(|error| attempt_error("retry", error))?;
+        self.replace_profile(profile.clone())?;
         self.policy.bridge = self.policy.bridge.with_epoch(epoch);
-        self.replace_profile(profile.clone());
         Ok(())
     }
 
@@ -586,7 +587,7 @@ impl ComposedAudioHost {
     }
 
     /// # Errors
-    /// Returns an error if the graph stops before it acknowledges the edit.
+    /// Returns an error if the graph cannot publish an input or acknowledge the edit.
     pub fn commit_profile(&mut self) -> Result<(), LinuxAudioError> {
         let pending = self
             .prepared_profile
@@ -603,8 +604,7 @@ impl ComposedAudioHost {
             pending.controls.commit();
         }
         self.layout = pending.layout;
-        self.replace_profile(pending.profile);
-        Ok(())
+        self.replace_profile(pending.profile)
     }
 
     fn stop_graph(&mut self) -> Result<(), LinuxAudioError> {
@@ -626,14 +626,29 @@ impl ComposedAudioHost {
         Ok(())
     }
 
-    fn replace_profile(&mut self, profile: MixerProfile) {
-        if self.profile.assignments != profile.assignments
-            && let Some(graph) = self.graph.as_mut()
-        {
-            graph.assignments_changed(&profile.assignments);
+    fn replace_profile(&mut self, profile: MixerProfile) -> Result<(), LinuxAudioError> {
+        if let Some(graph) = self.graph.as_mut() {
+            for input in
+                profile.sources.iter().filter(|s| s.role == librewave_core::SourceRole::Software)
+            {
+                let id = input.controls.source();
+                if self.profile.source(id).is_some_and(|previous| previous.name != input.name) {
+                    graph
+                        .rename_input(id, input_description(&input.name))
+                        .map_err(|error| attempt_error("rename input", error))?;
+                }
+            }
+            if self.profile.assignments != profile.assignments {
+                graph.assignments_changed(&profile.assignments);
+            }
         }
         self.profile = profile;
+        Ok(())
     }
+}
+
+fn input_description(name: &str) -> String {
+    format!("LibreWave {name}")
 }
 
 pub(super) fn profile_plans(profile: &MixerProfile) -> Result<Vec<EndpointPlan>, LinuxAudioError> {
@@ -643,7 +658,7 @@ pub(super) fn profile_plans(profile: &MixerProfile) -> Result<Vec<EndpointPlan>,
             let input = profile
                 .source(source)
                 .ok_or_else(|| attempt_error("input plan", "source is absent"))?;
-            plan.node_description = format!("LibreWave {}", input.name);
+            plan.node_description = input_description(&input.name);
         }
     }
     Ok(plans)
@@ -1244,6 +1259,25 @@ pub(in crate::audio_host) mod tests {
         host.graph.as_ref().expect("live graph").assert_published_nodes(endpoints);
     }
 
+    fn rename_live_input(host: &mut ComposedAudioHost, profile: &MixerProfile) -> MixerProfile {
+        let input = librewave_core::SourceId::new(3);
+        let renamed = profile
+            .renamed(input, librewave_core::InputName::try_new("Game voice").expect("name"))
+            .expect("rename");
+        let inspect = |host: &ComposedAudioHost, label: &str| {
+            host.graph.as_ref().expect("graph").check_input_name("librewave.input.3", label)
+        };
+        let original = inspect(host, "LibreWave Private test");
+        host.prepare_profile(&renamed).expect("stage rename");
+        host.cancel_profile().expect("cancel rename");
+        assert_eq!(inspect(host, "LibreWave Private test"), original);
+        host.prepare_profile(&renamed).expect("stage again");
+        host.commit_profile().expect("publish name");
+        assert_eq!(inspect(host, "LibreWave Game voice"), original);
+        assert!(next_meters(host).source(input).is_some());
+        renamed
+    }
+
     fn reuse_endpoints(
         host: &mut ComposedAudioHost,
         lifecycle: &mut crate::audio_lifecycle::AudioLifecycle,
@@ -1355,6 +1389,7 @@ pub(in crate::audio_host) mod tests {
         let meters = next_meters(&mut host);
         assert_eq!(meters.sources().len(), 3);
         assert!(meters.source(librewave_core::SourceId::new(3)).is_some());
+        let next = rename_live_input(&mut host, &next);
         let removed = next.without_input(librewave_core::SourceId::new(3)).expect("remove");
         host.prepare_profile(&removed).expect("prepare remove");
         host.commit_profile().expect("commit remove");

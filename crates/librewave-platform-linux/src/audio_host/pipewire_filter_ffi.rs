@@ -1402,7 +1402,7 @@ fn decode_position(
     Some(u32::try_from(left).ok()? + left_mod * ((difference * inverse) % right_mod))
 }
 
-fn result_code(result: c_int, operation: &str) -> Result<(), String> {
+pub(super) fn result_code(result: c_int, operation: &str) -> Result<(), String> {
     if result < 0 {
         Err(format!("{operation} failed with PipeWire result {result}"))
     } else {

@@ -22,9 +22,11 @@ const LOOP_ITERATION: Duration = Duration::from_millis(10);
 const FILTER_NODE_NAME: &str = "librewave.internal.mixer";
 mod application_observer;
 mod applications;
+mod input_adapter;
 mod input_edit;
 use application_observer::MetadataBinding;
 use applications::Router;
+use input_adapter::InputAdapter;
 
 #[derive(Clone, Debug)]
 struct ObservedPort {
@@ -308,7 +310,7 @@ pub(super) struct InactiveGraph<P: GraphProcessor> {
     links: Vec<pw::link::Link>,
     teardown: TeardownState,
     endpoints: Vec<EndpointPlan>,
-    additional_nodes: HashMap<librewave_core::SourceId, pw::node::Node>,
+    additional_nodes: HashMap<librewave_core::SourceId, InputAdapter>,
     additional_links: HashMap<librewave_core::SourceId, Vec<pw::link::Link>>,
     input_layout: Option<InputLayout>,
     port_mode: AdapterPortMode,
@@ -414,8 +416,7 @@ impl<P: GraphProcessor> InactiveGraph<P> {
             let librewave_core::EndpointId::Input { source } = plan.endpoint else {
                 return Err(GraphError::InvalidEndpointContract);
             };
-            additional_nodes
-                .insert(source, create_adapter(&core, plan, false, quantum, port_mode)?);
+            additional_nodes.insert(source, InputAdapter::new(&core, plan, quantum, port_mode)?);
         }
         roundtrip(&main_loop, &core)?;
         roundtrip(&main_loop, &core)?;
@@ -824,6 +825,16 @@ fn create_adapter(
     quantum: NonZeroU32,
     port_mode: AdapterPortMode,
 ) -> Result<pw::node::Node, GraphError> {
+    let properties = adapter_properties(plan, driver, quantum, port_mode);
+    core.create_object::<pw::node::Node>("adapter", &properties).map_err(pipewire_error)
+}
+
+fn adapter_properties(
+    plan: &EndpointPlan,
+    driver: bool,
+    quantum: NonZeroU32,
+    port_mode: AdapterPortMode,
+) -> pw::properties::PropertiesBox {
     let mut properties = pw::properties::properties! {
         *pw::keys::FACTORY_NAME => "support.null-audio-sink",
         *pw::keys::NODE_NAME => plan.node_name.as_str(),
@@ -856,7 +867,7 @@ fn create_adapter(
         properties.insert(*pw::keys::PRIORITY_DRIVER, "200001");
         properties.insert("node.force-quantum", quantum.get().to_string());
     }
-    core.create_object::<pw::node::Node>("adapter", &properties).map_err(pipewire_error)
+    properties
 }
 
 fn software_sources(endpoints: &[EndpointPlan]) -> Vec<librewave_core::SourceId> {
@@ -1118,6 +1129,47 @@ mod tests {
     use librewave_core::EndpointId;
 
     impl<P: GraphProcessor> ActiveGraph<P> {
+        pub(in crate::audio_host) fn check_input_name(
+            &self,
+            name: &str,
+            expected: &str,
+        ) -> (u32, Vec<u32>) {
+            let (id, node) = {
+                let state = self.inner.registry_state.borrow();
+                let id = state.node_id(name).expect("input");
+                let node = self
+                    .inner
+                    .registry
+                    .bind::<pw::node::Node, _>(&state.objects[&id])
+                    .expect("observe input");
+                (id, node)
+            };
+            let label = Rc::new(RefCell::new(String::new()));
+            let observed = Rc::clone(&label);
+            let _listener = node
+                .add_listener_local()
+                .info(move |info| {
+                    if let Some(name) = info.props().and_then(|props| props.get("node.description"))
+                    {
+                        name.clone_into(&mut observed.borrow_mut());
+                    }
+                })
+                .register();
+            roundtrip(&self.inner.main_loop, &self.inner.core).expect("observe description");
+            assert_eq!(*label.borrow(), expected);
+            let state = self.inner.registry_state.borrow();
+            let mut links: Vec<_> = state
+                .links
+                .iter()
+                .filter_map(|(&link, entry)| {
+                    (entry.output_node == Some(id) || entry.input_node == Some(id)).then_some(link)
+                })
+                .collect();
+            links.sort_unstable();
+            assert!(links.len() >= 2);
+            (id, links)
+        }
+
         pub(in crate::audio_host) fn callback_counter(&self) -> &std::sync::atomic::AtomicU32 {
             self.inner.filter.callback_counter()
         }
@@ -1270,13 +1322,13 @@ mod tests {
                     SystemCycleState::Active => {
                         self.proof.active.fetch_add(1, Ordering::Relaxed);
                         if system_active {
-                            let bounded_latency = system_has_bounded_latency(
+                            let latency = stereo_latency(
                                 block.timing.position,
                                 block.timing.quantum,
                                 block.system.left,
                                 block.system.right,
                             );
-                            if bounded_latency {
+                            if latency.is_some() {
                                 self.system_aligned = true;
                                 self.proof.aligned_system.fetch_add(1, Ordering::Relaxed);
                             } else if self.system_aligned || self.system_warmup_cycles >= 16 {
@@ -1326,36 +1378,25 @@ mod tests {
         }
 
         #[allow(clippy::cast_possible_truncation)]
-        fn system_has_bounded_latency(
-            position: u64,
-            quantum: u32,
-            left: &[f32],
-            right: &[f32],
-        ) -> bool {
+        fn stereo_latency(position: u64, quantum: u32, left: &[f32], right: &[f32]) -> Option<u32> {
             let mut first_latency = None;
             for (index, (left, right)) in left.iter().zip(right).enumerate() {
                 let left_code = ((*left - 0.25) * 16_384.0).round() as i32;
                 let right_code = ((*right - 0.375) * 16_384.0).round() as i32;
                 let filter = position + index as u64;
-                let Some(left_code) = u32::try_from(left_code).ok().filter(|code| *code < 4093)
-                else {
-                    return false;
-                };
-                let Some(right_code) = u32::try_from(right_code).ok().filter(|code| *code < 4091)
-                else {
-                    return false;
-                };
+                let left_code = u32::try_from(left_code).ok().filter(|code| *code < 4093)?;
+                let right_code = u32::try_from(right_code).ok().filter(|code| *code < 4091)?;
                 let left_latency = ((filter % 4093) as u32 + 4093 - left_code) % 4093;
                 let right_latency = ((filter % 4091) as u32 + 4091 - right_code) % 4091;
                 if left_latency != right_latency
                     || left_latency > 2 * quantum
                     || first_latency.is_some_and(|prior| prior != left_latency)
                 {
-                    return false;
+                    return None;
                 }
                 first_latency = Some(left_latency);
             }
-            first_latency.is_some()
+            first_latency
         }
 
         struct LayoutProbe {
@@ -2646,6 +2687,134 @@ context.modules = [
             );
         }
 
+        fn connect_stereo_producer<P: GraphProcessor>(
+            graph: &ActiveGraph<P>,
+            target: u32,
+        ) -> (TestPeer, Vec<pw::link::Link>) {
+            let mut producer = TestPeer::new(
+                &graph.inner.core,
+                "Stereo producer",
+                producer_properties("librewave.integration.producer"),
+                TestPeerMode::Producer,
+                graph.node_ids().expect("driver")[0],
+                graph.inner.quantum,
+            )
+            .expect("create stereo producer");
+            producer.add_port(0, true, "test_system_FL", "FL").expect("producer FL");
+            producer.add_port(1, true, "test_system_FR", "FR").expect("producer FR");
+            producer.connect_inactive().expect("connect producer");
+            roundtrip(&graph.inner.main_loop, &graph.inner.core).expect("observe producer");
+            roundtrip(&graph.inner.main_loop, &graph.inner.core).expect("observe producer ports");
+            let links: Vec<_> = ["FL", "FR"]
+                .into_iter()
+                .map(|channel| {
+                    let state = graph.inner.registry_state.borrow();
+                    create_link(
+                        &graph.inner.core,
+                        state
+                            .port_id(producer.node_id(), "out", &format!("test_system_{channel}"))
+                            .expect("producer port"),
+                        state
+                            .port_id(target, "in", &format!("playback_{channel}"))
+                            .expect("input port"),
+                    )
+                    .expect("link stereo producer")
+                })
+                .collect();
+            producer.set_active(true).expect("activate producer");
+            (producer, links)
+        }
+
+        fn disconnect_stereo_producer<P: GraphProcessor>(
+            graph: &ActiveGraph<P>,
+            mut producer: TestPeer,
+            links: Vec<pw::link::Link>,
+        ) {
+            producer.set_active(false).expect("deactivate producer");
+            drop(links);
+            roundtrip(&graph.inner.main_loop, &graph.inner.core).expect("detach producer");
+        }
+
+        struct NamedInputLatency(Arc<std::sync::atomic::AtomicU32>);
+
+        impl GraphProcessor for NamedInputLatency {
+            fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault> {
+                let input = block.additional[0].signal;
+                let latency = stereo_latency(
+                    block.timing.position,
+                    block.timing.quantum,
+                    input.left,
+                    input.right,
+                );
+                let previous = self.0.load(Ordering::Relaxed);
+                if previous != u32::MAX && latency != Some(previous) {
+                    return Err(ProcessFault::SystemLatency);
+                }
+                if let Some(frames) = latency {
+                    self.0.store(frames, Ordering::Relaxed);
+                }
+                for output in [block.microphone, block.monitor, block.stream] {
+                    output.left.fill(0.0);
+                    output.right.fill(0.0);
+                }
+                Ok(())
+            }
+        }
+
+        #[test]
+        #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and a private graph"]
+        fn private_named_input_keeps_stereo_timing_across_renames() {
+            assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
+            let _server = PrivatePipeWire::start(256, 82);
+            let source = librewave_core::SourceId::new(3);
+            let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
+            endpoints.push(EndpointId::Input { source });
+            let latency = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+            let mut graph = InactiveGraph::construct(
+                REMOTE,
+                &endpoint_plans(&endpoints).expect("plans"),
+                NonZeroU32::new(256).expect("quantum"),
+                AdapterPortMode::SelfConfigured,
+                NamedInputLatency(Arc::clone(&latency)),
+            )
+            .expect("graph")
+            .activate()
+            .expect("activate");
+            let name = "librewave.input.3";
+            let id = graph.inner.registry_state.borrow().node_id(name).expect("named sink");
+            let (producer, links) = connect_stereo_producer(&graph, id);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while latency.load(Ordering::Relaxed) == u32::MAX {
+                assert!(
+                    !graph.diagnostics().failed && Instant::now() < deadline,
+                    "no stereo input: {:?}",
+                    producer.diagnostics()
+                );
+                graph.iterate(Duration::from_millis(10));
+            }
+            run_cycles(&mut graph, 16);
+            assert!(!graph.diagnostics().failed, "initial timing fault");
+            let frames = graph.inner.quantum.get();
+            let delay = latency.load(Ordering::Relaxed);
+            assert!(delay == frames || delay == 2 * frames, "initial stereo delay: {delay} frames");
+            let original = graph.check_input_name(name, "LibreWave Input 3");
+            assert_eq!(original.1.len(), 4);
+
+            for n in 0..16 {
+                let label = format!("LibreWave Game {n}");
+                graph.rename_input(source, label.clone()).expect("rename");
+                assert_eq!(graph.check_input_name(name, &label), original);
+
+                run_cycles(&mut graph, 8);
+                assert!(
+                    !graph.diagnostics().failed,
+                    "cycle {n} dropped stereo data or shifted timing"
+                );
+            }
+            disconnect_stereo_producer(&graph, producer, links);
+            graph.teardown().expect("release graph");
+        }
+
         #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and PipeWire runtime tools"]
         fn private_system_volume_and_mute_reach_mixer() {
@@ -2665,37 +2834,7 @@ context.modules = [
             .activate()
             .expect("activate volume graph");
             let system = graph.node_ids().expect("graph ids")[0];
-            let mut producer = TestPeer::new(
-                &graph.inner.core,
-                "Volume producer",
-                producer_properties("librewave.integration.producer"),
-                TestPeerMode::Producer,
-                system,
-                quantum,
-            )
-            .expect("create volume producer");
-            producer.add_port(0, true, "test_system_FL", "FL").expect("producer FL");
-            producer.add_port(1, true, "test_system_FR", "FR").expect("producer FR");
-            producer.connect_inactive().expect("connect producer");
-            roundtrip(&graph.inner.main_loop, &graph.inner.core).expect("observe producer");
-            roundtrip(&graph.inner.main_loop, &graph.inner.core).expect("observe producer ports");
-            let links: Vec<_> = ["FL", "FR"]
-                .into_iter()
-                .map(|channel| {
-                    let state = graph.inner.registry_state.borrow();
-                    create_link(
-                        &graph.inner.core,
-                        state
-                            .port_id(producer.node_id(), "out", &format!("test_system_{channel}"))
-                            .expect("producer port"),
-                        state
-                            .port_id(system, "in", &format!("playback_{channel}"))
-                            .expect("System port"),
-                    )
-                    .expect("link volume producer")
-                })
-                .collect();
-            producer.set_active(true).expect("activate producer");
+            let (producer, links) = connect_stereo_producer(&graph, system);
             for (props, bounds) in [
                 ("{ channelVolumes = [ 1.0 1.0 ] mute = false }", [(0.25, 0.5), (0.375, 0.625)]),
                 (
@@ -2721,8 +2860,7 @@ context.modules = [
                     );
                 }
             }
-            drop(links);
-            producer.destroy();
+            disconnect_stereo_producer(&graph, producer, links);
             graph.teardown().expect("tear down volume graph");
         }
 

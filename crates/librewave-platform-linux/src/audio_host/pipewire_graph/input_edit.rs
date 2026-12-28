@@ -1,7 +1,7 @@
 use super::{
-    ActiveGraph, EndpointPlan, FILTER_NODE_NAME, GraphError, GraphProcessor, InputLayout,
-    LOOP_ITERATION, MAX_SOFTWARE_INPUTS, ProcessFault, ROUNDTRIP_TIMEOUT, create_adapter,
-    create_link, expected_adapter_ports, roundtrip, validate_endpoint_count, validate_endpoints,
+    ActiveGraph, EndpointPlan, FILTER_NODE_NAME, GraphError, GraphProcessor, InputAdapter,
+    InputLayout, LOOP_ITERATION, MAX_SOFTWARE_INPUTS, ProcessFault, ROUNDTRIP_TIMEOUT, create_link,
+    expected_adapter_ports, roundtrip, validate_endpoint_count, validate_endpoints,
 };
 use librewave_core::{EndpointId, SourceId};
 use pipewire as pw;
@@ -16,13 +16,31 @@ pub(super) struct PreparedInputs {
     endpoints: Vec<EndpointPlan>,
     layout: InputLayout,
     links: HashMap<SourceId, Vec<pw::link::Link>>,
-    nodes: HashMap<SourceId, pw::node::Node>,
+    nodes: HashMap<SourceId, InputAdapter>,
     playback_ports: Vec<[u32; 2]>,
     retained_mask: u32,
     replacement_links: Vec<(SourceId, u32, u32)>,
 }
 
 impl<P: GraphProcessor> ActiveGraph<P> {
+    pub(in crate::audio_host) fn rename_input(
+        &mut self,
+        source: SourceId,
+        description: String,
+    ) -> Result<(), GraphError> {
+        let plan = self
+            .inner
+            .endpoints
+            .iter_mut()
+            .find(|plan| plan.endpoint == EndpointId::Input { source })
+            .ok_or(GraphError::InvalidEndpointContract)?;
+        let node =
+            self.inner.additional_nodes.get(&source).ok_or(GraphError::InvalidEndpointContract)?;
+        node.rename(&description)?;
+        plan.node_description = description;
+        Ok(())
+    }
+
     pub(in crate::audio_host) fn prepare_inputs(
         &mut self,
         endpoints: &[EndpointPlan],
@@ -63,10 +81,9 @@ impl<P: GraphProcessor> ActiveGraph<P> {
             if !self.inner.additional_nodes.contains_key(&source) {
                 prepared.nodes.insert(
                     source,
-                    create_adapter(
+                    InputAdapter::new(
                         &self.inner.core,
                         plan,
-                        false,
                         self.inner.quantum,
                         self.inner.port_mode,
                     )?,
