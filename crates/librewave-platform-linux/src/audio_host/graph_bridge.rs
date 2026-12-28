@@ -47,7 +47,7 @@ impl GraphProcessor for ClockBridgeGraphProcessor {
 
     fn process(&mut self, block: ProcessBlock<'_>) -> Result<(), ProcessFault> {
         let observation = graph_observation(self.epoch, block.timing)?;
-        let mut outputs = GraphOutputBuffers {
+        let outputs = GraphOutputBuffers {
             microphone_left: block.microphone.left,
             microphone_right: block.microphone.right,
             monitor_left: block.monitor.left,
@@ -81,13 +81,9 @@ impl GraphProcessor for ClockBridgeGraphProcessor {
             inputs[index + 1] = GraphInput { source: input.source, signal };
         }
         let inputs = &inputs[..=block.additional.len()];
-        let idle = self.graph.try_idle_boundary(observation, inputs, &mut outputs);
-        if idle.map_err(|error| self.bridge_error(error))? {
-            return Ok(());
-        }
-        let result = self.graph.process(observation, inputs, outputs);
-        result.map_err(|error| self.bridge_error(error))?;
-        Ok(())
+        self.graph
+            .process_callback(observation, inputs, outputs)
+            .map_err(|error| self.bridge_error(error))
     }
 }
 
@@ -109,6 +105,25 @@ mod tests {
     use super::*;
     use crate::audio_host::clock_bridge::observation::copy_slot;
     use crate::audio_host::clock_bridge::tests::primed_worker_fixture;
+    use crate::audio_host::pipewire_filter_ffi::{StereoInput, StereoOutput};
+
+    fn block<'a>(
+        timing: ProcessTiming,
+        system_state: SystemCycleState,
+        input: &'a [f32],
+        outputs: &'a mut [[f32; 256]; 6],
+    ) -> ProcessBlock<'a> {
+        let [mic_l, mic_r, monitor_l, monitor_r, stream_l, stream_r] = outputs;
+        ProcessBlock {
+            additional: &[],
+            timing,
+            system_state,
+            system: StereoInput { left: input, right: input },
+            microphone: StereoOutput { left: mic_l, right: mic_r },
+            monitor: StereoOutput { left: monitor_l, right: monitor_r },
+            stream: StereoOutput { left: stream_l, right: stream_r },
+        }
+    }
 
     #[test]
     fn graph_time_uses_the_pipewire_monotonic_sample() {
@@ -137,37 +152,19 @@ mod tests {
         let (publisher, mut reader) = copy_slot();
         let mut processor =
             ClockBridgeGraphProcessor::new(epoch, fixture.parts.graph).report_faults(publisher);
-        let input = vec![0.0; 256];
-        let mut microphone_left = vec![0.0; 256];
-        let mut microphone_right = vec![0.0; 256];
-        let mut monitor_left = vec![0.0; 256];
-        let mut monitor_right = vec![0.0; 256];
-        let mut stream_left = vec![0.0; 256];
-        let mut stream_right = vec![0.0; 256];
-        let result = processor.process(ProcessBlock {
-            additional: &[],
-            timing: ProcessTiming {
-                driver_id: 42,
-                rate: 48_000,
-                position: fixture.graph_position,
-                monotonic_nsec: fixture.graph_time,
-                quantum: 2_048,
-            },
-            system_state: SystemCycleState::Idle,
-            system: super::super::pipewire_filter_ffi::StereoInput { left: &input, right: &input },
-            microphone: super::super::pipewire_filter_ffi::StereoOutput {
-                left: &mut microphone_left,
-                right: &mut microphone_right,
-            },
-            monitor: super::super::pipewire_filter_ffi::StereoOutput {
-                left: &mut monitor_left,
-                right: &mut monitor_right,
-            },
-            stream: super::super::pipewire_filter_ffi::StereoOutput {
-                left: &mut stream_left,
-                right: &mut stream_right,
-            },
-        });
+        let timing = ProcessTiming {
+            driver_id: 42,
+            rate: 48_000,
+            position: fixture.graph_position,
+            monotonic_nsec: fixture.graph_time,
+            quantum: 2_048,
+        };
+        let result = processor.process(block(
+            timing,
+            SystemCycleState::Idle,
+            &[0.0; 256],
+            &mut [[0.0; 256]; 6],
+        ));
         assert_eq!(result, Err(ProcessFault::Processor));
         assert_eq!(
             reader.try_take(),
@@ -182,43 +179,18 @@ mod tests {
             fixture.parts.control.activate().expect("activate primed bridge");
             let epoch = ClockAttemptEpoch::try_new(7).expect("test epoch");
             let mut processor = ClockBridgeGraphProcessor::new(epoch, fixture.parts.graph);
-            let input = vec![f32::NAN; 256];
-            let mut microphone_left = vec![0.0; 256];
-            let mut microphone_right = vec![0.0; 256];
-            let mut monitor_left = vec![0.0; 256];
-            let mut monitor_right = vec![0.0; 256];
-            let mut stream_left = vec![0.0; 256];
-            let mut stream_right = vec![0.0; 256];
+            let timing = ProcessTiming {
+                driver_id: 42,
+                rate: 48_000,
+                position: fixture.graph_position,
+                monotonic_nsec: fixture.graph_time,
+                quantum: 256,
+            };
+            let mut outputs = [[f32::NAN; 256]; 6];
             processor
-                .process(ProcessBlock {
-                    additional: &[],
-                    timing: ProcessTiming {
-                        driver_id: 42,
-                        rate: 48_000,
-                        position: fixture.graph_position,
-                        monotonic_nsec: fixture.graph_time,
-                        quantum: 256,
-                    },
-                    system_state,
-                    system: super::super::pipewire_filter_ffi::StereoInput {
-                        left: &input,
-                        right: &input,
-                    },
-                    microphone: super::super::pipewire_filter_ffi::StereoOutput {
-                        left: &mut microphone_left,
-                        right: &mut microphone_right,
-                    },
-                    monitor: super::super::pipewire_filter_ffi::StereoOutput {
-                        left: &mut monitor_left,
-                        right: &mut monitor_right,
-                    },
-                    stream: super::super::pipewire_filter_ffi::StereoOutput {
-                        left: &mut stream_left,
-                        right: &mut stream_right,
-                    },
-                })
+                .process(block(timing, system_state, &[f32::NAN; 256], &mut outputs))
                 .expect("disconnected input ignores stale adapter data");
-            assert!(monitor_left.iter().chain(&monitor_right).all(|sample| sample.is_finite()));
+            assert!(outputs.as_flattened().iter().all(|sample| sample.is_finite()));
         }
     }
 
@@ -227,97 +199,29 @@ mod tests {
         let mut fixture = primed_worker_fixture();
         let epoch = ClockAttemptEpoch::try_new(7).expect("test epoch");
         let mut processor = ClockBridgeGraphProcessor::new(epoch, fixture.parts.graph);
-        let frames = 256;
         let timing = ProcessTiming {
             driver_id: 42,
             rate: 48_000,
             position: fixture.graph_position,
             monotonic_nsec: fixture.graph_time,
-            quantum: u32::try_from(frames).expect("test quantum"),
+            quantum: 256,
         };
-        let input = vec![0.5; frames];
-        let mut microphone_left = vec![0.5; frames];
-        let mut microphone_right = vec![0.5; frames];
-        let mut monitor_left = vec![0.5; frames];
-        let mut monitor_right = vec![0.5; frames];
-        let mut stream_left = vec![0.5; frames];
-        let mut stream_right = vec![0.5; frames];
+        let mut outputs = [[0.5; 256]; 6];
         processor
-            .process(ProcessBlock {
-                additional: &[],
-                timing,
-                system_state: SystemCycleState::Active,
-                system: super::super::pipewire_filter_ffi::StereoInput {
-                    left: &input,
-                    right: &input,
-                },
-                microphone: super::super::pipewire_filter_ffi::StereoOutput {
-                    left: &mut microphone_left,
-                    right: &mut microphone_right,
-                },
-                monitor: super::super::pipewire_filter_ffi::StereoOutput {
-                    left: &mut monitor_left,
-                    right: &mut monitor_right,
-                },
-                stream: super::super::pipewire_filter_ffi::StereoOutput {
-                    left: &mut stream_left,
-                    right: &mut stream_right,
-                },
-            })
+            .process(block(timing, SystemCycleState::Active, &[0.5; 256], &mut outputs))
             .expect("parked callback");
-        for output in [
-            &microphone_left,
-            &microphone_right,
-            &monitor_left,
-            &monitor_right,
-            &stream_left,
-            &stream_right,
-        ] {
-            assert!(output.iter().all(|sample| *sample == 0.0));
-        }
+        assert_eq!(outputs, [[0.0; 256]; 6]);
+
         fixture.parts.control.begin_teardown();
-        microphone_left.fill(0.5);
-        microphone_right.fill(0.5);
-        monitor_left.fill(0.5);
-        monitor_right.fill(0.5);
-        stream_left.fill(0.5);
-        stream_right.fill(0.5);
+        outputs.fill([0.5; 256]);
+        let next = ProcessTiming {
+            position: timing.position + 256,
+            monotonic_nsec: timing.monotonic_nsec + 5_333_333,
+            ..timing
+        };
         processor
-            .process(ProcessBlock {
-                additional: &[],
-                timing: ProcessTiming {
-                    position: timing.position + frames as u64,
-                    monotonic_nsec: timing.monotonic_nsec + 5_333_333,
-                    ..timing
-                },
-                system_state: SystemCycleState::Idle,
-                system: super::super::pipewire_filter_ffi::StereoInput {
-                    left: &input,
-                    right: &input,
-                },
-                microphone: super::super::pipewire_filter_ffi::StereoOutput {
-                    left: &mut microphone_left,
-                    right: &mut microphone_right,
-                },
-                monitor: super::super::pipewire_filter_ffi::StereoOutput {
-                    left: &mut monitor_left,
-                    right: &mut monitor_right,
-                },
-                stream: super::super::pipewire_filter_ffi::StereoOutput {
-                    left: &mut stream_left,
-                    right: &mut stream_right,
-                },
-            })
+            .process(block(next, SystemCycleState::Idle, &[0.5; 256], &mut outputs))
             .expect("quiescing callback");
-        for output in [
-            &microphone_left,
-            &microphone_right,
-            &monitor_left,
-            &monitor_right,
-            &stream_left,
-            &stream_right,
-        ] {
-            assert!(output.iter().all(|sample| *sample == 0.0));
-        }
+        assert_eq!(outputs, [[0.0; 256]; 6]);
     }
 }

@@ -589,13 +589,7 @@ impl ClockBridgeControl {
         if capture != 0 || graph != 0 || playback != 0 {
             return Ok(BridgeState::PrimingCheck);
         }
-        let capture_fill = self.capture_fill_observer.stable_fill_frames().map_err(|error| {
-            mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WaveCapture))
-        })?;
-        let playback_fill = self.playback_fill_observer.stable_fill_frames().map_err(|error| {
-            mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WavePlayback))
-        })?;
-        let next = if self.shared.within_startup_guards(capture_fill, playback_fill) {
+        let next = if self.startup_fills_ready()? {
             BridgeState::Primed
         } else {
             BridgeState::PlaybackStabilizing
@@ -605,6 +599,16 @@ impl ClockBridgeControl {
         } else {
             Err(BridgeError::State { actual: self.state() })
         }
+    }
+
+    fn startup_fills_ready(&self) -> Result<bool, BridgeError> {
+        let capture_fill = self.capture_fill_observer.stable_fill_frames().map_err(|error| {
+            mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WaveCapture))
+        })?;
+        let playback_fill = self.playback_fill_observer.stable_fill_frames().map_err(|error| {
+            mark_fault(&self.shared, map_sequence(error, BridgeClockDomain::WavePlayback))
+        })?;
+        Ok(self.shared.within_startup_guards(capture_fill, playback_fill))
     }
 
     pub(super) fn worker_attempt_epoch(&self) -> ClockAttemptEpoch {
@@ -647,21 +651,7 @@ impl ClockBridgeControl {
                     let _ = self.shared.transition(BridgeState::PrimingCheck, BridgeState::Primed);
                     return Err(BridgeError::ActivationNotQuiescent { capture, graph, playback });
                 }
-                let capture_fill =
-                    self.capture_fill_observer.stable_fill_frames().map_err(|error| {
-                        mark_fault(
-                            &self.shared,
-                            map_sequence(error, BridgeClockDomain::WaveCapture),
-                        )
-                    })?;
-                let playback_fill =
-                    self.playback_fill_observer.stable_fill_frames().map_err(|error| {
-                        mark_fault(
-                            &self.shared,
-                            map_sequence(error, BridgeClockDomain::WavePlayback),
-                        )
-                    })?;
-                if !self.shared.within_startup_guards(capture_fill, playback_fill) {
+                if !self.startup_fills_ready()? {
                     let _ = self
                         .shared
                         .transition(BridgeState::PrimingCheck, BridgeState::PlaybackStabilizing);
@@ -764,7 +754,6 @@ impl ClockBridgeParts {
             .map_err(|_| BridgeBuildError::PhysicalGeometry)?;
         let playback_period = usize::try_from(physical.playback().period_frames())
             .map_err(|_| BridgeBuildError::PhysicalGeometry)?;
-        physical.capture_period_bytes().map_err(|_| BridgeBuildError::PhysicalGeometry)?;
         let playback_bytes =
             physical.playback_period_bytes().map_err(|_| BridgeBuildError::PhysicalGeometry)?;
         if playback_period > config.playback.matcher.max_output_frames() {
@@ -788,18 +777,10 @@ impl ClockBridgeParts {
                 actual: config.playback.fifo_capacity_frames,
             });
         }
-        require_producer_headroom(
-            BridgeClockDomain::WaveCapture,
-            config.capture.fifo_capacity_frames,
-            config.capture.startup_target_frames,
-            config.capture.startup_guard_frames,
-            capture_period,
-        )?;
+        require_producer_headroom(BridgeClockDomain::WaveCapture, &config.capture, capture_period)?;
         require_producer_headroom(
             BridgeClockDomain::WavePlayback,
-            config.playback.fifo_capacity_frames,
-            config.playback.startup_target_frames,
-            config.playback.startup_guard_frames,
+            &config.playback,
             config.maximum_graph_quantum_frames,
         )?;
 
@@ -989,19 +970,11 @@ fn map_ring_build(_error: RingBuildError) -> BridgeBuildError {
 
 fn require_producer_headroom(
     domain: BridgeClockDomain,
-    capacity_frames: usize,
-    target_fill_frames: usize,
-    startup_guard_frames: usize,
+    config: &DirectionBridgeConfig,
     required_free_frames: usize,
 ) -> Result<(), BridgeBuildError> {
-    let available_free_frames = capacity_frames
-        .checked_sub(target_fill_frames)
-        .and_then(|remaining| remaining.checked_sub(startup_guard_frames))
-        .ok_or(BridgeBuildError::InvalidStartupGuard {
-            target_fill_frames,
-            startup_guard_frames,
-            fifo_capacity_frames: capacity_frames,
-        })?;
+    let available_free_frames =
+        config.fifo_capacity_frames - config.startup_target_frames - config.startup_guard_frames;
     if available_free_frames < required_free_frames {
         return Err(BridgeBuildError::FifoProducerHeadroom {
             domain,
@@ -1098,15 +1071,6 @@ impl CaptureReadBoundary<'_> {
         let application_end_frame = self.application_end_frame;
         let frames = self.frames;
         let ingress = &mut *self.ingress;
-        if application_end_frame != ingress.application_position {
-            return fault(
-                &ingress.shared,
-                BridgeError::CaptureApplicationPosition {
-                    expected: ingress.application_position,
-                    actual: application_end_frame,
-                },
-            );
-        }
         let clock = observation.clock();
         validate_observation_epoch(&ingress.shared, BridgeClockDomain::WaveCapture, clock)
             .map_err(|error| mark_fault(&ingress.shared, error))?;
@@ -1223,7 +1187,7 @@ impl CaptureIngress {
         complete_frame_count: usize,
     ) -> Result<CaptureReadBoundary<'_>, BridgeError> {
         self.shared.capture_in_flight.fetch_add(1, Ordering::SeqCst);
-        let state = match attempt_state(&self.shared) {
+        let state = match attempt_state(self.shared.state()) {
             Ok(state) => state,
             Err(error) => {
                 self.shared.capture_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1370,16 +1334,7 @@ impl GraphMixer {
         outputs: &GraphOutputBuffers<'_>,
         quantum_frames: usize,
     ) -> Result<usize, BridgeError> {
-        let sample_count =
-            quantum_frames.checked_mul(WAVE3_PLAYBACK_CHANNELS).ok_or_else(|| {
-                mark_fault(
-                    shared,
-                    BridgeError::InvalidQuantum {
-                        actual: quantum_frames,
-                        maximum: self.engine.config().max_frames(),
-                    },
-                )
-            })?;
+        let sample_count = quantum_frames * WAVE3_PLAYBACK_CHANNELS;
         if inputs.len() != self.software_sources.len() {
             return fault(shared, BridgeError::MissingSystemBuffer);
         }
@@ -1505,29 +1460,34 @@ impl GraphClockProcessor {
         self.retained_endpoints = true;
     }
 
-    pub(super) fn try_idle_boundary(
+    fn with_graph_boundary<T>(&mut self, process: impl FnOnce(&mut Self, BridgeState) -> T) -> T {
+        let shared = Arc::clone(&self.shared);
+        let _activity = ActivityGuard::enter(&shared.graph_in_flight);
+        process(self, shared.state())
+    }
+
+    pub(super) fn process_callback(
         &mut self,
         observation: GraphClockObservation,
         inputs: &[GraphInput<'_>],
-        outputs: &mut GraphOutputBuffers<'_>,
-    ) -> Result<bool, BridgeError> {
-        let _activity = ActivityGuard::enter(&self.shared.graph_in_flight);
-        let state = self.shared.state();
-        if matches!(state, BridgeState::Quiescing | BridgeState::Stopped) {
-            silence_outputs(outputs);
-            return Ok(true);
-        }
-        let state =
-            if state == BridgeState::PrimingCheck { state } else { attempt_state(&self.shared)? };
-        if !matches!(
-            state,
+        mut outputs: GraphOutputBuffers<'_>,
+    ) -> Result<(), BridgeError> {
+        self.with_graph_boundary(|graph, state| match state {
+            BridgeState::Quiescing | BridgeState::Stopped => {
+                silence_outputs(&mut outputs);
+                Ok(())
+            }
             BridgeState::CaptureWarmup
-                | BridgeState::CapturePriming
-                | BridgeState::Primed
-                | BridgeState::PrimingCheck
-        ) {
-            return Ok(false);
-        }
+            | BridgeState::CapturePriming
+            | BridgeState::Primed
+            | BridgeState::PrimingCheck => {
+                graph.process_parked(state, observation, inputs, &mut outputs)
+            }
+            _ => graph.process_running(state, observation, inputs, outputs).map(|_| ()),
+        })
+    }
+
+    fn validate_clock(&self, observation: GraphClockObservation) -> Result<(), BridgeError> {
         let clock = observation.clock();
         let quantum = observation.quantum_frames();
         if quantum == 0 || quantum > self.maximum_quantum {
@@ -1553,6 +1513,19 @@ impl GraphClockProcessor {
             true,
         )
         .map_err(|error| mark_fault(&self.shared, error))?;
+        Ok(())
+    }
+
+    fn process_parked(
+        &mut self,
+        state: BridgeState,
+        observation: GraphClockObservation,
+        inputs: &[GraphInput<'_>],
+        outputs: &mut GraphOutputBuffers<'_>,
+    ) -> Result<(), BridgeError> {
+        self.validate_clock(observation)?;
+        let clock = observation.clock();
+        let quantum = observation.quantum_frames();
         if let Some(previous) = self.last_observation {
             let expected = checked_end(
                 BridgeClockDomain::PipeWireGraph,
@@ -1579,14 +1552,18 @@ impl GraphClockProcessor {
         } else {
             silence_outputs(outputs);
         }
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn gap_frames(&self, next: GraphClockObservation) -> Option<usize> {
+        self.gap_frames_in(self.shared.state(), next)
+    }
+
+    fn gap_frames_in(&self, state: BridgeState, next: GraphClockObservation) -> Option<usize> {
         let previous = self.last_observation?;
         let quantum = next.quantum_frames();
         let clock = next.clock();
-        if self.shared.state() != BridgeState::Active
+        if state != BridgeState::Active
             || self.fixed_quantum != Some(quantum)
             || clock.epoch() != previous.epoch()
         {
@@ -1608,15 +1585,26 @@ impl GraphClockProcessor {
     /// Returns a state error before work starts, or a terminal error for a
     /// clock observation, fixed quantum, buffer, FIFO, estimator, controller,
     /// ASRC, or mixer failure.
-    #[allow(clippy::too_many_lines)]
     pub fn process(
         &mut self,
         observation: GraphClockObservation,
         inputs: &[GraphInput<'_>],
+        outputs: GraphOutputBuffers<'_>,
+    ) -> Result<GraphProcessReport, BridgeError> {
+        self.with_graph_boundary(|graph, state| {
+            graph.process_running(state, observation, inputs, outputs)
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn process_running(
+        &mut self,
+        state: BridgeState,
+        observation: GraphClockObservation,
+        inputs: &[GraphInput<'_>],
         mut outputs: GraphOutputBuffers<'_>,
     ) -> Result<GraphProcessReport, BridgeError> {
-        let _activity = ActivityGuard::enter(&self.shared.graph_in_flight);
-        let state = attempt_state(&self.shared)?;
+        let state = attempt_state(state)?;
         if !matches!(
             state,
             BridgeState::CaptureFilterDelay
@@ -1632,32 +1620,7 @@ impl GraphClockProcessor {
         let clock = observation.clock();
         let quantum_frames = observation.quantum_frames();
         let graph_start_frame = clock.frame_position().get();
-        if quantum_frames == 0 || quantum_frames > self.maximum_quantum {
-            return fault(
-                &self.shared,
-                BridgeError::InvalidQuantum {
-                    actual: quantum_frames,
-                    maximum: self.maximum_quantum,
-                },
-            );
-        }
-        if let Some(expected) = self.fixed_quantum
-            && expected != quantum_frames
-        {
-            return fault(
-                &self.shared,
-                BridgeError::FixedQuantumChanged { expected, actual: quantum_frames },
-            );
-        }
-        validate_observation_epoch(&self.shared, BridgeClockDomain::PipeWireGraph, clock)
-            .map_err(|error| mark_fault(&self.shared, error))?;
-        validate_clock_progress(
-            BridgeClockDomain::PipeWireGraph,
-            self.last_observation,
-            clock,
-            true,
-        )
-        .map_err(|error| mark_fault(&self.shared, error))?;
+        self.validate_clock(observation)?;
         let mut missing_frames = 0;
         if let Some(previous) = self.last_observation {
             let expected = checked_end(
@@ -1667,7 +1630,7 @@ impl GraphClockProcessor {
             )
             .map_err(|error| mark_fault(&self.shared, error))?;
             if expected != graph_start_frame {
-                missing_frames = self.gap_frames(observation).ok_or_else(|| {
+                missing_frames = self.gap_frames_in(state, observation).ok_or_else(|| {
                     mark_fault(
                         &self.shared,
                         BridgeError::Discontinuity {
@@ -2065,7 +2028,7 @@ impl PlaybackEgress {
         submitter: &mut dyn PlaybackPeriodSubmitter,
     ) -> Result<PlaybackProcessReport, BridgeError> {
         let _activity = ActivityGuard::enter(&self.shared.playback_in_flight);
-        let state = attempt_state(&self.shared)?;
+        let state = attempt_state(self.shared.state())?;
         if !matches!(
             state,
             BridgeState::PlaybackFilterDelay
@@ -2267,6 +2230,7 @@ impl PlaybackEgress {
                     },
                 );
             }
+            self.submitted_position = application_end_frame;
         }
         if state == BridgeState::PlaybackStabilizing
             && hardware_progress == HardwareProgress::Advanced
@@ -2308,7 +2272,6 @@ impl PlaybackEgress {
         if hardware_progress != HardwareProgress::Repeated {
             self.last_hardware_observation = Some(hardware);
         }
-        self.submitted_position = application_end_frame;
         if state == BridgeState::PlaybackFilterDelay {
             let delay = self.shared.playback_delay_remaining.load(Ordering::Acquire);
             self.shared
@@ -2351,8 +2314,7 @@ fn accepted_application_position(
     checked_end(BridgeClockDomain::WavePlayback, application_start_frame, accepted_frames)
 }
 
-fn attempt_state(shared: &SharedAttempt) -> Result<BridgeState, BridgeError> {
-    let state = shared.state();
+fn attempt_state(state: BridgeState) -> Result<BridgeState, BridgeError> {
     match state {
         BridgeState::Faulted => Err(BridgeError::AttemptFaulted),
         BridgeState::Quiescing | BridgeState::Stopped => Err(BridgeError::Teardown),
@@ -2520,16 +2482,8 @@ fn checked_end(domain: BridgeClockDomain, start: u64, frames: usize) -> Result<u
 
 fn map_push(error: RingPushError, domain: BridgeClockDomain) -> BridgeError {
     match error {
-        RingPushError::PartialFrame { samples, .. } => {
-            BridgeError::Packed(PackedS24Error::PartialFrame {
-                samples,
-                channels: match domain {
-                    BridgeClockDomain::WaveCapture => WAVE3_CAPTURE_CHANNELS,
-                    BridgeClockDomain::PipeWireGraph | BridgeClockDomain::WavePlayback => {
-                        WAVE3_PLAYBACK_CHANNELS
-                    }
-                },
-            })
+        RingPushError::PartialFrame { samples, channels } => {
+            BridgeError::Packed(PackedS24Error::PartialFrame { samples, channels })
         }
         RingPushError::NonFinite { sample_index } => {
             BridgeError::NonFinite { domain, sample_index }
