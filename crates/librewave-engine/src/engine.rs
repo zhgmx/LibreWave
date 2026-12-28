@@ -197,12 +197,12 @@ impl MixerEngine {
         let mut source_meters = [StereoAccumulator::default(); MAX_SOURCES];
         let mut endpoint_meters = [StereoAccumulator::default(); OUTPUT_COUNT];
         let microphone_index = self.config.microphone_index();
-        let microphone_output = validated_output_index(&output_indices, EndpointId::Microphone);
-        let monitor_output = validated_output_index(&output_indices, EndpointId::MonitorMix);
-        let stream_output = validated_output_index(&output_indices, EndpointId::StreamMix);
         let microphone_meter = configured_output_index(EndpointId::Microphone);
         let monitor_meter = configured_output_index(EndpointId::MonitorMix);
         let stream_meter = configured_output_index(EndpointId::StreamMix);
+        let microphone_output = output_indices[microphone_meter];
+        let monitor_output = output_indices[monitor_meter];
+        let stream_output = output_indices[stream_meter];
 
         let microphone = inputs[microphone_index].samples.as_chunks::<CHANNELS>().0;
         let monitor_gain = f64::from(self.controls.outputs[0].coefficient);
@@ -282,10 +282,6 @@ fn headphone_sample(sample: f64) -> f32 {
 #[allow(clippy::cast_possible_truncation)]
 fn clip_mix(sample: f64) -> f32 {
     sample.clamp(-1.0, 1.0) as f32
-}
-
-fn validated_output_index(output_indices: &[usize; OUTPUT_COUNT], endpoint: EndpointId) -> usize {
-    output_indices[configured_output_index(endpoint)]
 }
 
 fn configured_output_index(endpoint: EndpointId) -> usize {

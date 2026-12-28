@@ -338,7 +338,6 @@ struct ObservationPair {
 #[derive(Clone, Debug)]
 pub struct ClockRateEstimator {
     config: ClockRateEstimatorConfig,
-    epoch: Option<ClockAttemptEpoch>,
     anchor: Option<ObservationPair>,
     latest: Option<ObservationPair>,
     ratio: Option<f64>,
@@ -347,7 +346,7 @@ pub struct ClockRateEstimator {
 impl ClockRateEstimator {
     #[must_use]
     pub const fn new(config: ClockRateEstimatorConfig) -> Self {
-        Self { config, epoch: None, anchor: None, latest: None, ratio: None }
+        Self { config, anchor: None, latest: None, ratio: None }
     }
 
     #[must_use]
@@ -357,8 +356,8 @@ impl ClockRateEstimator {
 
     /// # Errors
     /// Returns an error for an epoch mismatch, repeated or regressing values,
-    /// excessive delta/skew, checked-product failure, non-finite ratio, or a
-    /// ratio outside caller policy. History remains unchanged.
+    /// excessive delta or skew, or a ratio outside caller policy.
+    /// History remains unchanged.
     pub fn preview(
         &mut self,
         input: ClockObservation,
@@ -370,11 +369,11 @@ impl ClockRateEstimator {
                 output: output.epoch,
             });
         }
-        if let Some(expected) = self.epoch
-            && expected != input.epoch
+        if let Some(latest) = self.latest
+            && latest.input.epoch != input.epoch
         {
             return Err(ClockRateEstimatorError::AttemptEpochChanged {
-                expected,
+                expected: latest.input.epoch,
                 actual: input.epoch,
             });
         }
@@ -388,10 +387,8 @@ impl ClockRateEstimator {
         let Some(anchor) = self.anchor else {
             return Ok(ClockRateEstimatorStep {
                 estimator: self,
-                epoch: input.epoch,
                 anchor: pair,
                 latest: pair,
-                ratio: None,
                 estimate: ClockRateEstimate::Priming,
             });
         };
@@ -407,31 +404,16 @@ impl ClockRateEstimator {
             && output_delta.frames >= self.config.output.minimum_frames
             && output_delta.nanoseconds >= self.config.output.minimum_nanoseconds;
         if !enough_evidence {
-            let ratio = self.ratio;
-            let estimate = ratio.map_or(ClockRateEstimate::Priming, |ratio| {
+            let estimate = self.ratio.map_or(ClockRateEstimate::Priming, |ratio| {
                 ClockRateEstimate::Measured { ratio, updated: false }
             });
-            return Ok(ClockRateEstimatorStep {
-                estimator: self,
-                epoch: input.epoch,
-                anchor,
-                latest: pair,
-                ratio,
-                estimate,
-            });
+            return Ok(ClockRateEstimatorStep { estimator: self, anchor, latest: pair, estimate });
         }
 
-        let numerator = u128::from(output_delta.frames)
-            .checked_mul(u128::from(input_delta.nanoseconds))
-            .ok_or(ClockRateEstimatorError::CrossProductOverflow)?;
-        let denominator = u128::from(input_delta.frames)
-            .checked_mul(u128::from(output_delta.nanoseconds))
-            .ok_or(ClockRateEstimatorError::CrossProductOverflow)?;
+        let numerator = u128::from(output_delta.frames) * u128::from(input_delta.nanoseconds);
+        let denominator = u128::from(input_delta.frames) * u128::from(output_delta.nanoseconds);
         #[allow(clippy::cast_precision_loss)]
         let ratio = numerator as f64 / denominator as f64;
-        if !ratio.is_finite() || ratio <= 0.0 {
-            return Err(ClockRateEstimatorError::InvalidRatio { actual: ratio });
-        }
         let bounds = self.config.ratio_bounds;
         if ratio < bounds.minimum() || ratio > bounds.maximum() {
             return Err(ClockRateEstimatorError::RatioOutsideBounds {
@@ -452,16 +434,13 @@ impl ClockRateEstimator {
         };
         Ok(ClockRateEstimatorStep {
             estimator: self,
-            epoch: input.epoch,
             anchor: pair,
             latest: pair,
-            ratio: Some(ratio),
             estimate: ClockRateEstimate::Measured { ratio, updated: true },
         })
     }
 
     pub fn reset(&mut self) {
-        self.epoch = None;
         self.anchor = None;
         self.latest = None;
         self.ratio = None;
@@ -491,10 +470,8 @@ impl ClockRateEstimator {
 
 pub struct ClockRateEstimatorStep<'a> {
     estimator: &'a mut ClockRateEstimator,
-    epoch: ClockAttemptEpoch,
     anchor: ObservationPair,
     latest: ObservationPair,
-    ratio: Option<f64>,
     estimate: ClockRateEstimate,
 }
 
@@ -510,10 +487,9 @@ impl ClockRateEstimatorStep<'_> {
     }
 
     pub fn commit(self) {
-        self.estimator.epoch = Some(self.epoch);
         self.estimator.anchor = Some(self.anchor);
         self.estimator.latest = Some(self.latest);
-        self.estimator.ratio = self.ratio;
+        self.estimator.ratio = self.estimate.ratio();
     }
 }
 
@@ -521,10 +497,8 @@ impl fmt::Debug for ClockRateEstimatorStep<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ClockRateEstimatorStep")
-            .field("epoch", &self.epoch)
             .field("anchor", &self.anchor)
             .field("latest", &self.latest)
-            .field("ratio", &self.ratio)
             .field("estimate", &self.estimate)
             .finish()
     }
@@ -783,45 +757,65 @@ mod tests {
             .commit();
         let initial = (estimator.ratio(), estimator.latest_input(), estimator.latest_output());
 
-        for error in [
-            estimator
-                .preview(observation(2, 11, 101), observation(2, 21, 101))
-                .expect_err("attempt epoch change"),
-            estimator
-                .preview(observation(1, 10, 101), observation(1, 21, 101))
-                .expect_err("repeated frame"),
-            estimator
-                .preview(observation(1, 9, 101), observation(1, 21, 101))
-                .expect_err("regressing frame"),
-            estimator
-                .preview(observation(1, 11, 100), observation(1, 21, 101))
-                .expect_err("repeated time"),
-            estimator
-                .preview(observation(1, 111, 201), observation(1, 121, 201))
-                .expect_err("delta outside policy"),
+        let side = ClockRateSide::Input;
+        for (input, output, expected) in [
+            (
+                observation(2, 11, 101),
+                observation(2, 21, 101),
+                ClockRateEstimatorError::AttemptEpochChanged {
+                    expected: epoch(1),
+                    actual: epoch(2),
+                },
+            ),
+            (
+                observation(1, 10, 101),
+                observation(1, 21, 101),
+                ClockRateEstimatorError::RepeatedFramePosition {
+                    side,
+                    position: ClockFramePosition::new(10),
+                },
+            ),
+            (
+                observation(1, 9, 101),
+                observation(1, 21, 101),
+                ClockRateEstimatorError::FramePositionRegression {
+                    side,
+                    previous: ClockFramePosition::new(10),
+                    actual: ClockFramePosition::new(9),
+                },
+            ),
+            (
+                observation(1, 11, 100),
+                observation(1, 21, 101),
+                ClockRateEstimatorError::RepeatedMonotonicTime {
+                    side,
+                    time: MonotonicNanoseconds::new(100),
+                },
+            ),
+            (
+                observation(1, 111, 201),
+                observation(1, 121, 201),
+                ClockRateEstimatorError::FrameDeltaOutsideBounds {
+                    side,
+                    actual: 101,
+                    maximum: 100,
+                },
+            ),
+            (
+                observation(1, 11, 101),
+                observation(2, 21, 101),
+                ClockRateEstimatorError::CrossClockEpoch { input: epoch(1), output: epoch(2) },
+            ),
         ] {
-            assert!(matches!(
-                error,
-                ClockRateEstimatorError::AttemptEpochChanged { .. }
-                    | ClockRateEstimatorError::RepeatedFramePosition { .. }
-                    | ClockRateEstimatorError::FramePositionRegression { .. }
-                    | ClockRateEstimatorError::RepeatedMonotonicTime { .. }
-                    | ClockRateEstimatorError::FrameDeltaOutsideBounds { .. }
-            ));
+            assert_eq!(
+                estimator.preview(input, output).expect_err("invalid observation"),
+                expected
+            );
             assert_eq!(
                 (estimator.ratio(), estimator.latest_input(), estimator.latest_output()),
                 initial
             );
         }
-
-        assert!(matches!(
-            estimator.preview(observation(1, 11, 101), observation(2, 21, 101)),
-            Err(ClockRateEstimatorError::CrossClockEpoch { .. })
-        ));
-        assert_eq!(
-            (estimator.ratio(), estimator.latest_input(), estimator.latest_output()),
-            initial
-        );
     }
 
     #[test]

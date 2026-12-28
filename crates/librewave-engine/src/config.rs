@@ -35,7 +35,6 @@ pub struct MixerFormat {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MixerConfig {
     max_frames: usize,
-    microphone_source: SourceId,
     microphone_index: usize,
     sources: [SourceId; MAX_SOURCES],
     source_count: usize,
@@ -73,13 +72,7 @@ impl MixerConfig {
             return Err(ConfigError::MicrophoneSourceMissing(microphone_source));
         };
 
-        Ok(Self {
-            max_frames,
-            microphone_source,
-            microphone_index,
-            sources: configured,
-            source_count: sources.len(),
-        })
+        Ok(Self { max_frames, microphone_index, sources: configured, source_count: sources.len() })
     }
 
     #[must_use]
@@ -94,7 +87,7 @@ impl MixerConfig {
 
     #[must_use]
     pub const fn microphone_source(&self) -> SourceId {
-        self.microphone_source
+        self.sources[self.microphone_index]
     }
 
     #[must_use]

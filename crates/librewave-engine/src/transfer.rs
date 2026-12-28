@@ -142,7 +142,7 @@ impl ControlConsumer {
         (ControlStager { config, slot: Arc::clone(&slot) }, Self { slot })
     }
 
-    pub(crate) fn take(&self) -> Option<ControlSnapshot> {
+    pub(crate) fn take(&mut self) -> Option<ControlSnapshot> {
         if self.slot.state.load(Ordering::Acquire) != FULL {
             return None;
         }
@@ -245,7 +245,7 @@ mod tests {
         let controls: Vec<_> = profile.sources.iter().map(|s| s.controls).collect();
         let sources: Vec<_> = controls.iter().map(|s| s.source()).collect();
         let config = MixerConfig::try_new(4, profile.microphone_source, &sources).expect("layout");
-        let (mut stager, consumer) = ControlConsumer::channel(config);
+        let (mut stager, mut consumer) = ControlConsumer::channel(config);
         let prepared = stager.try_prepare(&controls, profile.outputs).expect("reserve");
         assert!(consumer.take().is_none());
         assert!(matches!(stager.try_prepare(&controls, profile.outputs), Err(StageError::Full)));
