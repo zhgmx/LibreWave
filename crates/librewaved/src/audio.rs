@@ -18,19 +18,13 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) trait SupervisedAudioHost: AudioHost<Error = LinuxAudioError> {
-    fn applications(&self) -> librewave_core::ApplicationSnapshot {
-        librewave_core::ApplicationSnapshot::Unavailable {
-            reason: MixerInactiveReason::AudioHostEngineNotConnected,
-        }
-    }
+    fn applications(&self) -> librewave_core::ApplicationSnapshot;
     fn route_application(
         &mut self,
-        _revision: u64,
-        _application: librewave_core::ApplicationId,
-        _source: librewave_core::SourceId,
-    ) -> Result<(), String> {
-        Err("Application routing is unavailable on this audio host.".into())
-    }
+        revision: u64,
+        application: librewave_core::ApplicationId,
+        source: librewave_core::SourceId,
+    ) -> Result<(), String>;
     fn retain_endpoints(&mut self) -> bool;
     fn endpoints_live(&mut self) -> bool;
     fn prepare_retry(
@@ -368,7 +362,7 @@ impl<H: SupervisedAudioHost> AudioSupervisor<H> {
             self.reason = MixerInactiveReason::NoSingleDevice;
             return None;
         };
-        if !allow_start || self.attempt.is_some() || (now < self.retry_at && !retry_after_restart) {
+        if !allow_start || (now < self.retry_at && !retry_after_restart) {
             return None;
         }
         let invocations = if self.parked.is_some() {

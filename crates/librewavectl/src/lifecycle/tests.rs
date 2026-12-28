@@ -1114,6 +1114,7 @@ fn missing_setup_values_cannot_consume_the_preview_flag() {
 fn lifecycle_help_is_available_and_command_specific() {
     let cases = [
         ("setup", "--source-root", "--purge"),
+        ("start", "restore saved hardware levels", "hardware controls are not changed"),
         ("doctor", "--expect-current", "--yes"),
         ("uninstall", "--purge", "--source-root"),
     ];

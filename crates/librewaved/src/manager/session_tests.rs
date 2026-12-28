@@ -179,28 +179,126 @@ fn new_default_choices_survive_restoration_and_selection_requires_readiness() {
         fixture.store().load().expect("confirmed restoration baseline").defaults,
         Some(fixture.value.borrow().clone())
     );
+    let expected = fixture.value.borrow().clone();
+    let transient_usb = DesktopDefaults {
+        configured_sink: Some("alsa_output.usb-transient".into()),
+        configured_source: Some("alsa_input.usb-transient".into()),
+        ..DesktopDefaults::default()
+    };
+    for transient in [DesktopDefaults::default(), transient_usb] {
+        let mut restarted = fixture.daemon();
+        *fixture.value.borrow_mut() = transient;
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
+            .expect("transient policy metadata");
+        assert_eq!(
+            fixture.store().load().expect("confirmed baseline").defaults.as_ref(),
+            Some(&expected)
+        );
+        fixture.value.borrow_mut().configured_sink = Some("librewave.system".into());
+        fixture.value.borrow_mut().configured_source = Some("librewave.microphone".into());
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
+            .expect("restore replayed policy state");
+        assert_eq!(*fixture.value.borrow(), expected);
+    }
     let mut restarted = fixture.daemon();
-    *fixture.value.borrow_mut() = DesktopDefaults::default();
-    Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
-        .expect("transient empty policy metadata");
-    assert_eq!(
-        fixture
-            .store()
-            .load()
-            .expect("retained confirmed baseline")
-            .defaults
-            .expect("baseline remains owned")
-            .configured_sink
-            .as_deref(),
-        Some("new-user-output")
-    );
-    fixture.value.borrow_mut().configured_sink = Some("librewave.system".into());
-    fixture.value.borrow_mut().configured_source = Some("librewave.microphone".into());
-    Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
-        .expect("restore replayed policy state");
-    assert_eq!(fixture.value.borrow().configured_sink.as_deref(), Some("new-user-output"));
-    assert_eq!(fixture.value.borrow().configured_source, None);
     Fixture::request(&mut restarted, Command::CompleteDesktopRestore).expect("complete");
+}
+
+#[test]
+fn usb_choices_survive_policy_replay_without_becoming_persistent_names() {
+    for (sink, source) in [
+        ("alsa_output.usb-fixture", "user-source"),
+        ("user-sink", "alsa_input.usb-fixture"),
+        ("alsa_output.usb-fixture", "alsa_input.usb-fixture"),
+    ] {
+        let fixture = Fixture::new();
+        let mut daemon = fixture.daemon();
+        Fixture::request(&mut daemon, Command::CaptureDesktopDefaults).expect("capture");
+        let mut active = Snapshot::empty();
+        active.mixer = MixerSnapshot::active(MixerProfile::default());
+        daemon.state.replace(active, librewave_core::Origin::Recovery);
+        Fixture::request(&mut daemon, Command::SelectDesktopDefaults).expect("select");
+        let product = fixture.value.borrow().clone();
+        let chosen = DesktopDefaults {
+            configured_sink: Some(sink.into()),
+            configured_source: Some(source.into()),
+            ..DesktopDefaults::default()
+        };
+        *fixture.value.borrow_mut() = chosen.clone();
+        Fixture::request(&mut daemon, Command::StopAudio).expect("stop");
+        Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("restore");
+        assert_eq!(*fixture.value.borrow(), chosen);
+        let saved = fixture.store().load().expect("restartable state");
+        assert!(!saved.selected);
+        let baseline = saved.defaults.as_ref().expect("baseline");
+        assert_eq!(baseline.configured_sink.as_deref(), (sink == "user-sink").then_some(sink));
+        assert_eq!(
+            baseline.configured_source.as_deref(),
+            (source == "user-source").then_some(source)
+        );
+        let stored = std::fs::read_to_string(fixture.store().0).expect("session");
+        assert!(!stored.contains("usb-fixture"));
+        let json: serde_json::Value = serde_json::from_str(&stored).expect("saved JSON");
+        assert_eq!(json["omitted_usb"]["sink"], sink != "user-sink");
+        assert_eq!(json["omitted_usb"]["source"], source != "user-source");
+
+        fixture.value.borrow_mut().configured_sink = Some("alsa_output.usb-transient".into());
+        fixture.value.borrow_mut().configured_source = Some("alsa_input.usb-transient".into());
+        Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("transient USB");
+        *fixture.value.borrow_mut() = product.clone();
+        Fixture::request(&mut daemon, Command::RestoreDesktopDefaults).expect("policy replay");
+        assert_eq!(*fixture.value.borrow(), chosen);
+        let mut restarted = fixture.daemon();
+        *fixture.value.borrow_mut() = DesktopDefaults::default();
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
+            .expect("metadata is still empty");
+        assert_eq!(fixture.store().load().expect("waiting for USB choices"), saved);
+        fixture.value.borrow_mut().configured_sink = Some(if sink == "user-sink" {
+            "alsa_output.usb-transient".into()
+        } else {
+            sink.into()
+        });
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults).expect("output arrived");
+        fixture.value.borrow_mut().configured_sink = Some("alsa_output.usb-transient".into());
+        fixture.value.borrow_mut().configured_source = Some(if source == "user-source" {
+            "alsa_input.usb-transient".into()
+        } else {
+            source.into()
+        });
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults).expect("input arrived");
+        *fixture.value.borrow_mut() = product;
+        Fixture::request(&mut restarted, Command::RestoreDesktopDefaults)
+            .expect("replay after resume");
+        Fixture::request(&mut restarted, Command::CompleteDesktopRestore).expect("complete");
+        assert_eq!(*fixture.value.borrow(), chosen);
+        assert_eq!(fixture.store().load().expect("completed"), AudioSession::default());
+    }
+}
+
+#[test]
+fn omitted_usb_choices_require_stopped_unassigned_slots() {
+    let fixture = Fixture::new();
+    let mut daemon = fixture.daemon();
+    Fixture::request(&mut daemon, Command::CaptureDesktopDefaults).expect("capture");
+    let path = fixture.store().0;
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("session")).expect("JSON");
+    assert!(saved.get("omitted_usb").is_none());
+    for (field, value) in [
+        ("enabled", serde_json::json!(true)),
+        ("selected", serde_json::json!(true)),
+        ("defaults", serde_json::Value::Null),
+        ("omitted_usb", serde_json::json!({"sink": true, "source": false})),
+    ] {
+        let mut invalid = saved.clone();
+        invalid["omitted_usb"] = serde_json::json!({"sink": false, "source": true});
+        invalid[field] = value;
+        std::fs::write(&path, invalid.to_string()).expect("invalid session");
+        assert!(
+            matches!(fixture.store().load(), Err(PersistenceError::InvalidState(_))),
+            "{field}"
+        );
+    }
 }
 
 #[test]

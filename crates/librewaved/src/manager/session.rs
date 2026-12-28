@@ -57,20 +57,21 @@ impl Daemon {
         };
         if let Some(error) = error {
             return Err(IpcError {
-                message: format!("read-only Wave:3 admission failed: {error}"),
+                message: format!("Wave:3 audio admission failed: {error}"),
                 kind: IpcErrorKind::AudioAccess { error },
             });
         }
         Ok(())
     }
 
-    pub(super) fn read_desktop_defaults(&mut self) -> Result<Response, IpcError> {
-        let defaults = self
-            .desktop_defaults
+    pub(super) fn read_desktop_defaults(
+        &mut self,
+    ) -> Result<librewave_core::DesktopDefaults, IpcError> {
+        self.desktop_defaults
             .read()
-            .map_err(|error| internal_error(format!("cannot read desktop defaults: {error}")))?;
-        Ok(Response::DesktopDefaults { defaults })
+            .map_err(|error| internal_error(format!("cannot read desktop defaults: {error}")))
     }
+
     pub(super) fn read_audio_endpoints(&mut self) -> Result<Response, IpcError> {
         let names = (self.audio_endpoints)()
             .map_err(|error| internal_error(format!("cannot inspect audio endpoints: {error}")))?;
@@ -78,9 +79,7 @@ impl Daemon {
     }
     pub(super) fn capture_desktop_defaults(&mut self) -> Result<Response, IpcError> {
         if self.audio_session.defaults.is_none() {
-            let mut defaults = self.desktop_defaults.read().map_err(|error| {
-                internal_error(format!("cannot read desktop defaults: {error}"))
-            })?;
+            let mut defaults = self.read_desktop_defaults()?;
             defaults.effective_sink = None;
             defaults.effective_source = None;
             crate::audio_session::validate_baseline(&defaults)
@@ -132,18 +131,10 @@ impl Daemon {
                 internal_error(format!("cannot restore desktop defaults: {error}"))
             })?
         } else {
-            self.desktop_defaults
-                .read()
-                .map_err(|error| internal_error(format!("cannot read desktop defaults: {error}")))?
+            self.read_desktop_defaults()?
         };
         let mut session = self.audio_session.clone();
-        if session.selected && session.defaults.is_some() {
-            let mut baseline = defaults.clone();
-            baseline.effective_sink = None;
-            baseline.effective_source = None;
-            session.defaults = Some(baseline);
-        }
-        session.selected = false;
+        session.confirm_restoration(&defaults);
         self.save_audio_session(session)?;
         Ok(Response::DesktopDefaults { defaults })
     }
@@ -153,21 +144,16 @@ impl Daemon {
         {
             return Err(internal_error("stop audio before completing default restoration".into()));
         }
+        let defaults = self.read_desktop_defaults()?;
         if self.audio_session.defaults.is_none() {
-            return self.read_desktop_defaults();
+            return Ok(Response::DesktopDefaults { defaults });
         }
-        let Response::DesktopDefaults { defaults } = self.read_desktop_defaults()? else {
-            unreachable!()
-        };
         if defaults.configured_sink.as_deref() == Some("librewave.system")
             || defaults.configured_source.as_deref() == Some("librewave.microphone")
         {
             return Err(internal_error("default restoration still selects LibreWave".into()));
         }
-        let mut session = self.audio_session.clone();
-        session.defaults = None;
-        session.selected = false;
-        self.save_audio_session(session)?;
+        self.save_audio_session(crate::audio_session::AudioSession::default())?;
         Ok(Response::DesktopDefaults { defaults })
     }
     pub(super) fn load_audio_session(&mut self) -> Result<(), PersistenceError> {

@@ -291,7 +291,6 @@ fn application_requests_cannot_cross_an_audio_attempt_or_use_stale_observations(
             .is_err()
     );
     assert_eq!(control.application_moves.get(), 1);
-    assert_eq!(MixerProfile::default().generation, librewave_core::MixerGeneration(0));
 }
 
 #[test]
@@ -343,20 +342,23 @@ fn parked_cleanup_observes_backoff_and_finishes_before_starting_a_new_graph() {
 
 #[test]
 fn access_and_ownership_errors_are_distinct_and_retry_requires_clean_teardown() {
-    for (error, expected) in [
+    for (error, expected, message) in [
         (
             LinuxAudioError::DeviceAdmission(AdmissionError::PermissionDenied),
             MixerInactiveReason::DeviceAccessDenied,
+            "USB access denied",
         ),
         (
             LinuxAudioError::DeviceAdmission(AdmissionError::MalformedResponse),
             MixerInactiveReason::DeviceAdmissionFailed,
+            "device admission failed",
         ),
     ] {
         let (mut audio, control) = supervisor();
         *control.admission_error.borrow_mut() = Some(error);
         tick(&mut audio, Some(&candidate()), true);
         assert_eq!(reason(&audio), expected);
+        assert!(reason(&audio).to_string().starts_with(message));
         assert!(!control.events.borrow().contains(&"playback"));
         assert!(audio.attempt.is_none());
         audio.retry_at = Instant::now();

@@ -3,6 +3,7 @@ use crate::persistence::{PersistenceError, load_json, save_json};
 use librewave_core::{FixedPointValue, Wave3ConfigSnapshot, Wave3Control};
 use librewave_platform_linux::alsa_levels::{AlsaLevelLock, usb_connection_id};
 use librewave_platform_linux::{DiscoveryPaths, UsbDeviceCandidate};
+use librewave_protocol::{ValueError, Wave3GainDb, Wave3HeadphoneDb};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -62,14 +63,19 @@ impl DeviceLevels {
     }
 
     fn validate(&self) -> Result<(), String> {
-        for control in [
-            Wave3Control::InputGain(nearest_step(self.input_gain)),
-            Wave3Control::HeadphoneLevel(nearest_step(self.headphone_level)),
-        ] {
-            control::validate_control(control)?;
-        }
-        Ok(())
+        validate_reading(self.input_gain, Wave3GainDb::from_raw_q8_8)?;
+        validate_reading(self.headphone_level, Wave3HeadphoneDb::from_raw_q8_8)
     }
+}
+
+fn validate_reading<T>(
+    value: FixedPointValue,
+    parse: impl FnOnce(i32) -> Result<T, ValueError>,
+) -> Result<(), String> {
+    control::fixed(value, |raw| match parse(raw) {
+        Ok(_) | Err(ValueError::WrongStep { .. }) => Ok(()),
+        Err(error) => Err(error),
+    })
 }
 
 fn nearest_step(value: FixedPointValue) -> FixedPointValue {
@@ -263,10 +269,21 @@ mod tests {
         store.save(&levels).expect("save");
         assert_eq!(store.load().expect("reload"), levels);
 
-        let mut bad = levels.clone();
-        bad.devices.get_mut("1-8.3").expect("device").input_gain = level(i32::MAX);
-        store.save(&bad).expect("save");
-        assert!(matches!(store.load(), Err(PersistenceError::InvalidState(_))));
+        for (gain, headphones) in [(0, -15_360), (10_240, 0), (4726, -1234)] {
+            let saved = levels.devices.get_mut("1-8.3").expect("device");
+            saved.input_gain = level(gain);
+            saved.headphone_level = level(headphones);
+            store.save(&levels).expect("save");
+            assert_eq!(store.load().expect("valid physical reading"), levels);
+        }
+        for (gain, headphones) in [(-1, 0), (10_241, 0), (i32::MAX, 0), (0, 1), (0, -15_361)] {
+            let saved = levels.devices.get_mut("1-8.3").expect("device");
+            saved.input_gain = level(gain);
+            saved.headphone_level = level(headphones);
+            store.save(&levels).expect("save");
+            assert!(matches!(store.load(), Err(PersistenceError::InvalidState(_))));
+            assert!(crate::persistence::check_profiles(&root).is_err());
+        }
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

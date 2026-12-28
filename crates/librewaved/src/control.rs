@@ -174,7 +174,7 @@ pub(crate) fn validate_control(control: Wave3Control) -> Result<(), String> {
     protocol_change(control).map(|_| ())
 }
 
-fn fixed<T>(
+pub(crate) fn fixed<T>(
     value: FixedPointValue,
     construct: impl FnOnce(i32) -> Result<T, librewave_protocol::ValueError>,
 ) -> Result<T, String> {

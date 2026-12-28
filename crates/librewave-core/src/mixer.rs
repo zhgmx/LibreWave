@@ -743,7 +743,7 @@ impl fmt::Display for MixerInactiveReason {
             Self::DeviceAccessDenied => formatter.write_str(
                 "USB access denied; check the exact Wave:3 access rule with librewavectl doctor",
             ),
-            Self::DeviceAdmissionFailed => formatter.write_str("read-only device admission failed"),
+            Self::DeviceAdmissionFailed => formatter.write_str("device admission failed"),
             Self::PhysicalNodesExposed => formatter
                 .write_str("the physical Wave card is still owned by the desktop audio service"),
             Self::AudioAttemptFailed => {

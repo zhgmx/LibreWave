@@ -2672,7 +2672,7 @@ fn audio_access_reuses_the_observed_connection_without_restoring_managed_control
 }
 
 #[test]
-fn audio_access_acquires_the_first_observation_without_restoring_hardware() {
+fn audio_access_skips_managed_controls_on_first_observation() {
     let mut desired = DesiredState::default();
     desired.stage("1-8.3".into(), Wave3Control::MicrophoneMute(true)).expect("desired fixture");
     desired.promote("1-8.3").expect("desired fixture");
@@ -2686,6 +2686,34 @@ fn audio_access_acquires_the_first_observation_without_restoring_hardware() {
     assert!(h.calls.borrow().is_empty());
     assert_eq!(*h.saves.borrow(), 0);
     assert_eq!(*h.store_state.borrow(), desired);
+}
+
+#[test]
+fn audio_access_waits_for_the_level_lock_before_restoring_due_levels() {
+    for lockable in [false, true] {
+        let mut saved = wave3_config();
+        saved.headphone_volume.raw = -1536;
+        let mut h = harness(
+            DesiredState::default(),
+            wave3_config(),
+            vec![ConnectionOutcome::Applied(saved.clone())],
+            vec![],
+        );
+        h.daemon
+            .levels
+            .set("1-8.3".into(), DeviceLevels::read(Some(SECOND_CONNECTION.into()), &saved));
+        h.levels.lockable.set(lockable);
+        h.daemon.handle(Command::CheckAudioAccess, Origin::Client).expect("admission");
+        if !lockable {
+            assert_eq!(*h.calls.borrow(), []);
+            assert_eq!(h.levels.held.get(), 0);
+            h.levels.lockable.set(true);
+            h.daemon.handle(Command::CheckAudioAccess, Origin::Client).expect("retry");
+        }
+        assert_eq!(h.levels.held.get(), 1);
+        assert_eq!(*h.calls.borrow(), [Wave3Control::HeadphoneLevel(saved.headphone_volume)]);
+        assert_eq!(h.daemon.snapshot().devices[0].admission.config(), Some(&saved));
+    }
 }
 
 #[test]
@@ -2732,6 +2760,7 @@ fn audio_access_reports_retained_read_and_initial_admission_failures_without_tak
         h.refreshes.borrow_mut().push_back(ConnectionRefreshOutcome::Failed(error.clone()));
         let failure =
             h.daemon.handle(Command::CheckAudioAccess, Origin::Client).expect_err("read must fail");
+        assert!(failure.message.starts_with("Wave:3 audio admission failed:"));
         assert_eq!(failure.kind, IpcErrorKind::AudioAccess { error: error.clone() });
         assert_eq!(
             h.daemon.snapshot().devices[0].admission,
