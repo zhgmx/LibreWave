@@ -129,25 +129,32 @@ fn verify_unrecorded(snapshots: &[AccessSnapshot], state: AccessState) -> io::Re
     // SAFETY: getuid reads the calling user's identity and has no pointer arguments.
     let uid = snapshots.first().map_or_else(|| unsafe { libc::getuid() }, |saved| saved.grant_uid);
     for (node, file) in unrecorded_nodes(snapshots)? {
-        let fields = entries(&read_acl(&descriptor_path(&file))?)?;
-        let granted = fields
-            .get(&("user".into(), uid.to_string()))
-            .is_some_and(|permission| permission.starts_with("rw"));
-        match state {
-            AccessState::Granted if !granted => {
-                return Err(invalid(format!(
-                    "user {uid} has no access to the Wave:3 at {}; reconnect it at the active local session, then run `librewavectl doctor`",
-                    node.display()
-                )));
-            }
-            AccessState::Restored if granted => {
-                return Err(invalid(format!(
-                    "user {uid} still has access to the Wave:3 at {}, which connected after setup; reconnect it, then run `librewavectl uninstall` again",
-                    node.display()
-                )));
-            }
-            AccessState::Granted | AccessState::Restored | AccessState::Restorable => {}
+        verify_unrecorded_acl(&node, &read_acl(&descriptor_path(&file))?, uid, state)?;
+    }
+    Ok(())
+}
+
+fn verify_unrecorded_acl(node: &Path, acl: &str, uid: u32, state: AccessState) -> io::Result<()> {
+    let fields = entries(acl)?;
+    let named_grant = fields
+        .get(&("user".into(), uid.to_string()))
+        .is_some_and(|permission| permission.starts_with("rw"));
+    let effective_grant = named_grant
+        && fields.get(&("mask".into(), String::new())).is_some_and(|mask| mask.starts_with("rw"));
+    match state {
+        AccessState::Granted if !effective_grant => {
+            return Err(invalid(format!(
+                "user {uid} has no effective read/write grant for the Wave:3 at {}; reconnect it at the active local session, then run `librewavectl doctor`",
+                node.display()
+            )));
         }
+        AccessState::Restored if named_grant => {
+            return Err(invalid(format!(
+                "user {uid} still has a named ACL grant for the Wave:3 at {}, which connected after setup; reconnect it, then run `librewavectl uninstall` again",
+                node.display()
+            )));
+        }
+        AccessState::Granted | AccessState::Restored | AccessState::Restorable => {}
     }
     Ok(())
 }
@@ -162,13 +169,7 @@ pub fn restore_access(snapshots: &[AccessSnapshot]) -> io::Result<()> {
             "ACL restoration requires the exact privileged installer helper",
         ));
     }
-    let caller = std::env::var("PKEXEC_UID")
-        .ok()
-        .and_then(|uid| uid.parse::<u32>().ok())
-        .ok_or_else(|| invalid("the privileged access helper has no invoking user"))?;
-    if snapshots.iter().any(|saved| saved.grant_uid != caller) {
-        return Err(invalid("access records belong to another invoking user"));
-    }
+    verify_caller(snapshots, std::env::var("PKEXEC_UID").ok().as_deref())?;
     if Path::new("/etc/udev/rules.d/70-librewave-wave3.rules").try_exists()? {
         return Err(invalid("remove the owned access rule before restoring USB ACLs"));
     }
@@ -201,16 +202,29 @@ pub fn restore_access(snapshots: &[AccessSnapshot]) -> io::Result<()> {
     verify_owned(snapshots, AccessState::Restored)
 }
 
+fn verify_caller(snapshots: &[AccessSnapshot], invoking_uid: Option<&str>) -> io::Result<()> {
+    let caller = invoking_uid
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .ok_or_else(|| invalid("the privileged access helper has no invoking user"))?;
+    if snapshots.iter().any(|saved| saved.grant_uid != caller) {
+        return Err(invalid("access records belong to another invoking user"));
+    }
+    Ok(())
+}
+
 /// # Errors
 /// Returns decoding, credential, identity, ACL, or output failures.
 pub fn restore_access_input(input: &mut impl Read) -> io::Result<()> {
+    restore_access(&read_access_input(input)?)
+}
+
+fn read_access_input(input: &mut impl Read) -> io::Result<Vec<AccessSnapshot>> {
     let mut bytes = Vec::new();
     input.take(65_537).read_to_end(&mut bytes)?;
     if bytes.len() > 65_536 {
         return Err(invalid("access restoration input is too large"));
     }
-    let records: Vec<AccessSnapshot> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    restore_access(&records)
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
 fn unrecorded_nodes(snapshots: &[AccessSnapshot]) -> io::Result<Vec<(PathBuf, File)>> {

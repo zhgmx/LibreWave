@@ -210,12 +210,7 @@ fn reviewed_interfaces() -> Vec<InterfaceObservation> {
     vec![
         InterfaceObservation { number: 0, class: 0x01, subclass: 0x01, protocol: 0x00 },
         InterfaceObservation { number: 3, class: 0x01, subclass: 0x02, protocol: 0x00 },
-        InterfaceObservation {
-            number: 7,
-            class: super::super::WAVE3_CONTROL_CLASS,
-            subclass: super::super::WAVE3_CONTROL_SUBCLASS,
-            protocol: super::super::WAVE3_CONTROL_PROTOCOL,
-        },
+        InterfaceObservation { number: 7, class: 0xff, subclass: 0xf0, protocol: 0x00 },
     ]
 }
 
@@ -293,6 +288,17 @@ fn rejects_missing_topology_and_descriptor_mismatches_before_open() {
     assert_eq!(*events.borrow(), [Event::Enumerate]);
 
     events.borrow_mut().clear();
+    let plan = || HandlePlan::admitted(29, ApiVersion::new(5, 4), baseline());
+    let other = device("other port", 1, &[8, 2], plan(), &events);
+    let mut unreadable = device("unreadable topology", 1, &[8, 3], plan(), &events);
+    unreadable.ports = None;
+    assert!(matches!(
+        open_with_backend(&candidate(), backend(vec![other, unreadable], &events)),
+        Err(UsbProbeError::NotFound)
+    ));
+    assert_eq!(*events.borrow(), [Event::Enumerate]);
+
+    events.borrow_mut().clear();
     let mut wrong_identity = device(
         "wrong identity",
         1,
@@ -363,6 +369,14 @@ fn refuses_active_kernel_driver_and_claim_failures_without_detaching() {
     }
 }
 
+fn assert_released_once(events: &[Event], handle: u8) {
+    assert!(
+        events.ends_with(&[Event::Release { handle, interface: 7 }, Event::Close { handle }]),
+        "{events:?}"
+    );
+    assert_eq!(events.iter().filter(|event| matches!(event, Event::Release { .. })).count(), 1);
+}
+
 #[test]
 fn admission_failure_releases_then_closes_and_reports_cleanup_failure() {
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -379,12 +393,7 @@ fn admission_failure_releases_then_closes_and_reports_cleanup_failure() {
             api: ApiVersion { major: 5, minor: 2 },
         }))
     ));
-    let recorded = events.borrow();
-    assert_eq!(
-        &recorded[recorded.len() - 2..],
-        [Event::Release { handle: 40, interface: 7 }, Event::Close { handle: 40 }]
-    );
-    drop(recorded);
+    assert_released_once(&events.borrow(), 40);
 
     events.borrow_mut().clear();
     let mut short_config = HandlePlan::admitted(41, ApiVersion::new(5, 4), baseline());
@@ -397,12 +406,7 @@ fn admission_failure_releases_then_closes_and_reports_cleanup_failure() {
             actual: 15,
         }))
     );
-    let recorded = events.borrow();
-    assert_eq!(
-        &recorded[recorded.len() - 2..],
-        [Event::Release { handle: 41, interface: 7 }, Event::Close { handle: 41 }]
-    );
-    drop(recorded);
+    assert_released_once(&events.borrow(), 41);
 
     events.borrow_mut().clear();
     let mut failed_release = HandlePlan::admitted(42, ApiVersion::new(5, 2), baseline());
@@ -415,11 +419,7 @@ fn admission_failure_releases_then_closes_and_reports_cleanup_failure() {
             release: TransportError::Disconnected,
         })
     ));
-    let recorded = events.borrow();
-    assert_eq!(
-        &recorded[recorded.len() - 2..],
-        [Event::Release { handle: 42, interface: 7 }, Event::Close { handle: 42 }]
-    );
+    assert_released_once(&events.borrow(), 42);
 }
 
 #[test]
@@ -548,35 +548,18 @@ fn platform_transport_preserves_short_counts_and_classified_errors() {
         let expected = *connection.session.config();
 
         let outcome = connection.transact_control(expected, gain_change());
-        match primary {
-            Ok(actual) => assert!(matches!(
-                outcome,
-                TransactionOutcome::Failed {
-                    primary: TransactionError::ShortTransfer {
-                        phase: TransactionPhase::Write,
-                        expected: 16,
-                        actual: count,
-                    },
-                    restoration: RestorationOutcome {
-                        write: Ok(()),
-                        verification: Ok(config),
-                    },
-                } if count == actual && config == expected
-            )),
-            Err(error) => assert!(matches!(
-                outcome,
-                TransactionOutcome::Failed {
-                    primary: TransactionError::Transport {
-                        phase: TransactionPhase::Write,
-                        error: actual,
-                    },
-                    restoration: RestorationOutcome {
-                        write: Ok(()),
-                        verification: Ok(config),
-                    },
-                } if actual == error && config == expected
-            )),
-        }
+        let phase = TransactionPhase::Write;
+        let primary = match primary {
+            Ok(actual) => TransactionError::ShortTransfer { phase, expected: 16, actual },
+            Err(error) => TransactionError::Transport { phase, error },
+        };
+        assert_eq!(
+            outcome,
+            TransactionOutcome::Failed {
+                primary,
+                restoration: RestorationOutcome { write: Ok(()), verification: Ok(expected) },
+            }
+        );
         connection.close().expect("close connection");
     }
 }
@@ -599,15 +582,7 @@ fn explicit_close_and_drop_release_once_before_handle_close() {
         } else {
             drop(connection);
         }
-        let recorded = events.borrow();
-        assert_eq!(
-            &recorded[recorded.len() - 2..],
-            [Event::Release { handle: 70, interface: 7 }, Event::Close { handle: 70 }]
-        );
-        assert_eq!(
-            recorded.iter().filter(|event| matches!(event, Event::Release { .. })).count(),
-            1
-        );
+        assert_released_once(&events.borrow(), 70);
     }
 }
 
@@ -621,12 +596,7 @@ fn failed_explicit_release_still_closes_without_retry() {
         .expect("admit connection");
 
     assert_eq!(connection.close(), Err(TransportError::Disconnected));
-    let recorded = events.borrow();
-    assert_eq!(
-        &recorded[recorded.len() - 2..],
-        [Event::Release { handle: 71, interface: 7 }, Event::Close { handle: 71 }]
-    );
-    assert_eq!(recorded.iter().filter(|event| matches!(event, Event::Release { .. })).count(), 1);
+    assert_released_once(&events.borrow(), 71);
 }
 
 #[test]
