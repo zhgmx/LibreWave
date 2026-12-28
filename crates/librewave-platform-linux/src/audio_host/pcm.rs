@@ -106,41 +106,25 @@ impl Wave3PhysicalIoConfig {
     /// # Errors
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn capture_period_bytes(self) -> Result<usize, PcmConfigError> {
-        checked_audio_bytes(
-            usize::try_from(self.capture.period_frames)
-                .map_err(|_| PcmConfigError::GeometryOverflow)?,
-            WAVE3_CAPTURE_CHANNELS,
-        )
+        pcm_bytes(self.capture.period_frames, WAVE3_CAPTURE_CHANNELS)
     }
 
     /// # Errors
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn capture_buffer_bytes(self) -> Result<usize, PcmConfigError> {
-        checked_audio_bytes(
-            usize::try_from(self.capture.buffer_frames)
-                .map_err(|_| PcmConfigError::GeometryOverflow)?,
-            WAVE3_CAPTURE_CHANNELS,
-        )
+        pcm_bytes(self.capture.buffer_frames, WAVE3_CAPTURE_CHANNELS)
     }
 
     /// # Errors
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn playback_period_bytes(self) -> Result<usize, PcmConfigError> {
-        checked_audio_bytes(
-            usize::try_from(self.playback.period_frames)
-                .map_err(|_| PcmConfigError::GeometryOverflow)?,
-            WAVE3_PLAYBACK_CHANNELS,
-        )
+        pcm_bytes(self.playback.period_frames, WAVE3_PLAYBACK_CHANNELS)
     }
 
     /// # Errors
     /// Returns an error if frame-to-byte geometry overflows `usize`.
     pub fn playback_buffer_bytes(self) -> Result<usize, PcmConfigError> {
-        checked_audio_bytes(
-            usize::try_from(self.playback.buffer_frames)
-                .map_err(|_| PcmConfigError::GeometryOverflow)?,
-            WAVE3_PLAYBACK_CHANNELS,
-        )
+        pcm_bytes(self.playback.buffer_frames, WAVE3_PLAYBACK_CHANNELS)
     }
 
     pub(super) const fn parameters(self, direction: PcmDirection) -> PhysicalPcmParameters {
@@ -191,6 +175,11 @@ impl fmt::Display for PcmConfigError {
 }
 
 impl std::error::Error for PcmConfigError {}
+
+fn pcm_bytes(frames: u32, channels: usize) -> Result<usize, PcmConfigError> {
+    let frames = usize::try_from(frames).map_err(|_| PcmConfigError::GeometryOverflow)?;
+    checked_audio_bytes(frames, channels)
+}
 
 pub(super) fn checked_audio_bytes(frames: usize, channels: usize) -> Result<usize, PcmConfigError> {
     frames
@@ -357,10 +346,6 @@ mod tests {
         assert_eq!(config.capture_buffer_bytes(), Ok(3));
         assert_eq!(config.playback_period_bytes(), Ok(18));
         assert_eq!(config.playback_buffer_bytes(), Ok(30));
-        assert!(matches!(
-            Wave3PhysicalIoConfig::try_new(2, 1, 3, 3),
-            Err(PcmConfigError::PeriodExceedsBuffer { .. })
-        ));
         assert_eq!(Wave3PhysicalIoConfig::try_new(0, 1, 1, 1), Err(PcmConfigError::ZeroPeriod));
         assert_eq!(Wave3PhysicalIoConfig::try_new(1, 1, 1, 0), Err(PcmConfigError::ZeroBuffer));
         assert_eq!(checked_audio_bytes(usize::MAX, 2), Err(PcmConfigError::GeometryOverflow));

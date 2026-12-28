@@ -5,6 +5,7 @@ use super::clock_bridge::{
     GraphClockProcessor, PlaybackEgress,
 };
 use super::graph_bridge::ClockBridgeGraphProcessor;
+use super::input_layout::InputLayout;
 use super::pipewire::RealPipeWireFacade;
 use super::pipewire_filter_ffi::ProcessFault;
 use super::pipewire_graph::{ActiveGraph, AdapterPortMode, InactiveGraph};
@@ -50,57 +51,6 @@ fn wave3_capture_rate_estimator(
     Ok(wave3_rate_estimator(delta, bounds).with_running_minimum(640_000_000))
 }
 
-use super::input_layout::InputLayout;
-
-trait GraphRuntime {
-    fn park(&mut self) -> Result<(), LinuxAudioError>;
-    fn resume(&mut self, processor: ClockBridgeGraphProcessor) -> Result<(), LinuxAudioError>;
-    fn usable(&self) -> bool;
-    #[cfg(test)]
-    fn ids(&self) -> [u32; 5];
-    fn prepare_inputs(
-        &mut self,
-        _plans: &[EndpointPlan],
-        _layout: &InputLayout,
-    ) -> Result<(), LinuxAudioError> {
-        Err(attempt_error("inputs", "graph cannot prepare input edits"))
-    }
-    fn commit_inputs(
-        &mut self,
-        _controls: librewave_engine::PreparedControls,
-    ) -> Result<(), LinuxAudioError> {
-        Err(attempt_error("inputs", "graph cannot commit input edits"))
-    }
-    fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
-        Ok(())
-    }
-    fn assignments_changed(&mut self, rules: &[librewave_core::ApplicationAssignment]);
-    fn reconcile_assignments(&mut self, rules: &[librewave_core::ApplicationAssignment]);
-    fn applications(&self) -> librewave_core::ApplicationSnapshot {
-        librewave_core::ApplicationSnapshot::Unavailable {
-            reason: librewave_core::MixerInactiveReason::AudioHostEngineNotConnected,
-        }
-    }
-    fn route_application(
-        &mut self,
-        _revision: u64,
-        _application: librewave_core::ApplicationId,
-        _source: librewave_core::SourceId,
-    ) -> Result<(), String> {
-        Err("Application routing is unavailable on this graph.".into())
-    }
-    fn loop_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        None
-    }
-    fn iterate(&mut self, timeout: Duration);
-    fn cycles(&self) -> u64;
-    fn fault(&self, phase: &'static str) -> Option<LinuxAudioError>;
-    fn startup_note(&self) -> Option<String> {
-        None
-    }
-    fn teardown(&mut self) -> Result<(), LinuxAudioError>;
-}
-
 trait GraphFactory {
     fn activate(
         &mut self,
@@ -109,11 +59,11 @@ trait GraphFactory {
         quantum: NonZeroU32,
         processor: ClockBridgeGraphProcessor,
         layout: &InputLayout,
-    ) -> Result<Box<dyn GraphRuntime>, LinuxAudioError>;
+    ) -> Result<Box<GraphRuntime>, LinuxAudioError>;
 }
 
 struct RealGraphFactory;
-struct RealGraphRuntime(ActiveGraph<ClockBridgeGraphProcessor>);
+type GraphRuntime = ActiveGraph<ClockBridgeGraphProcessor>;
 
 impl GraphFactory for RealGraphFactory {
     fn activate(
@@ -123,7 +73,7 @@ impl GraphFactory for RealGraphFactory {
         quantum: NonZeroU32,
         processor: ClockBridgeGraphProcessor,
         layout: &InputLayout,
-    ) -> Result<Box<dyn GraphRuntime>, LinuxAudioError> {
+    ) -> Result<Box<GraphRuntime>, LinuxAudioError> {
         let graph = InactiveGraph::construct_with_layout(
             remote,
             plans,
@@ -135,68 +85,13 @@ impl GraphFactory for RealGraphFactory {
         .map_err(|error| attempt_error("graph construction", error))?
         .activate()
         .map_err(|error| attempt_error("graph activation", error))?;
-        Ok(Box::new(RealGraphRuntime(graph)))
+        Ok(Box::new(graph))
     }
 }
 
-impl GraphRuntime for RealGraphRuntime {
-    fn park(&mut self) -> Result<(), LinuxAudioError> {
-        self.0.park().map_err(|e| attempt_error("park graph", e))
-    }
-    fn resume(&mut self, processor: ClockBridgeGraphProcessor) -> Result<(), LinuxAudioError> {
-        self.0.resume(processor).map_err(|e| attempt_error("resume graph", e))
-    }
-    fn usable(&self) -> bool {
-        self.0.usable()
-    }
-    #[cfg(test)]
-    fn ids(&self) -> [u32; 5] {
-        self.0.node_ids().expect("published nodes")
-    }
-    fn prepare_inputs(
-        &mut self,
-        plans: &[EndpointPlan],
-        layout: &InputLayout,
-    ) -> Result<(), LinuxAudioError> {
-        self.0.prepare_inputs(plans, layout).map_err(|e| attempt_error("prepare inputs", e))
-    }
-    fn commit_inputs(
-        &mut self,
-        controls: librewave_engine::PreparedControls,
-    ) -> Result<(), LinuxAudioError> {
-        self.0.commit_inputs(|| controls.commit()).map_err(|e| attempt_error("commit inputs", e))
-    }
-    fn cancel_inputs(&mut self) -> Result<(), LinuxAudioError> {
-        self.0.cancel_inputs().map_err(|e| attempt_error("cancel inputs", e))
-    }
-    fn assignments_changed(&mut self, rules: &[librewave_core::ApplicationAssignment]) {
-        self.0.assignments_changed(rules);
-    }
-    fn reconcile_assignments(&mut self, rules: &[librewave_core::ApplicationAssignment]) {
-        self.0.reconcile_assignments(rules);
-    }
-    fn applications(&self) -> librewave_core::ApplicationSnapshot {
-        self.0.applications()
-    }
-    fn route_application(
-        &mut self,
-        revision: u64,
-        application: librewave_core::ApplicationId,
-        source: librewave_core::SourceId,
-    ) -> Result<(), String> {
-        self.0.route_application(revision, application, source)
-    }
-    fn loop_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        Some(self.0.loop_fd())
-    }
-    fn iterate(&mut self, timeout: Duration) {
-        self.0.iterate(timeout);
-    }
-    fn cycles(&self) -> u64 {
-        self.0.diagnostics().process_cycles
-    }
+impl GraphRuntime {
     fn fault(&self, phase: &'static str) -> Option<LinuxAudioError> {
-        let diagnostics = self.0.diagnostics();
+        let diagnostics = self.diagnostics();
         if !diagnostics.failed {
             return None;
         }
@@ -204,7 +99,7 @@ impl GraphRuntime for RealGraphRuntime {
             return Some(attempt_error(phase, "PipeWire callback faulted without a record"));
         };
         if matches!(record.fault, ProcessFault::Pause | ProcessFault::InvalidQuantum)
-            && let Some((previous, requested)) = self.0.changed_quantum()
+            && let Some((previous, requested)) = self.changed_quantum()
         {
             return Some(LinuxAudioError::PipeWireQuantumChanged { previous, requested });
         }
@@ -217,7 +112,7 @@ impl GraphRuntime for RealGraphRuntime {
         ))
     }
     fn startup_note(&self) -> Option<String> {
-        let diagnostics = self.0.diagnostics();
+        let diagnostics = self.diagnostics();
         (diagnostics.process_cycles == 0 && diagnostics.startup_incomplete_cycles != 0).then(|| {
             format!(
                 "{} incomplete graph cycles; last missing mask {:#x}, quantum {}, driver {}",
@@ -227,9 +122,6 @@ impl GraphRuntime for RealGraphRuntime {
                 diagnostics.startup_driver,
             )
         })
-    }
-    fn teardown(&mut self) -> Result<(), LinuxAudioError> {
-        self.0.teardown().map_err(|error| attempt_error("graph teardown", error))
     }
 }
 
@@ -315,6 +207,20 @@ struct PreparedProfile {
     input_edit: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttemptCleanup {
+    Release,
+    Retain,
+    DrainThenRelease,
+    Failed,
+}
+
+impl AttemptCleanup {
+    fn blocked(self) -> bool {
+        matches!(self, Self::DrainThenRelease | Self::Failed)
+    }
+}
+
 pub struct ComposedAudioHost {
     pipewire: Box<dyn PipeWireFacade>,
     alsa: Box<dyn AlsaFacade>,
@@ -329,7 +235,7 @@ pub struct ComposedAudioHost {
     playback: Option<PlaybackWorker>,
     pending_graph: Option<GraphClockProcessor>,
     pending_playback: Option<PlaybackEgress>,
-    graph: Option<Box<dyn GraphRuntime>>,
+    graph: Option<Box<GraphRuntime>>,
     graph_fault_reader: Option<CopySlotReader<super::clock_bridge::BridgeError>>,
     control: Option<ClockBridgeControl>,
     meters: Option<MeterReader>,
@@ -338,22 +244,28 @@ pub struct ComposedAudioHost {
     last_playback: Option<Instant>,
     last_graph: Option<Instant>,
     graph_cycles: u64,
-    cleanup_failed: bool,
-    retain_graph: bool,
+    cleanup: AttemptCleanup,
 }
 
 impl ComposedAudioHost {
     pub fn retain_endpoints(&mut self) -> bool {
-        self.retain_graph = self.graph.as_ref().is_some_and(|graph| graph.usable())
-            && self.prepared_profile.is_none()
-            && !self.cleanup_failed;
-        self.retain_graph
+        if self.cleanup.blocked() {
+            return false;
+        }
+        self.cleanup = if self.prepared_profile.is_none()
+            && self.graph.as_ref().is_some_and(|graph| graph.usable())
+        {
+            AttemptCleanup::Retain
+        } else {
+            AttemptCleanup::Release
+        };
+        self.cleanup == AttemptCleanup::Retain
     }
 
     pub fn endpoints_live(&mut self) -> bool {
         if let Some(graph) = self.graph.as_mut() {
             graph.iterate(Duration::ZERO);
-            return self.retain_graph && graph.usable();
+            return self.cleanup == AttemptCleanup::Retain && graph.usable();
         }
         false
     }
@@ -365,7 +277,7 @@ impl ComposedAudioHost {
         epoch: ClockAttemptEpoch,
         profile: &MixerProfile,
     ) -> Result<(), LinuxAudioError> {
-        if !self.retain_graph || self.layout.updated(profile) != self.layout {
+        if self.cleanup != AttemptCleanup::Retain || self.layout.updated(profile) != self.layout {
             return Err(attempt_error("retry", "endpoint layout changed"));
         }
         self.policy.bridge = self.policy.bridge.with_epoch(epoch);
@@ -376,7 +288,9 @@ impl ComposedAudioHost {
     /// # Errors
     /// Reports any unconfirmed cleanup.
     pub fn release_endpoints(&mut self) -> Result<(), LinuxAudioError> {
-        self.retain_graph = false;
+        if self.cleanup == AttemptCleanup::Retain {
+            self.cleanup = AttemptCleanup::Release;
+        }
         self.teardown()
     }
 
@@ -404,7 +318,7 @@ impl ComposedAudioHost {
     }
     #[must_use]
     pub fn graph_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        self.graph.as_ref()?.loop_fd()
+        Some(self.graph.as_ref()?.loop_fd())
     }
     pub fn take_meters(&mut self) -> Option<librewave_engine::BlockMeters> {
         self.meters.as_mut().and_then(MeterReader::try_take).map(|mut meters| {
@@ -463,8 +377,7 @@ impl ComposedAudioHost {
             last_playback: None,
             last_graph: None,
             graph_cycles: 0,
-            cleanup_failed: false,
-            retain_graph: false,
+            cleanup: AttemptCleanup::Release,
         }
     }
 
@@ -597,7 +510,8 @@ impl ComposedAudioHost {
             .graph
             .as_ref()
             .ok_or_else(|| attempt_error("progress", "graph is absent"))?
-            .cycles();
+            .diagnostics()
+            .process_cycles;
         if cycles != self.graph_cycles {
             self.graph_cycles = cycles;
             self.last_graph = Some(now);
@@ -617,6 +531,9 @@ impl ComposedAudioHost {
     /// # Errors
     /// Returns an error if another update is pending or graph preparation fails.
     pub fn prepare_profile(&mut self, profile: &MixerProfile) -> Result<(), LinuxAudioError> {
+        if self.cleanup.blocked() {
+            return Err(LinuxAudioError::TeardownFailed);
+        }
         if self.prepared_profile.is_some() {
             return Err(attempt_error("profile", "another update is prepared"));
         }
@@ -647,7 +564,8 @@ impl ComposedAudioHost {
             self.graph
                 .as_mut()
                 .ok_or_else(|| attempt_error("profile", "graph is absent"))?
-                .prepare_inputs(&plans, &layout)?;
+                .prepare_inputs(&plans, &layout)
+                .map_err(|e| attempt_error("prepare inputs", e))?;
         }
         self.prepared_profile =
             Some(PreparedProfile { profile: profile.clone(), layout, controls, input_edit });
@@ -661,7 +579,8 @@ impl ComposedAudioHost {
             self.graph
                 .as_mut()
                 .ok_or_else(|| attempt_error("profile", "graph is absent"))?
-                .cancel_inputs()?;
+                .cancel_inputs()
+                .map_err(|e| attempt_error("cancel inputs", e))?;
         }
         Ok(())
     }
@@ -677,13 +596,33 @@ impl ComposedAudioHost {
             self.graph
                 .as_mut()
                 .ok_or_else(|| attempt_error("profile", "graph is absent"))?
-                .commit_inputs(pending.controls)?;
+                .commit_inputs(|| pending.controls.commit())
+                .map_err(|e| attempt_error("commit inputs", e))?;
             let _ = self.meters.as_mut().and_then(MeterReader::try_take);
         } else {
             pending.controls.commit();
         }
         self.layout = pending.layout;
         self.replace_profile(pending.profile);
+        Ok(())
+    }
+
+    fn stop_graph(&mut self) -> Result<(), LinuxAudioError> {
+        let Some(graph) = self.graph.as_mut() else {
+            return Ok(());
+        };
+        if matches!(self.cleanup, AttemptCleanup::Retain | AttemptCleanup::DrainThenRelease) {
+            if let Err(error) = graph.park() {
+                self.cleanup = AttemptCleanup::DrainThenRelease;
+                return Err(attempt_error("park graph", error));
+            }
+            if self.cleanup == AttemptCleanup::Retain {
+                return Ok(());
+            }
+            self.cleanup = AttemptCleanup::Release;
+        }
+        graph.teardown().map_err(|error| attempt_error("graph teardown", error))?;
+        self.graph = None;
         Ok(())
     }
 
@@ -742,6 +681,9 @@ impl AudioHost for ComposedAudioHost {
         &mut self,
         admission: crate::audio_lifecycle::AudioAdmission<'_>,
     ) -> Result<CaptureConsumption, Self::Error> {
+        if self.cleanup.blocked() {
+            return Err(LinuxAudioError::TeardownFailed);
+        }
         let candidate = admission.candidate();
         self.profile.validate().map_err(|error| attempt_error("profile", error))?;
         let parts = ClockBridgeParts::with_controls(
@@ -853,7 +795,9 @@ impl AudioHost for ComposedAudioHost {
         let processor = ClockBridgeGraphProcessor::new(self.policy.bridge.attempt_epoch(), graph)
             .report_faults(fault_reporter);
         if let Some(graph) = self.graph.as_mut() {
-            graph.resume(processor.with_retained_endpoints())?;
+            graph
+                .resume(processor.with_retained_endpoints())
+                .map_err(|e| attempt_error("resume graph", e))?;
         } else {
             self.graph = Some(self.graph_factory.activate(
                 &self.policy.remote_name,
@@ -930,8 +874,9 @@ impl AudioHost for ComposedAudioHost {
             .graph
             .as_ref()
             .ok_or_else(|| attempt_error("graph activation", "graph is absent"))?
-            .cycles();
-        self.retain_graph = false;
+            .diagnostics()
+            .process_cycles;
+        self.cleanup = AttemptCleanup::Release;
         Ok(())
     }
 
@@ -947,8 +892,11 @@ impl AudioHost for ComposedAudioHost {
     }
 
     fn teardown(&mut self) -> Result<(), Self::Error> {
-        if self.cleanup_failed {
+        if self.cleanup == AttemptCleanup::Failed {
             return Err(LinuxAudioError::TeardownFailed);
+        }
+        if self.prepared_profile.take().is_some_and(|pending| pending.input_edit) {
+            self.cleanup = AttemptCleanup::Release;
         }
         if let Some(control) = self.control.as_mut() {
             control.begin_teardown();
@@ -959,15 +907,8 @@ impl AudioHost for ComposedAudioHost {
         if let Some(worker) = self.playback.as_ref() {
             worker.request_stop();
         }
+        let graph_error = self.stop_graph().err();
         let mut first = None;
-        if let Some(graph) = self.graph.as_mut()
-            && let Err(error) = if self.retain_graph { graph.park() } else { graph.teardown() }
-        {
-            first.get_or_insert(attempt_error("graph teardown", error));
-        }
-        if first.is_none() && !self.retain_graph {
-            self.graph = None;
-        }
         if let Some(worker) = self.playback.take() {
             match worker.park_and_join() {
                 Ok(result) => {
@@ -997,7 +938,8 @@ impl AudioHost for ComposedAudioHost {
                 }
             }
         }
-        if let Some(mut control) = self.control.take()
+        if self.cleanup != AttemptCleanup::DrainThenRelease
+            && let Some(mut control) = self.control.take()
             && let Err(error) = control.finish_teardown()
         {
             first.get_or_insert(attempt_error("bridge teardown", error));
@@ -1015,8 +957,12 @@ impl AudioHost for ComposedAudioHost {
         if let Err(error) = self.pipewire.disconnect() {
             first.get_or_insert(error);
         }
-        self.cleanup_failed = first.is_some();
-        first.map_or(Ok(()), Err)
+        if first.is_some()
+            || (graph_error.is_some() && self.cleanup != AttemptCleanup::DrainThenRelease)
+        {
+            self.cleanup = AttemptCleanup::Failed;
+        }
+        first.or(graph_error).map_or(Ok(()), Err)
     }
 }
 
@@ -1029,9 +975,9 @@ fn released(result: Result<(), PcmIoError>) -> Result<(), PcmIoError> {
 
 #[cfg(test)]
 pub(in crate::audio_host) mod tests {
+    use super::super::tests::candidate;
     use super::super::worker::{CapturePcm, PcmIoError, PcmStatusSnapshot, PcmWait, PlaybackPcm};
     use super::*;
-    use crate::{AlsaCardInfo, DeviceIdentity, UsbTopology};
     use ::alsa::pcm::State;
     use librewave_engine::{
         ClockFramePosition, ClockObservation, ClockRateEstimate, ClockRateEstimator,
@@ -1043,18 +989,6 @@ pub(in crate::audio_host) mod tests {
 
     fn record(calls: &Calls, event: &'static str) {
         calls.lock().expect("call log").push(event);
-    }
-
-    fn candidate() -> UsbDeviceCandidate {
-        UsbDeviceCandidate {
-            identity: DeviceIdentity::wave3(),
-            topology: UsbTopology::new("1-8.3"),
-            alsa_cards: vec![AlsaCardInfo {
-                number: 7,
-                id: Some("Wave3".to_owned()),
-                name: Some("Wave:3".to_owned()),
-            }],
-        }
     }
 
     struct FakePipeWire(Calls);
@@ -1086,6 +1020,7 @@ pub(in crate::audio_host) mod tests {
     #[derive(Clone, Copy)]
     enum CaptureMode {
         ImmediateFault,
+        DropFault,
         PrimeThenWait,
         Nominal,
     }
@@ -1164,7 +1099,7 @@ pub(in crate::audio_host) mod tests {
             Ok(())
         }
         fn wait(&mut self, _timeout_millis: u32) -> Result<PcmWait, PcmIoError> {
-            if matches!(self.mode, CaptureMode::ImmediateFault) {
+            if matches!(self.mode, CaptureMode::ImmediateFault | CaptureMode::DropFault) {
                 return Err(PcmIoError::Disconnected);
             }
             std::thread::sleep(if matches!(self.mode, CaptureMode::Nominal) {
@@ -1198,6 +1133,9 @@ pub(in crate::audio_host) mod tests {
         }
         fn drop_stream(&mut self) -> Result<(), PcmIoError> {
             record(&self.calls, "drop capture");
+            if matches!(self.mode, CaptureMode::DropFault) {
+                return Err(PcmIoError::Failed { errno: libc::EIO });
+            }
             if matches!(self.mode, CaptureMode::ImmediateFault) {
                 return Err(PcmIoError::Disconnected);
             }
@@ -1269,7 +1207,7 @@ pub(in crate::audio_host) mod tests {
             _quantum: NonZeroU32,
             _processor: ClockBridgeGraphProcessor,
             _layout: &InputLayout,
-        ) -> Result<Box<dyn GraphRuntime>, LinuxAudioError> {
+        ) -> Result<Box<GraphRuntime>, LinuxAudioError> {
             record(&self.0, "activate graph");
             Err(attempt_error("graph activation", "injected failure"))
         }
@@ -1301,6 +1239,73 @@ pub(in crate::audio_host) mod tests {
         }
     }
 
+    fn assert_published(host: &ComposedAudioHost, endpoints: &[EndpointId]) {
+        assert_eq!(host.resource_state().published_endpoints, endpoints);
+        host.graph.as_ref().expect("live graph").assert_published_nodes(endpoints);
+    }
+
+    fn reuse_endpoints(
+        host: &mut ComposedAudioHost,
+        lifecycle: &mut crate::audio_lifecycle::AudioLifecycle,
+        calls: &Calls,
+        profile: &MixerProfile,
+    ) {
+        let ids = host.graph.as_ref().expect("graph").node_ids().expect("published nodes");
+        for epoch in [24, 25] {
+            assert!(host.retain_endpoints());
+            lifecycle.teardown(host).expect("park");
+            assert!(host.endpoints_live());
+            assert_eq!(
+                host.graph.as_ref().expect("parked").node_ids().expect("published nodes"),
+                ids
+            );
+            host.prepare_retry(ClockAttemptEpoch::try_new(epoch).expect("epoch"), profile)
+                .expect("retry");
+            lifecycle.start(host, Some(&candidate()), &mut admit(calls)).expect("resume");
+            host.poll().expect("progress");
+            assert_eq!(
+                host.graph.as_ref().expect("resumed").node_ids().expect("published nodes"),
+                ids
+            );
+        }
+    }
+
+    fn retry_after_late_callback(
+        host: &mut ComposedAudioHost,
+        lifecycle: &mut crate::audio_lifecycle::AudioLifecycle,
+        calls: &Calls,
+    ) {
+        use std::sync::atomic::Ordering;
+        assert!(host.retain_endpoints());
+        host.graph.as_ref().expect("graph").callback_counter().fetch_add(1, Ordering::SeqCst);
+        let result = lifecycle.teardown(host);
+        host.graph
+            .as_ref()
+            .expect("graph still owned")
+            .callback_counter()
+            .fetch_sub(1, Ordering::Release);
+        assert!(matches!(
+            result,
+            Err(crate::audio_lifecycle::LifecycleError::Cleanup {
+                teardown: LinuxAudioError::AudioAttempt { phase: "park graph", .. },
+                ..
+            })
+        ));
+        assert!(!host.retain_endpoints());
+        assert!(!host.endpoints_live());
+        assert_eq!(host.resource_state().capture, ResourceActivity::Closed);
+        assert_eq!(host.resource_state().playback, ResourceActivity::Closed);
+        assert!(matches!(
+            lifecycle.start(host, Some(&candidate()), &mut admit(calls)),
+            Err(crate::audio_lifecycle::LifecycleError::AlreadyActive)
+        ));
+        lifecycle.teardown(host).expect("finish after the last callback left");
+        assert!(host.graph_fd().is_none());
+        lifecycle.start(host, Some(&candidate()), &mut admit(calls)).expect("start after retry");
+        assert_eq!(next_meters(host).sources().len(), 2);
+        assert_published(host, DELIBERATE_ENDPOINTS);
+    }
+
     pub(in crate::audio_host) fn private_composed_attempt(remote: &str) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut policy =
@@ -1321,7 +1326,7 @@ pub(in crate::audio_host) mod tests {
         assert_eq!(lifecycle.state(), crate::audio_lifecycle::LifecycleState::Ready);
         let _ = host.take_meters();
         assert_eq!(next_meters(&mut host).sources().len(), 2);
-        assert_eq!(host.resource_state().published_endpoints, DELIBERATE_ENDPOINTS);
+        assert_published(&host, DELIBERATE_ENDPOINTS);
         assert!(calls.lock().expect("calls").contains(&"start playback"));
         let saved = host.profile.clone();
         let preview = saved
@@ -1344,13 +1349,16 @@ pub(in crate::audio_host) mod tests {
         host.cancel_profile().expect("cancel with running workers");
         host.prepare_profile(&next).expect("prepare again");
         host.commit_profile().expect("commit with running workers");
-        assert_eq!(host.resource_state().published_endpoints.len(), 5);
+        let mut published = DELIBERATE_ENDPOINTS.to_vec();
+        published.push(EndpointId::Input { source: librewave_core::SourceId::new(3) });
+        assert_published(&host, &published);
         let meters = next_meters(&mut host);
         assert_eq!(meters.sources().len(), 3);
         assert!(meters.source(librewave_core::SourceId::new(3)).is_some());
         let removed = next.without_input(librewave_core::SourceId::new(3)).expect("remove");
         host.prepare_profile(&removed).expect("prepare remove");
         host.commit_profile().expect("commit remove");
+        assert_published(&host, DELIBERATE_ENDPOINTS);
         let meters = next_meters(&mut host);
         assert_eq!(meters.sources().len(), 2);
         assert!(meters.source(librewave_core::SourceId::new(3)).is_none());
@@ -1363,28 +1371,26 @@ pub(in crate::audio_host) mod tests {
             1
         );
 
+        host.prepare_profile(&next).expect("pending input at restart");
         lifecycle
             .recover_after_host_restart(&mut host, Some(&candidate()), &mut admit(&calls))
             .expect("rebuild composed attempt after host restart");
+        assert!(host.commit_profile().is_err());
+        assert_published(&host, DELIBERATE_ENDPOINTS);
+        host.prepare_profile(&preview).expect("fresh control slot");
+        host.cancel_profile().expect("cancel control update");
         let _ = host.take_meters();
         assert_eq!(next_meters(&mut host).sources().len(), 2);
         let recorded = calls.lock().expect("calls");
         assert_eq!(recorded.iter().filter(|call| **call == "start capture").count(), 2);
         assert_eq!(recorded.iter().filter(|call| **call == "start playback").count(), 2);
         drop(recorded);
-        let ids = host.graph.as_ref().expect("graph").ids();
-        for epoch in [24, 25] {
-            assert!(host.retain_endpoints());
-            lifecycle.teardown(&mut host).expect("park");
-            assert!(host.endpoints_live());
-            assert_eq!(host.graph.as_ref().expect("parked").ids(), ids);
-            host.prepare_retry(ClockAttemptEpoch::try_new(epoch).expect("epoch"), &removed)
-                .expect("retry");
-            lifecycle.start(&mut host, Some(&candidate()), &mut admit(&calls)).expect("resume");
-            host.poll().expect("progress");
-            assert_eq!(host.graph.as_ref().expect("resumed").ids(), ids);
-        }
+        reuse_endpoints(&mut host, &mut lifecycle, &calls, &removed);
+        retry_after_late_callback(&mut host, &mut lifecycle, &calls);
+        host.prepare_profile(&preview).expect("pending control at disconnect");
         lifecycle.handle_device_disconnect(&mut host).expect("device removal teardown");
+        assert!(host.commit_profile().is_err());
+        assert_eq!(host.profile, removed);
         assert_eq!(
             host.resource_state().published_endpoints,
             [] as [librewave_core::EndpointId; 0]
@@ -1498,6 +1504,26 @@ pub(in crate::audio_host) mod tests {
     }
 
     #[test]
+    fn a_failed_pcm_drop_remains_terminal_after_cleanup_retries() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut host = host(CaptureMode::DropFault, &calls);
+        let mut lifecycle = crate::audio_lifecycle::AudioLifecycle::new();
+        assert!(matches!(
+            lifecycle.start(&mut host, Some(&candidate()), &mut admit(&calls)),
+            Err(crate::audio_lifecycle::LifecycleError::Cleanup {
+                teardown: LinuxAudioError::AudioAttempt { phase: "capture drop", .. },
+                ..
+            })
+        ));
+        assert_eq!(host.release_endpoints(), Err(LinuxAudioError::TeardownFailed));
+        assert!(lifecycle.teardown(&mut host).is_err());
+        assert_eq!(
+            calls.lock().expect("calls").iter().filter(|&&call| call == "drop capture").count(),
+            1
+        );
+    }
+
+    #[test]
     fn admission_failure_keeps_its_category_and_stops_before_any_alsa_open() {
         for error in [
             librewave_core::AdmissionError::UnsupportedApi {
@@ -1506,21 +1532,7 @@ pub(in crate::audio_host) mod tests {
             librewave_core::AdmissionError::PermissionDenied,
         ] {
             let calls = Arc::new(Mutex::new(Vec::new()));
-            let policy =
-                AudioAttemptPolicy::conservative(ClockAttemptEpoch::try_new(5).expect("epoch"))
-                    .expect("policy");
-            let physical = policy.physical;
-            let mut host = ComposedAudioHost::with_adapters(
-                policy,
-                MixerProfile::default(),
-                Box::new(FakePipeWire(Arc::clone(&calls))),
-                Box::new(FakeAlsa {
-                    calls: Arc::clone(&calls),
-                    physical,
-                    mode: CaptureMode::Nominal,
-                }),
-                Box::new(FailingGraph(Arc::clone(&calls))),
-            );
+            let mut host = host(CaptureMode::Nominal, &calls);
             let mut lifecycle = crate::audio_lifecycle::AudioLifecycle::new();
             let mut rejected = |_: &UsbDeviceCandidate| {
                 record(&calls, "read-only admission rejected");

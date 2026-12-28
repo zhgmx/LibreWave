@@ -8,14 +8,9 @@ use crate::audio_lifecycle::{
 use librewave_core::{DELIBERATE_ENDPOINTS, EndpointFlow, EndpointId};
 use std::fmt;
 
-#[allow(
-    dead_code,
-    reason = "Stage 2 exercises these adapters under fakes; Stage 3 will compose them"
-)]
 mod alsa;
 mod attempt;
 mod clock_bridge;
-#[allow(dead_code, reason = "the production graph does not yet own the clock bridge")]
 mod graph_bridge;
 mod input_layout;
 mod pcm;
@@ -62,8 +57,8 @@ pub struct EndpointPlan {
 }
 
 /// # Errors
-/// Returns an error for a duplicate endpoint or an endpoint outside
-/// [`DELIBERATE_ENDPOINTS`].
+/// Returns an error for any duplicate. Outside [`DELIBERATE_ENDPOINTS`],
+/// only software inputs with source IDs of at least 3 are allowed.
 pub fn endpoint_plans(endpoints: &[EndpointId]) -> Result<Vec<EndpointPlan>, LinuxAudioError> {
     let mut plans = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {
@@ -227,7 +222,6 @@ impl fmt::Display for LinuxAudioError {
 
 impl std::error::Error for LinuxAudioError {}
 
-#[allow(dead_code, reason = "the production host refuses before ALSA until Stage 3 composition")]
 trait AlsaFacade {
     fn select(
         &mut self,
