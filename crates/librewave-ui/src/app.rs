@@ -123,10 +123,17 @@ struct Preview {
     sent: Option<std::time::Instant>,
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum CommitKind {
+    Adjustment,
+    Release,
+    PreviewedRelease,
+}
+
 #[derive(Clone, Copy)]
-struct Release {
+struct LevelCommit {
     edit: MixerEdit,
-    previewed: bool,
+    kind: CommitKind,
 }
 
 const PREVIEW_REPEAT: Duration = Duration::from_secs(1);
@@ -153,7 +160,7 @@ struct Shell {
     pending: bool,
     lifecycle_pending: Option<&'static str>,
     in_flight_fader: Option<MixerEdit>,
-    queued_fader: Option<MixerEdit>,
+    level_commits: std::collections::VecDeque<LevelCommit>,
     linked_faders: std::collections::BTreeSet<librewave_core::SourceId>,
     level_gesture: Option<gesture::LevelDrag>,
     wheel_control: Option<gesture::LevelControl>,
@@ -180,7 +187,6 @@ struct Shell {
     settings_trigger_focus: Option<gpui::FocusHandle>,
     confirmation: Option<confirm::Confirmation>,
     preview: Option<Preview>,
-    release: Option<Release>,
     preview_in_flight: Option<std::time::Instant>,
 }
 
@@ -203,8 +209,8 @@ impl Shell {
         }
         command
     }
-    fn new(cx: &mut Context<Self>) -> Self {
-        let mut shell = Self {
+    fn with_socket(socket: std::path::PathBuf) -> Self {
+        Self {
             snapshot: None,
             applications: None,
             applications_received: None,
@@ -220,7 +226,7 @@ impl Shell {
             pending: false,
             lifecycle_pending: None,
             in_flight_fader: None,
-            queued_fader: None,
+            level_commits: std::collections::VecDeque::new(),
             linked_faders: std::collections::BTreeSet::new(),
             level_gesture: None,
             wheel_control: None,
@@ -233,7 +239,7 @@ impl Shell {
             window_visibility: gpui::WindowVisibility::Visible,
             visibility_subscription: None,
             wake_subscription: None,
-            socket: configured_socket_path(),
+            socket,
             poll_in_flight: false,
             request_epoch: 0,
             action_error: None,
@@ -247,9 +253,12 @@ impl Shell {
             settings_trigger_focus: None,
             confirmation: None,
             preview: None,
-            release: None,
             preview_in_flight: None,
-        };
+        }
+    }
+
+    fn new(cx: &mut Context<Self>) -> Self {
+        let mut shell = Self::with_socket(configured_socket_path());
         shell.send(Command::GetStatus, cx);
         let woken = cx.weak_entity();
         shell.wake_subscription = Some(cx.on_system_wake(move |cx| {
@@ -296,7 +305,7 @@ impl Shell {
             close_focus: cx.focus_handle(),
             restore_focus: window.focused(cx).or_else(|| self.settings_trigger_focus.clone()),
         };
-        self.queued_fader = None;
+        self.level_commits.retain(|commit| commit.kind != CommitKind::Adjustment);
         self.cancel_level_gesture(cx);
         self.scrollbar_grab = None;
         cx.stop_active_drag(window);
@@ -311,6 +320,7 @@ impl Shell {
             if let Some(focus) = restore.or_else(|| self.settings_trigger_focus.clone()) {
                 focus.focus(window, cx);
             }
+            self.pump_preview(cx);
             cx.notify();
         }
     }
@@ -319,13 +329,22 @@ impl Shell {
         self.lifecycle_pending.is_some()
     }
 
+    fn refuse_while_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.pending && self.preview_in_flight.is_none() {
+            return false;
+        }
+        self.action_error = Some("Wait for the current request to finish, then try again.".into());
+        cx.notify();
+        true
+    }
+
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         self.try_send(command, cx);
     }
 
     fn try_send(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
         let command = self.linked_command(command);
-        if self.pending
+        if self.refuse_while_pending(cx)
             || (self.settings_modal.is_some()
                 && matches!(
                     command,
@@ -341,11 +360,14 @@ impl Shell {
         {
             return false;
         }
-        self.in_flight_fader = None;
-        self.queued_fader = None;
+        self.action_error = None;
+        self.dispatch(command, cx);
+        true
+    }
+
+    fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
         self.pending = true;
         self.request_epoch = self.request_epoch.wrapping_add(1);
-        self.action_error = None;
         cx.notify();
         let socket = self.socket.clone();
         cx.spawn(async move |this, cx| {
@@ -353,31 +375,40 @@ impl Shell {
                 .background_executor()
                 .spawn(async move { Client::new(socket).request(command) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.pending = false;
-                let succeeded = result.is_ok();
-                let refresh_hardware = match result {
-                    Ok(response) => {
-                        this.apply_response(command, response);
-                        false
-                    }
-                    Err(error) => this.apply_error(&error),
-                };
-                if refresh_hardware {
-                    this.poll_status(cx);
-                }
-                if !succeeded && this.in_flight_fader.is_some() {
-                    this.cancel_level_gesture(cx);
-                }
-                if let Some(edit) = this.finish_fader(succeeded) {
-                    this.send_fader(edit, cx);
-                }
-                this.pump_preview(cx);
-                cx.notify();
-            });
+            let _ = this.update(cx, |this, cx| this.finish_command(command, result, cx));
         })
         .detach();
-        true
+    }
+
+    fn finish_command(
+        &mut self,
+        command: Command,
+        result: Result<Response, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending = false;
+        self.in_flight_fader = None;
+        let accepted = match result {
+            Ok(response) => self.apply_response(command, response),
+            Err(error) => {
+                if self.apply_error(&error) {
+                    self.poll_status(cx);
+                }
+                false
+            }
+        };
+        if !accepted || matches!(command, Command::ResetMixer { .. }) {
+            self.discard_level_edits();
+        } else {
+            self.pump_preview(cx);
+        }
+        cx.notify();
+    }
+
+    fn discard_level_edits(&mut self) {
+        self.level_commits.clear();
+        self.level_gesture = None;
+        self.preview = None;
     }
 
     fn edit_command(&self, edit: MixerEdit) -> Option<Command> {
@@ -399,30 +430,39 @@ impl Shell {
     }
 
     fn send_fader(&mut self, edit: impl Into<MixerEdit>, cx: &mut Context<Self>) {
-        let edit = edit.into();
-        if self.release.is_some_and(|release| {
-            gesture::edit_control(release.edit) == gesture::edit_control(edit)
-        }) {
-            self.release = None;
-        }
-        if self.defer_fader(edit) {
-            cx.notify();
+        if self.settings_modal.is_some()
+            || self.level_gesture.is_some()
+            || (self.pending && self.in_flight_fader.is_none() && self.refuse_while_pending(cx))
+        {
             return;
         }
-        if let Some(command) = self.edit_command(edit)
-            && self.try_send(command, cx)
-        {
-            self.in_flight_fader = Some(edit);
-        }
+        self.queue_level(edit.into(), CommitKind::Adjustment);
+        self.pump_preview(cx);
+        cx.notify();
     }
 
-    fn shown_edit(&self) -> Option<MixerEdit> {
+    fn queue_level(&mut self, edit: MixerEdit, mut kind: CommitKind) {
+        let control = gesture::edit_control(edit);
+        self.level_commits.retain(|earlier| {
+            if !control.is_some_and(|key| key.matches(earlier.edit, &self.linked_faders)) {
+                return true;
+            }
+            kind = kind.max(earlier.kind);
+            false
+        });
+        self.level_commits.push_back(LevelCommit { edit, kind });
+    }
+
+    fn shown_edits(&self) -> impl Iterator<Item = MixerEdit> + '_ {
         self.preview
-            .as_ref()
+            .iter()
             .map(|preview| preview.edit)
-            .or(self.release.map(|release| release.edit))
-            .or(self.queued_fader)
-            .or(self.in_flight_fader)
+            .chain(self.level_commits.iter().rev().map(|commit| commit.edit))
+            .chain(self.in_flight_fader)
+    }
+
+    fn shown_level(&self, control: gesture::LevelControl) -> Option<MixerEdit> {
+        self.shown_edits().find(|edit| control.matches(*edit, &self.linked_faders))
     }
 
     fn preview_fader(&mut self, edit: impl Into<MixerEdit>, cx: &mut Context<Self>) {
@@ -430,15 +470,14 @@ impl Shell {
         if self.settings_modal.is_some() {
             return;
         }
-        match &mut self.preview {
-            Some(preview) => {
-                if preview.edit == edit {
-                    return;
-                }
-                preview.edit = edit;
-                preview.dirty = true;
+        if let Some(preview) = &mut self.preview {
+            if preview.edit == edit {
+                return;
             }
-            None => self.preview = Some(Preview { edit, dirty: true, sent: None }),
+            preview.edit = edit;
+            preview.dirty = true;
+        } else {
+            self.preview = Some(Preview { edit, dirty: true, sent: None });
         }
         cx.notify();
         self.pump_preview(cx);
@@ -446,7 +485,12 @@ impl Shell {
 
     fn release_preview(&mut self, cx: &mut Context<Self>) {
         if let Some(preview) = self.preview.take() {
-            self.release = Some(Release { edit: preview.edit, previewed: preview.sent.is_some() });
+            let kind = if preview.sent.is_some() {
+                CommitKind::PreviewedRelease
+            } else {
+                CommitKind::Release
+            };
+            self.queue_level(preview.edit, kind);
             self.pump_preview(cx);
         }
     }
@@ -475,27 +519,22 @@ impl Shell {
     }
 
     fn pump_preview(&mut self, cx: &mut Context<Self>) {
-        if self.preview_in_flight.is_some() || self.pending {
+        if self.preview_in_flight.is_some() || self.pending || self.settings_modal.is_some() {
             return;
         }
-        if let Some(release) = self.release.take() {
-            match self.edit_command(release.edit) {
-                Some(command) => {
-                    if self.try_send(command, cx) {
-                        self.in_flight_fader = Some(release.edit);
-                    } else {
-                        self.release = Some(release);
-                    }
-                }
-                None if release.previewed => {
-                    if let Some(command) = self.preview_command(release.edit) {
-                        self.send_preview(command, cx);
-                    }
-                }
-                None => {}
-            }
+        while let Some(commit) = self.level_commits.pop_front() {
             cx.notify();
-            return;
+            if let Some(command) = self.edit_command(commit.edit) {
+                self.in_flight_fader = Some(commit.edit);
+                self.dispatch(command, cx);
+                return;
+            }
+            if commit.kind == CommitKind::PreviewedRelease
+                && let Some(command) = self.preview_command(commit.edit)
+            {
+                self.send_preview(command, cx);
+                return;
+            }
         }
         let Some(preview) = self.preview.as_mut() else {
             return;
@@ -520,37 +559,28 @@ impl Shell {
                 .background_executor()
                 .spawn(async move { Client::new(socket).request(command) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.preview_in_flight = None;
-                if let Err(error) = result {
-                    let _ = this.apply_error(&error);
-                    this.cancel_level_gesture(cx);
-                    cx.notify();
-                }
-                this.pump_preview(cx);
-            });
+            let _ = this.update(cx, |this, cx| this.finish_preview(result, cx));
         })
         .detach();
     }
 
-    fn defer_fader(&mut self, edit: impl Into<MixerEdit>) -> bool {
-        let edit = edit.into();
-        if self.settings_modal.is_some() {
-            return true;
+    fn finish_preview(&mut self, result: Result<Response, ClientError>, cx: &mut Context<Self>) {
+        self.preview_in_flight = None;
+        match result {
+            Ok(Response::Mixer { .. }) => {
+                self.pump_preview(cx);
+                return;
+            }
+            Ok(_) => {
+                self.action_error =
+                    Some("The daemon returned an unexpected preview response.".into());
+            }
+            Err(error) => {
+                self.apply_error(&error);
+            }
         }
-        if !self.pending {
-            return false;
-        }
-        if self.in_flight_fader.is_some() {
-            self.queued_fader = Some(edit);
-        }
-        true
-    }
-
-    fn finish_fader(&mut self, succeeded: bool) -> Option<MixerEdit> {
-        self.in_flight_fader = None;
-        let queued = self.queued_fader.take();
-        succeeded.then_some(queued).flatten()
+        self.discard_level_edits();
+        cx.notify();
     }
 
     fn poll_status(&mut self, cx: &mut Context<Self>) {
@@ -574,6 +604,14 @@ impl Shell {
         .detach();
     }
 
+    fn clear_snapshot(&mut self) {
+        self.discard_level_edits();
+        self.snapshot = None;
+        self.meters = None;
+        self.meter_error = None;
+        self.meters_received = None;
+    }
+
     fn apply_poll_result(&mut self, epoch: u64, result: Result<Response, ClientError>) -> bool {
         self.poll_in_flight = false;
         if self.pending || self.request_epoch != epoch {
@@ -595,18 +633,12 @@ impl Shell {
                 return changed;
             }
             Ok(_) => {
-                self.snapshot = None;
-                self.meters = None;
-                self.meter_error = None;
-                self.meters_received = None;
+                self.clear_snapshot();
                 self.connection_error =
                     Some("The daemon returned an unexpected status response.".to_owned());
             }
             Err(error) => {
-                self.snapshot = None;
-                self.meters = None;
-                self.meter_error = None;
-                self.meters_received = None;
+                self.clear_snapshot();
                 self.connection_error = if self.session_expectation == SessionExpectation::Stopped {
                     None
                 } else {
@@ -617,14 +649,9 @@ impl Shell {
         true
     }
 
-    fn apply_response(&mut self, command: Command, response: Response) {
+    fn apply_response(&mut self, command: Command, response: Response) -> bool {
         match (command, response) {
-            (Command::RouteApplication { .. }, Response::Applications { applications }) => {
-                self.applications = Some(applications);
-                self.applications_received = Some(std::time::Instant::now());
-            }
-            (Command::GetStatus, Response::Status { snapshot })
-            | (Command::Refresh, Response::Refreshed { snapshot }) => {
+            (Command::GetStatus, Response::Status { snapshot }) => {
                 self.snapshot = Some(snapshot);
                 self.hardware_state_stale = false;
             }
@@ -638,8 +665,7 @@ impl Shell {
                 }
                 self.hardware_state_stale = false;
             }
-            (Command::GetMixer, Response::Mixer { mixer })
-            | (
+            (
                 Command::SetMixerRoute { .. }
                 | Command::SetMixerLowLatency { .. }
                 | Command::SetMixerFaders { .. }
@@ -658,13 +684,14 @@ impl Shell {
             }
             _ => {
                 self.action_error = Some("The daemon returned an unexpected response.".to_owned());
-                return;
+                return false;
             }
         }
         if let Some(snapshot) = &self.snapshot {
             self.linked_faders.retain(|id| snapshot.mixer.profile.source(*id).is_some());
         }
         self.connection_error = None;
+        true
     }
 
     fn apply_error(&mut self, error: &ClientError) -> bool {
@@ -683,10 +710,7 @@ impl Shell {
                 return true;
             }
         } else {
-            self.snapshot = None;
-            self.meters = None;
-            self.meter_error = None;
-            self.meters_received = None;
+            self.clear_snapshot();
             self.action_error = None;
             self.connection_error = if self.session_expectation == SessionExpectation::Stopped {
                 None
@@ -732,7 +756,7 @@ impl Render for Shell {
 
 impl Shell {
     fn run_lifecycle(&mut self, action: librewavectl::SessionAction, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.refuse_while_pending(cx) {
             return;
         }
         self.lifecycle_pending = Some(match &action {
@@ -776,10 +800,7 @@ impl Shell {
                 self.lifecycle_message = Some(message);
                 if stopped {
                     self.session_expectation = SessionExpectation::Stopped;
-                    self.snapshot = None;
-                    self.meters = None;
-                    self.meter_error = None;
-                    self.meters_received = None;
+                    self.clear_snapshot();
                     self.connection_error = None;
                 } else if starting {
                     self.session_expectation = SessionExpectation::Connect;
@@ -792,7 +813,7 @@ impl Shell {
     }
 
     fn choose_fragment(&mut self, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.refuse_while_pending(cx) {
             return;
         }
         let selection = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -831,12 +852,6 @@ mod tests {
     pub(super) fn shell_with(snapshot: Snapshot) -> Shell {
         Shell {
             snapshot: Some(snapshot),
-            applications: None,
-            applications_received: None,
-            application_error: None,
-            application_request_epoch: None,
-            channel: None,
-            picked_rule: None,
             installed_applications: applications::Installed::Ready(vec![
                 librewave_platform_linux::desktop_entries::InstalledApplication {
                     id: "org.test.Player".to_owned(),
@@ -846,42 +861,7 @@ mod tests {
                     categories: Vec::new(),
                 },
             ]),
-            meters: None,
-            meter_error: None,
-            meter_request_epoch: None,
-            meters_received: None,
-            pending: false,
-            lifecycle_pending: None,
-            in_flight_fader: None,
-            queued_fader: None,
-            linked_faders: std::collections::BTreeSet::new(),
-            level_gesture: None,
-            wheel_control: None,
-            wheel_travel: 0.,
-            wheel_at: None,
-            scrolled_at: None,
-            input_scroll: gpui::ScrollHandle::new(),
-            scrollbar_grab: None,
-            glow_area: std::rc::Rc::default(),
-            window_visibility: gpui::WindowVisibility::Visible,
-            visibility_subscription: None,
-            wake_subscription: None,
-            socket: std::env::temp_dir().join("librewave-ui-tests-no-daemon.sock"),
-            poll_in_flight: false,
-            request_epoch: 0,
-            action_error: None,
-            connection_error: None,
-            hardware_state_stale: false,
-            suspend_config: None,
-            lifecycle_message: None,
-            session_expectation: SessionExpectation::Connect,
-            settings_modal: None,
-            settings_pane: SettingsPane::Audio,
-            settings_trigger_focus: None,
-            confirmation: None,
-            preview: None,
-            release: None,
-            preview_in_flight: None,
+            ..Shell::with_socket(PathBuf::from("/dev/null/librewave-test.sock"))
         }
     }
 
@@ -1133,8 +1113,8 @@ mod tests {
         assert!(shell.preview_command(hardware).is_none());
         let mut dragging = shell_with(Snapshot::empty());
         dragging.preview = Some(Preview { edit: hardware, dirty: false, sent: None });
-        dragging.queued_fader = Some(edit.into());
-        assert_eq!(dragging.shown_edit(), Some(hardware), "the dragged value wins");
+        dragging.queue_level(edit.into(), CommitKind::Adjustment);
+        assert_eq!(dragging.shown_edits().next(), Some(hardware), "the dragged value wins");
     }
 
     #[test]
@@ -1298,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn linked_level_edits_align_both_faders_and_output_edits_share_the_latest_intent_slot() {
+    fn linked_level_edits_align_both_faders_and_output_edits_show_the_latest_value() {
         let mut snapshot = Snapshot::empty();
         snapshot.mixer.profile = snapshot
             .mixer
@@ -1331,43 +1311,51 @@ mod tests {
         shell.pending = true;
         shell.in_flight_fader = Some(input.into());
         let output = MixerEdit::Output { target: MixTarget::Monitor, fader: FaderGain::MIN };
-        assert!(shell.defer_fader(output));
-        assert_eq!(shell.queued_fader, Some(output));
-        assert_eq!(shell.finish_fader(true), Some(output));
+        shell.queue_level(output, CommitKind::Adjustment);
+        assert_eq!(shell.shown_edits().next(), Some(output));
         assert!(
             matches!(shell.edit_command(output),Some(Command::SetMixerOutput {route,..}) if route.enabled() && route.fader()==FaderGain::MIN)
         );
-        assert!(shell.in_flight_fader.is_none() && shell.queued_fader.is_none());
     }
 
-    #[test]
-    fn repeated_drag_motion_keeps_one_latest_intent_and_cancels_it_on_failure() {
-        let mut shell = shell_with(Snapshot::empty());
-        let before = shell.snapshot.clone();
-        let edit = FaderEdit {
-            source: SYSTEM_SOURCE_ID,
-            target: MixTarget::Stream,
-            fader: FaderGain::MIN,
-        };
-        shell.pending = true;
-        assert!(shell.defer_fader(edit));
-        assert!(shell.queued_fader.is_none());
-        shell.in_flight_fader = Some(edit.into());
-        for step in -120..=24 {
-            assert!(shell.defer_fader(FaderEdit {
-                fader: FaderGain::from_half_decibel_steps(step).expect("step"),
-                ..edit
-            }));
-        }
-        let latest = FaderEdit { fader: FaderGain::MAX, ..edit };
-        assert_eq!(shell.queued_fader, Some(latest.into()));
-        assert_eq!(shell.snapshot, before, "pointer intent cannot replace daemon state");
-        assert_eq!(shell.finish_fader(true), Some(latest.into()));
-        assert!(shell.queued_fader.is_none() && shell.in_flight_fader.is_none());
-        shell.in_flight_fader = Some(edit.into());
-        shell.defer_fader(latest);
-        assert!(shell.finish_fader(false).is_none());
-        assert!(shell.queued_fader.is_none() && shell.in_flight_fader.is_none());
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn repeated_adjustments_keep_one_intent_and_cancel_it_on_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
+        view.update(cx, |shell, cx| {
+            let before = shell.snapshot.clone();
+            let edit = FaderEdit {
+                source: SYSTEM_SOURCE_ID,
+                target: MixTarget::Stream,
+                fader: FaderGain::MIN,
+            };
+            shell.pending = true;
+            shell.send_fader(edit, cx);
+            assert!(shell.level_commits.is_empty());
+            assert!(shell.action_error.take().is_some());
+            shell.in_flight_fader = Some(edit.into());
+            for step in -120..=24 {
+                shell.send_fader(
+                    FaderEdit {
+                        fader: FaderGain::from_half_decibel_steps(step).expect("step"),
+                        ..edit
+                    },
+                    cx,
+                );
+            }
+            assert_eq!(shell.level_commits.len(), 1);
+            assert_eq!(
+                shell.shown_edits().next(),
+                Some(FaderEdit { fader: FaderGain::MAX, ..edit }.into())
+            );
+            assert_eq!(shell.snapshot, before, "pointer intent cannot replace daemon state");
+            let command = shell.edit_command(edit.into()).expect("first change");
+            shell.finish_command(command, Err(ClientError::PermissionDenied), cx);
+            assert!(shell.level_commits.is_empty() && shell.in_flight_fader.is_none());
+            assert_eq!(shell.request_epoch, 0);
+        });
     }
 
     #[test]
@@ -1449,16 +1437,19 @@ mod tests {
                 message: "daemon stopped".to_owned(),
             }),
         ));
+        assert!(!shell.poll_in_flight);
         assert!(shell.snapshot.is_none());
         assert!(shell.connection_error.is_some());
 
         shell.poll_in_flight = true;
         shell.request_epoch = 1;
         assert!(!shell.apply_poll_result(0, Ok(Response::Status { snapshot: Snapshot::empty() }),));
+        assert!(!shell.poll_in_flight);
         assert!(shell.snapshot.is_none());
 
         shell.poll_in_flight = true;
         assert!(shell.apply_poll_result(1, Ok(Response::Status { snapshot: Snapshot::empty() }),));
+        assert!(!shell.poll_in_flight);
         assert!(shell.snapshot.is_some());
         assert!(shell.connection_error.is_none());
     }
@@ -1467,9 +1458,12 @@ mod tests {
     fn unchanged_status_does_not_redraw_and_changed_status_does() {
         let snapshot = Snapshot::empty();
         let mut shell = shell_with(snapshot.clone());
+        shell.poll_in_flight = true;
         assert!(!shell.apply_poll_result(0, Ok(Response::Status { snapshot: snapshot.clone() })));
+        assert!(!shell.poll_in_flight);
         let mut changed = snapshot;
         changed.generation = 1;
+        shell.poll_in_flight = true;
         assert!(shell.apply_poll_result(0, Ok(Response::Status { snapshot: changed.clone() })));
         assert_eq!(shell.snapshot, Some(changed));
         assert!(!shell.poll_in_flight);
@@ -1543,7 +1537,7 @@ mod tests {
         );
         cx.simulate_click(at, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
-            assert!(view.release.is_none(), "a click must not round a physical reading");
+            assert!(view.level_commits.is_empty(), "a click must not round a physical reading");
         });
         let track = cx.debug_bounds("fader-1-monitor").expect("monitor fader");
         let travel = track.size.height - px(16.);
@@ -1555,7 +1549,7 @@ mod tests {
         cx.simulate_mouse_up(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
             assert_eq!(
-                view.release.expect("queued").edit,
+                view.level_commits.front().expect("queued").edit,
                 MixerEdit::Input(FaderEdit {
                     source: librewave_core::MICROPHONE_SOURCE_ID,
                     target: MixTarget::Monitor,
@@ -1566,13 +1560,16 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-tests")]
+    fn stalled_preview() -> Shell {
+        let mut shell = shell_with(Snapshot::empty());
+        shell.preview_in_flight = Some(std::time::Instant::now());
+        shell
+    }
+
+    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_level_drag_follows_the_pointer_and_ends_on_release(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut shell = shell_with(Snapshot::empty());
-            shell.preview_in_flight = Some(std::time::Instant::now());
-            shell
-        });
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
         let fader = cx.debug_bounds("fader-1-monitor").expect("Microphone Monitor fader");
         let top = gpui::point(fader.center().x, fader.top() + gpui::px(1.));
         let control =
@@ -1595,7 +1592,7 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.level_gesture, None);
             assert!(view.preview.is_none());
-            let release = view.release.expect("the release waits for the preview");
+            let release = view.level_commits.front().expect("the release waits for the preview");
             assert!(matches!(
                 release.edit,
                 MixerEdit::Input(FaderEdit { fader, .. }) if fader == FaderGain::MIN
@@ -1706,18 +1703,54 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-tests")]
+    fn respond_to_levels(
+        shell: &mut Shell,
+        count: usize,
+        mut respond: impl FnMut(Command) -> Result<Response, IpcError> + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        use librewave_platform_linux::ipc::{PeerCredentialPolicy, handle_connection};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let socket = std::env::temp_dir().join(format!(
+            "librewave-levels-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = UnixListener::bind(&socket).expect("test socket");
+        shell.socket = socket.clone();
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                let (stream, _) = listener.accept().expect("accept level");
+                handle_connection(stream, PeerCredentialPolicy::current_user(), &mut respond)
+                    .expect("reply");
+            }
+            std::fs::remove_file(socket).expect("remove socket");
+        })
+    }
+
+    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
-    fn a_new_press_keeps_the_commit_of_a_released_drag(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut shell = shell_with(Snapshot::empty());
-            shell.preview_in_flight = Some(std::time::Instant::now());
-            shell
+    fn two_releases_during_a_preview_save_both_faders_in_order(cx: &mut gpui::TestAppContext) {
+        let mut shell = stalled_preview();
+        let mut mixer = Snapshot::empty().mixer;
+        let mut expected = [(1, MixTarget::Monitor), (2, MixTarget::Stream)].into_iter();
+        let server = respond_to_levels(&mut shell, 2, move |command| {
+            let Command::SetMixerRoute { source, target, expected_generation, route } = command
+            else {
+                panic!("expected a route change, got {command:?}");
+            };
+            assert_eq!(Some((source.get(), target)), expected.next());
+            assert_eq!(expected_generation, mixer.generation());
+            mixer.profile = mixer.profile.with_route(source, target, route).expect("save");
+            Ok(Response::MixerChanged { mixer: mixer.clone() })
         });
+        let (view, cx) = cx.add_window_view(|_, _| shell);
         press_and_release(cx, "fader-1-monitor");
         let fader = cx.debug_bounds("fader-2-stream").expect("second fader");
         cx.simulate_mouse_down(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
-            let release = view.release.expect("the first commit still waits");
+            let release = view.level_commits.front().expect("the first commit still waits");
             assert!(matches!(
                 release.edit,
                 MixerEdit::Input(FaderEdit { source, .. }) if source == SourceId::new(1)
@@ -1728,16 +1761,92 @@ mod tests {
                 MixerEdit::Input(FaderEdit { source, .. }) if source == SourceId::new(2)
             ));
         });
+        cx.simulate_mouse_up(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        view.update(cx, |view, cx| {
+            assert_eq!(view.level_commits.len(), 2);
+            view.finish_preview(Ok(Response::Mixer { mixer: Snapshot::empty().mixer }), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let profile = &view.snapshot.as_ref().expect("saved").mixer.profile;
+            assert_eq!(profile.generation, MixerGeneration(2));
+            for (id, lane) in [(1, MixTarget::Monitor), (2, MixTarget::Stream)] {
+                let route = profile.source(SourceId::new(id)).expect("source").controls.route(lane);
+                assert_eq!(route.fader(), FaderGain::from_decibels(-24.).expect("middle"));
+            }
+            assert!(view.level_commits.is_empty() && view.in_flight_fader.is_none());
+            assert!(view.action_error.is_none());
+        });
+        server.join().expect("server");
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn a_link_change_cannot_retarget_pending_releases(cx: &mut gpui::TestAppContext) {
+        for linked in [false, true] {
+            let mut shell = stalled_preview();
+            if linked {
+                shell.linked_faders.insert(SYSTEM_SOURCE_ID);
+            }
+            let mut mixer = Snapshot::empty().mixer;
+            let server =
+                respond_to_levels(&mut shell, if linked { 1 } else { 2 }, move |command| {
+                    mixer.profile = match command {
+                        Command::SetMixerRoute { source, target, route, .. } if !linked => {
+                            mixer.profile.with_route(source, target, route)
+                        }
+                        Command::SetMixerFaders { source, monitor, stream, .. } if linked => {
+                            mixer.profile.with_faders(source, monitor, stream)
+                        }
+                        _ => panic!("unexpected change: {command:?}"),
+                    }
+                    .expect("save levels");
+                    Ok(Response::MixerChanged { mixer: mixer.clone() })
+                });
+            let (view, cx) = cx.add_window_view(|_, _| shell);
+            press_and_release(cx, "fader-2-monitor");
+            let stream = cx.debug_bounds("fader-2-stream").expect("stream");
+            cx.simulate_click(
+                gpui::point(stream.center().x, stream.bottom() - px(1.)),
+                gpui::Modifiers::none(),
+            );
+            let toggle = |cx: &mut gpui::VisualTestContext, selector| {
+                let link = cx.debug_bounds(selector).expect("link");
+                cx.simulate_click(link.center(), gpui::Modifiers::none());
+            };
+            toggle(cx, "linked-faders-2");
+            toggle(cx, "linked-faders-1");
+            view.update(cx, |view, cx| {
+                assert_eq!(view.linked_faders.contains(&SYSTEM_SOURCE_ID), linked);
+                assert!(view.linked_faders.contains(&SourceId::new(1)));
+                assert_eq!(view.level_commits.len(), if linked { 1 } else { 2 });
+                view.finish_preview(Ok(Response::Mixer { mixer: Snapshot::empty().mixer }), cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let profile = &view.snapshot.as_ref().expect("saved").mixer.profile;
+                let controls = profile.source(SYSTEM_SOURCE_ID).expect("system").controls;
+                assert_eq!(controls.stream().fader(), FaderGain::MIN);
+                let monitor = if linked {
+                    FaderGain::MIN
+                } else {
+                    FaderGain::from_decibels(-24.).expect("middle")
+                };
+                assert_eq!(controls.monitor().fader(), monitor);
+                assert!(view.action_error.is_none() && view.level_commits.is_empty());
+            });
+            server.join().expect("server");
+            toggle(cx, "linked-faders-2");
+            view.read_with(cx, |view, _| {
+                assert_ne!(view.linked_faders.contains(&SYSTEM_SOURCE_ID), linked);
+            });
+        }
     }
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_cancelled_drag_is_never_committed_later(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| {
-            let mut shell = shell_with(Snapshot::empty());
-            shell.preview_in_flight = Some(std::time::Instant::now());
-            shell
-        });
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
         let fader = cx.debug_bounds("fader-1-monitor").expect("fader");
         cx.simulate_mouse_down(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_settings(window, cx)));
@@ -1747,7 +1856,7 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(view.level_gesture.is_none());
             assert!(view.preview.is_none());
-            assert!(view.release.is_none(), "nothing waits to commit");
+            assert!(view.level_commits.is_empty(), "nothing waits to commit");
         });
     }
 
@@ -1786,24 +1895,257 @@ mod tests {
             shell
         });
         view.update(cx, |view, cx| {
-            view.release = Some(Release { edit: edit(1, FaderGain::MIN), previewed: true });
+            view.queue_level(edit(1, FaderGain::MIN), CommitKind::PreviewedRelease);
             view.send_fader(edit(2, FaderGain::MAX), cx);
-            assert!(view.release.is_some());
+            assert_eq!(view.level_commits.len(), 2);
             view.send_fader(edit(1, FaderGain::MAX), cx);
-            assert!(view.release.is_none());
-            assert_eq!(view.queued_fader, Some(edit(1, FaderGain::MAX)));
+            assert_eq!(view.level_commits.len(), 2);
+            assert_eq!(view.level_commits[0].edit, edit(2, FaderGain::MAX));
+            assert_eq!(view.level_commits[1].edit, edit(1, FaderGain::MAX));
+            assert!(view.level_commits[1].kind == CommitKind::PreviewedRelease);
         });
     }
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn a_failed_preview_ends_the_level_drag(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
+        let mut shell = stalled_preview();
+        let server = respond_to_levels(&mut shell, 1, |command| {
+            assert!(matches!(command, Command::PreviewMixer { .. }));
+            Err(IpcError { kind: IpcErrorKind::InvalidRequest, message: "preview rejected".into() })
+        });
+        let (view, cx) = cx.add_window_view(|_, _| shell);
         let fader = cx.debug_bounds("fader-1-monitor").expect("Microphone Monitor fader");
         cx.simulate_mouse_down(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        view.update(cx, |view, cx| {
+            assert!(view.level_gesture.is_some());
+            assert!(view.preview.is_some() && view.preview_in_flight.is_some());
+            view.finish_preview(Ok(Response::Mixer { mixer: Snapshot::empty().mixer }), cx);
+            assert!(view.preview_in_flight.is_some());
+        });
+        cx.run_until_parked();
         view.read_with(cx, |view, _| {
-            assert_eq!(view.level_gesture, None);
-            assert!(view.preview.is_none());
+            assert!(
+                view.action_error.as_deref().is_some_and(|text| text.contains("preview rejected"))
+            );
+            assert!(view.level_gesture.is_none());
+            assert!(view.preview.is_none() && view.preview_in_flight.is_none());
+        });
+        cx.simulate_mouse_up(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 0));
+        server.join().expect("server");
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn mismatched_replies_never_acknowledge_queued_levels(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
+        press_and_release(cx, "fader-1-monitor");
+        view.update(cx, |view, cx| {
+            assert_eq!(view.level_commits.len(), 1);
+            view.finish_preview(Ok(Response::AudioAccessChecked), cx);
+            assert!(view.action_error.take().is_some());
+            assert!(view.level_commits.is_empty());
+            assert_eq!(view.request_epoch, 0);
+
+            let edit = MixerEdit::Output { target: MixTarget::Stream, fader: FaderGain::MIN };
+            let command = view.edit_command(edit).expect("output");
+            view.pending = true;
+            view.in_flight_fader = Some(edit);
+            view.send_fader(
+                MixerEdit::Output { target: MixTarget::Monitor, fader: FaderGain::MIN },
+                cx,
+            );
+            assert_eq!(view.level_commits.len(), 1);
+            view.finish_command(command, Ok(Response::AudioAccessChecked), cx);
+            assert!(view.action_error.is_some());
+            assert!(view.level_commits.is_empty() && view.in_flight_fader.is_none());
+            assert_eq!(view.request_epoch, 0);
+        });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn pending_clicks_show_why_mutes_and_assignments_did_not_run(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut shell = shell_with(snapshot_with_controls(DeviceWriteAccess::Ready));
+            shell.pending = true;
+            shell
+        });
+        let toggle = "fader-1-monitor-toggle";
+        for control in [toggle, "mute-microphone", "app-installed-0"] {
+            if control == "app-installed-0" {
+                let edit = cx.debug_bounds("edit-input-2").expect("system settings");
+                cx.simulate_click(edit.center(), gpui::Modifiers::none());
+            }
+            let bounds = cx.debug_bounds(control).expect(control);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            let feedback = cx.debug_bounds("action-error").expect("feedback");
+            assert!(feedback.top() >= px(TITLEBAR), "{control}");
+            if let Some(menu) = cx.debug_bounds("channel-menu") {
+                assert!(feedback.bottom() <= menu.top(), "{feedback:?} is behind {menu:?}");
+            }
+            view.update(cx, |view, cx| {
+                assert!(view.pending && view.lifecycle_pending.is_none());
+                assert_eq!(view.request_epoch, 0);
+                assert!(view.action_error.take().is_some());
+                cx.notify();
+            });
+        }
+        cx.simulate_keystrokes("escape");
+        view.update(cx, |view, cx| {
+            view.pending = false;
+            cx.notify();
+        });
+        let mute = cx.debug_bounds(toggle).expect("available mute");
+        cx.simulate_click(mute.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 1));
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn a_refused_mute_stays_visible_when_the_page_is_scrolled(cx: &mut gpui::TestAppContext) {
+        for (width, previous) in [(850., true), (850., false), (920., true)] {
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut shell = shell_with(Snapshot::empty());
+                shell.pending = true;
+                shell.action_error = previous.then(|| "Previous error".into());
+                shell
+            });
+            cx.simulate_resize(gpui::size(px(width), px(650.)));
+            let initial = cx.debug_bounds("mixer").expect("mixer");
+            wheel(cx, gpui::point(px(width - 10.), px(350.)), 0., -2000.);
+            assert!(cx.debug_bounds("mixer").expect("mixer").top() < initial.top());
+            let mute = cx.debug_bounds("output-stream-mute").expect("mute");
+            assert!(mute.top() >= px(TITLEBAR) && mute.bottom() <= px(650.));
+            cx.simulate_click(mute.center(), gpui::Modifiers::none());
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.request_epoch, 0);
+                assert!(view.action_error.as_deref().is_some_and(|s| s.contains("try again")));
+            });
+            let banner = cx.debug_bounds("action-error").expect("feedback");
+            assert!(
+                banner.top() >= px(TITLEBAR) && banner.bottom() <= px(650.),
+                "hidden feedback at {width}: {banner:?}"
+            );
+            let dismiss = cx.debug_bounds("dismiss-error").expect("dismiss");
+            cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+            assert!(cx.debug_bounds("action-error").is_none());
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn a_banner_cannot_move_the_track_under_a_held_fader(cx: &mut gpui::TestAppContext) {
+        for existing in [false, true] {
+            let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
+            cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+            if existing {
+                let mute = cx.debug_bounds("fader-2-monitor-toggle").expect("mute");
+                cx.simulate_click(mute.center(), gpui::Modifiers::none());
+                assert!(cx.debug_bounds("action-error").is_some());
+            }
+            let track = cx.debug_bounds("fader-1-monitor").expect("track");
+            let start = track.center();
+            let moved = gpui::point(start.x + px(1.), start.y);
+            cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
+            cx.simulate_keystrokes("up");
+            cx.simulate_mouse_move(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+            cx.simulate_mouse_up(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+            view.read_with(cx, |view, _| {
+                let release = view.level_commits.front().expect("held then released");
+                let MixerEdit::Input(edit) = release.edit else { panic!("input fader") };
+                assert_eq!(edit.fader, FaderGain::from_decibels(-24.).expect("middle"));
+            });
+            assert_eq!(cx.debug_bounds("action-error").is_some(), existing);
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn alternating_linked_wheel_steps_start_from_the_displayed_level(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut shell = shell_with(Snapshot::empty());
+            shell.pending = true;
+            shell.linked_faders.insert(SYSTEM_SOURCE_ID);
+            shell.in_flight_fader = Some(
+                FaderEdit {
+                    source: SYSTEM_SOURCE_ID,
+                    target: MixTarget::Monitor,
+                    fader: FaderGain::from_decibels(-10.).expect("initial level"),
+                }
+                .into(),
+            );
+            shell
+        });
+        for (key, expected) in [("fader-2-stream", -9.), ("fader-2-monitor", -8.)] {
+            let at = cx.debug_bounds(key).expect("linked fader").center();
+            wheel(cx, at, 0., 24.);
+            view.read_with(cx, |view, _| {
+                let Some(MixerEdit::Input(input)) = view.shown_edits().next() else {
+                    panic!("expected input level");
+                };
+                assert_eq!(input.fader, FaderGain::from_decibels(expected).expect("next level"));
+            });
+        }
+        view.read_with(cx, |view, _| assert_eq!(view.level_commits.len(), 1));
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn an_automatic_save_keeps_a_refused_mute_visible(cx: &mut gpui::TestAppContext) {
+        let mut shell = stalled_preview();
+        let server = respond_to_levels(&mut shell, 1, |command| {
+            let Command::SetMixerRoute { source, target, route, .. } = command else {
+                panic!("expected a level change");
+            };
+            assert!(route.enabled());
+            let profile = MixerProfile::default().with_route(source, target, route).expect("save");
+            Ok(Response::MixerChanged { mixer: MixerSnapshot::inactive(profile) })
+        });
+        let (view, cx) = cx.add_window_view(|_, _| shell);
+        press_and_release(cx, "fader-1-monitor");
+        let mute = cx.debug_bounds("fader-2-monitor-toggle").expect("mute");
+        cx.simulate_click(mute.center(), gpui::Modifiers::none());
+        view.update(cx, |view, cx| {
+            assert_eq!(view.request_epoch, 0);
+            assert!(view.action_error.is_some());
+            view.finish_preview(Ok(Response::Mixer { mixer: Snapshot::empty().mixer }), cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.request_epoch, 1);
+            assert!(view.level_commits.is_empty() && !view.pending);
+            assert!(view.action_error.is_some());
+        });
+        assert!(cx.debug_bounds("action-error").is_some());
+        server.join().expect("server");
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn resetting_the_mixer_in_settings_discards_prior_releases(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
+        press_and_release(cx, "fader-1-monitor");
+        let at = cx.debug_bounds("fader-1-monitor").expect("fader").center();
+        wheel(cx, at, 0., 24.);
+        cx.simulate_keystrokes("ctrl-,");
+        view.update(cx, |view, cx| {
+            assert!(view.settings_modal.is_some());
+            view.finish_preview(Ok(Response::Mixer { mixer: Snapshot::empty().mixer }), cx);
+            assert_eq!(view.level_commits.len(), 1);
+            view.finish_command(
+                Command::ResetMixer { expected_generation: MixerGeneration(0) },
+                Ok(Response::MixerChanged { mixer: Snapshot::empty().mixer }),
+                cx,
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |view, _| {
+            assert!(view.settings_modal.is_none() && view.level_commits.is_empty());
+            assert_eq!(view.request_epoch, 0);
         });
     }
 
@@ -1833,7 +2175,9 @@ mod tests {
         cx.simulate_event(gpui::KeyUpEvent { keystroke: enter.clone() });
         assert!(!linked(cx), "a press and release toggles once");
         press(cx, false);
+        assert!(linked(cx));
         press(cx, true);
+        assert!(linked(cx), "the first held event must not toggle");
         press(cx, true);
         assert!(linked(cx), "held repeats do not toggle again");
     }
@@ -1936,18 +2280,18 @@ mod tests {
             let edit = MixerEdit::Output { target: MixTarget::Monitor, fader: FaderGain::MIN };
             shell.pending = true;
             shell.in_flight_fader = Some(edit);
-            shell.queued_fader = Some(edit);
+            shell.queue_level(edit, CommitKind::Adjustment);
             shell
         });
         cx.simulate_keystrokes("ctrl-,");
         cx.update(|_, cx| {
             view.update(cx, |view, _| {
-                assert!(view.queued_fader.is_none());
-                assert!(view.finish_fader(true).is_none());
+                assert!(view.level_commits.is_empty());
+                assert_eq!(view.request_epoch, 0);
             });
         });
         cx.simulate_keystrokes("escape");
-        assert!(view.read_with(cx, |view, _| view.queued_fader.is_none()));
+        assert!(view.read_with(cx, |view, _| view.level_commits.is_empty()));
     }
 
     #[cfg(feature = "gpui-tests")]
@@ -2010,7 +2354,7 @@ mod tests {
             assert!(view.settings_modal.is_none());
             assert_eq!(view.snapshot, before);
             assert!(!view.pending);
-            assert!(view.in_flight_fader.is_none() && view.queued_fader.is_none());
+            assert!(view.in_flight_fader.is_none() && view.level_commits.is_empty());
         });
     }
 }
