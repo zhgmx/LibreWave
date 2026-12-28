@@ -40,16 +40,21 @@ impl Installed {
         }
     }
 
-    fn find(&self, application: ApplicationId) -> Option<&InstalledApplication> {
+    fn find(
+        &self,
+        application: ApplicationId,
+        accepts: impl Fn(&str) -> bool,
+    ) -> Option<&InstalledApplication> {
         let list = self.list();
         match application {
             ApplicationId::Desktop(id) => list
                 .iter()
                 .find(|app| app.id == id.as_str())
-                .or_else(|| list.iter().find(|app| app.id.eq_ignore_ascii_case(id.as_str()))),
-            ApplicationId::Executable(name) => {
-                list.iter().find(|app| app.executable.as_deref() == Some(name.as_str()))
-            }
+                .or_else(|| list.iter().find(|app| app.id.eq_ignore_ascii_case(id.as_str())))
+                .filter(|app| accepts(&app.name)),
+            ApplicationId::Executable(name) => list
+                .iter()
+                .find(|app| app.executable.as_deref() == Some(name.as_str()) && accepts(&app.name)),
         }
     }
 }
@@ -85,6 +90,25 @@ fn kind_of(application: ApplicationId) -> (RuleKind, InputName) {
         ApplicationId::Desktop(name) => (RuleKind::Desktop, name),
         ApplicationId::Executable(name) => (RuleKind::Executable, name),
     }
+}
+
+fn rule_detail(
+    application: ApplicationId,
+    streams: Option<usize>,
+    elsewhere: Option<&str>,
+) -> String {
+    let (kind, id) = kind_of(application);
+    let mut detail = format!("{} · {}", kind.label(), id.as_str());
+    if let Some(count) = streams {
+        detail.push_str(" · ");
+        detail.push_str(&count.to_string());
+        detail.push_str(if count == 1 { " stream" } else { " streams" });
+    }
+    if let Some(place) = elsewhere {
+        detail.push_str(" · ");
+        detail.push_str(place);
+    }
+    detail
 }
 
 enum AppRow {
@@ -517,7 +541,7 @@ impl Shell {
             .child(self.custom_entry(channel, cx))
             .child(Self::application_list(rows, snapshot.mixer.generation(), channel, cx))
             .child(div().h(px(NOTE_HEIGHT)).flex().items_center().child(
-                self.routing_note().unwrap_or_else(|| {
+                self.routing_note(channel.source).unwrap_or_else(|| {
                     div().px(px(SPACE_LG)).child(PickerShortcuts {
                         search: channel.search.clone(),
                         name: channel.name.clone(),
@@ -614,10 +638,12 @@ impl Shell {
         let mut rows = Vec::with_capacity(self.installed_applications.list().len() + 3);
         let here = rules.iter().filter(|rule| rule.source == source).enumerate().filter_map(
             |(index, rule)| {
-                let (kind, id) = kind_of(rule.application);
-                let installed = self.installed_applications.find(rule.application);
+                let (_, id) = kind_of(rule.application);
+                let detail = rule_detail(rule.application, None, None);
+                let installed = self
+                    .installed_applications
+                    .find(rule.application, |name| matches(name, &detail));
                 let name = installed.map_or_else(|| id.as_str().to_owned(), |app| app.name.clone());
-                let detail = format!("{} · {}", kind.label(), id.as_str());
                 matches(&name, &detail).then(|| Choice {
                     index,
                     application: rule.application,
@@ -631,14 +657,31 @@ impl Shell {
         let active = self.active_choices(snapshot, source, &matches, &assigned_elsewhere);
         AppRow::section(&mut rows, "Active", active);
 
-        let installed =
-            self.installed_applications.list().iter().enumerate().filter_map(|(index, app)| {
-                if !matches(&app.name, &app.id) {
-                    return None;
-                }
-                let application = ApplicationId::Desktop(InputName::try_new(&app.id).ok()?);
-                if rules.iter().any(|r| r.application == application && r.source == source)
-                    || self.is_playing(application, app)
+        let mut listed: std::collections::HashSet<_> = rules
+            .iter()
+            .filter(|rule| rule.source == source)
+            .map(|rule| rule.application)
+            .collect();
+        if let Some(ApplicationSnapshot::Ready { applications, .. }) = &self.applications {
+            listed.extend(applications.iter().map(|app| app.id));
+        }
+        let installed = self
+            .installed_applications
+            .list()
+            .iter()
+            .enumerate()
+            .flat_map(|(index, app)| {
+                let desktop = InputName::try_new(&app.id).ok().map(ApplicationId::Desktop);
+                let binary = app
+                    .executable
+                    .as_deref()
+                    .and_then(|name| InputName::try_new(name).ok())
+                    .map(ApplicationId::Executable);
+                desktop.into_iter().chain(binary).map(move |id| (index, app, id))
+            })
+            .filter_map(|(index, app, application)| {
+                if !matches(&app.name, kind_of(application).1.as_str())
+                    || !listed.insert(application)
                 {
                     return None;
                 }
@@ -710,17 +753,6 @@ impl Shell {
         .px(px(SPACE_SM))
     }
 
-    fn is_playing(&self, application: ApplicationId, entry: &InstalledApplication) -> bool {
-        let Some(ApplicationSnapshot::Ready { applications, .. }) = &self.applications else {
-            return false;
-        };
-        applications.iter().any(|playing| {
-            playing.id == application
-                || matches!(playing.id, ApplicationId::Executable(name)
-                    if entry.executable.as_deref() == Some(name.as_str()))
-        })
-    }
-
     fn active_choices(
         &self,
         snapshot: &Snapshot,
@@ -746,15 +778,18 @@ impl Shell {
                         !rules.iter().any(|r| r.application == app.id && r.source == source)
                     })
                     .filter_map(|(index, app)| {
-                        let streams = if app.streams == 1 {
-                            "1 stream".to_owned()
-                        } else {
-                            format!("{} streams", app.streams)
-                        };
-                        let detail = assigned_elsewhere(app.id)
-                            .map_or(streams.clone(), |place| format!("{streams} · {place}"));
+                        let detail = rule_detail(
+                            app.id,
+                            Some(app.streams),
+                            assigned_elsewhere(app.id).as_deref(),
+                        );
                         let name = app.name.as_str().to_owned();
-                        matches(&name, &detail).then(|| Choice {
+                        let visible = matches(&name, &detail)
+                            || self
+                                .installed_applications
+                                .find(app.id, |alias| matches(alias, &detail))
+                                .is_some();
+                        visible.then(|| Choice {
                             index,
                             application: app.id,
                             listing: Listing::Active { name, detail, blocked: app.move_blocked },
@@ -776,6 +811,7 @@ impl Shell {
     ) -> Stateful<Div> {
         let ChoiceId { application, assigned_here: assigned } = choice.identity();
         let (kind, id) = kind_of(application);
+        let installed_detail;
         let (section, name, detail, hint) = match &choice.listing {
             Listing::Assigned { name, detail } => {
                 ("assigned", name, detail, "Forget this assignment")
@@ -792,23 +828,28 @@ impl Shell {
             ),
             Listing::Installed { elsewhere } => {
                 let app = &self.installed_applications.list()[choice.index];
-                (
-                    "installed",
-                    &app.name,
-                    elsewhere.as_ref().unwrap_or(&app.id),
-                    "Assign to this channel when it plays",
-                )
+                installed_detail = rule_detail(application, None, elsewhere.as_deref());
+                let (section, hint) = match kind {
+                    RuleKind::Desktop => ("installed", "Assign streams reporting this app ID"),
+                    RuleKind::Executable => {
+                        ("executable", "Assign all streams reporting this executable name")
+                    }
+                };
+                (section, &app.name, &installed_detail, hint)
             }
         };
         let entry = match choice.listing {
             Listing::Installed { .. } => Some(&self.installed_applications.list()[choice.index]),
-            _ => self.installed_applications.find(application),
+            Listing::Assigned { .. } => {
+                self.installed_applications.find(application, |entry| entry == name)
+            }
+            Listing::Active { .. } => self.installed_applications.find(application, |_| true),
         };
         let index = choice.index;
         let row = div()
             .id(format!("app-{section}-{kind:?}-{}", id.as_str()))
             .debug_selector(move || format!("app-{section}-{index}"))
-            .aria_label(format!("{hint}: {name}"))
+            .aria_label(format!("{hint}. {detail}. {name}"))
             .w_full()
             .h(px(ROW_HEIGHT))
             .px(px(SPACE_SM))
@@ -975,12 +1016,14 @@ impl Shell {
         }))
     }
 
-    fn routing_note(&self) -> Option<Div> {
+    fn routing_note(&self, channel: SourceId) -> Option<Div> {
         let text = match &self.applications {
             Some(ApplicationSnapshot::Ready { movement, route, unidentified_streams, .. }) => {
                 if *movement != ApplicationMovement::Allowed {
                     Some((WARNING, "WirePlumber does not allow streams to move.".to_owned()))
-                } else if let Some(route) = route {
+                } else if let Some(route) = route.as_ref().filter(|route| {
+                    !matches!(route, ApplicationRoute::Verified { source, .. } if *source != channel)
+                }) {
                     Some(match route {
                         ApplicationRoute::Pending { .. } => {
                             (MUTED, "Moving the application audio…".to_owned())
@@ -1016,6 +1059,7 @@ impl Shell {
         };
         text.map(|(color, text)| {
             div()
+                .debug_selector(|| "routing-note".to_owned())
                 .px(px(SPACE_LG))
                 .truncate()
                 .text_size(px(CAPTION))
@@ -1054,25 +1098,109 @@ mod tests {
     use crate::app::tests::shell_with;
 
     #[cfg(feature = "gpui-tests")]
-    #[gpui::test]
-    fn tab_wrap_reaches_both_ends_of_a_software_channel(cx: &mut gpui::TestAppContext) {
+    fn with_music() -> Snapshot {
         let mut snapshot = Snapshot::empty();
         snapshot.mixer.profile = snapshot
             .mixer
             .profile
             .with_input(InputName::try_new("Music").expect("name"))
             .expect("input");
-        let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
-        let edit = cx.debug_bounds("edit-input-3").expect("edit");
-        cx.simulate_click(edit.center(), gpui::Modifiers::none());
-        cx.simulate_keystrokes("tab tab tab tab tab");
-        cx.update(|window, cx| {
-            let menu = view.read(cx).channel.as_ref().expect("open menu");
-            assert!(menu.name.as_ref().expect("name").read(cx).focus.is_focused(window));
+        snapshot
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    fn assign_player(view: &Entity<Shell>, cx: &mut gpui::VisualTestContext) {
+        view.update(cx, |view, cx| {
+            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
+            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
+            mixer.profile = mixer
+                .profile
+                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
+                .expect("assignment");
+            cx.notify();
         });
-        cx.simulate_keystrokes("shift-tab enter");
-        assert!(cx.debug_bounds("confirmation").is_some());
-        view.read_with(cx, |shell, _| assert_eq!(shell.request_epoch, 0));
+        cx.run_until_parked();
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    fn playing(application: ApplicationId, route: Option<ApplicationRoute>) -> ApplicationSnapshot {
+        ApplicationSnapshot::Ready {
+            generation: librewave_core::ApplicationGeneration {
+                daemon: [1; 16],
+                epoch: 2,
+                revision: 3,
+            },
+            applications: vec![librewave_core::Application {
+                id: application,
+                name: InputName::try_new("Test Player").expect("name"),
+                streams: 1,
+                move_blocked: false,
+                source: Some(librewave_core::SYSTEM_SOURCE_ID),
+            }],
+            movement: ApplicationMovement::Allowed,
+            route,
+            unidentified_streams: 0,
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn verified_audio_only_appears_in_its_destination_menu(cx: &mut gpui::TestAppContext) {
+        let application = ApplicationId::Executable(InputName::try_new("player").expect("binary"));
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut snapshot = with_music();
+            snapshot.mixer.runtime = librewave_core::MixerRuntimeState::Active;
+            let mut shell = shell_with(snapshot);
+            shell.applications = Some(playing(
+                application,
+                Some(ApplicationRoute::Verified {
+                    application,
+                    source: librewave_core::SYSTEM_SOURCE_ID,
+                }),
+            ));
+            shell
+        });
+        for (source, visible) in
+            [(librewave_core::SYSTEM_SOURCE_ID, true), (SourceId::new(3), false)]
+        {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.open_channel(source, window, cx);
+                    cx.notify();
+                });
+            });
+            assert!(cx.debug_bounds("channel-menu").is_some());
+            assert_eq!(cx.debug_bounds("routing-note").is_some(), visible, "{source}");
+            cx.simulate_keystrokes("escape");
+            view.read_with(cx, |view, _| assert!(view.channel.is_none()));
+        }
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn tab_wrap_reaches_both_ends_of_a_software_channel(cx: &mut gpui::TestAppContext) {
+        for (binary, steps) in
+            [(None, "tab tab tab tab tab"), (Some("player"), "tab tab tab tab tab tab")]
+        {
+            let (view, cx) = cx.add_window_view(|_, _| {
+                let mut shell = shell_with(with_music());
+                let Installed::Ready(apps) = &mut shell.installed_applications else {
+                    panic!("installed")
+                };
+                apps[0].executable = binary.map(str::to_owned);
+                shell
+            });
+            let edit = cx.debug_bounds("edit-input-3").expect("edit");
+            cx.simulate_click(edit.center(), gpui::Modifiers::none());
+            cx.simulate_keystrokes(steps);
+            cx.update(|window, cx| {
+                let menu = view.read(cx).channel.as_ref().expect("open menu");
+                assert!(menu.name.as_ref().expect("name").read(cx).focus.is_focused(window));
+            });
+            cx.simulate_keystrokes("shift-tab enter");
+            assert!(cx.debug_bounds("confirmation").is_some());
+            view.read_with(cx, |shell, _| assert_eq!(shell.request_epoch, 0));
+        }
     }
 
     #[cfg(feature = "gpui-tests")]
@@ -1115,16 +1243,7 @@ mod tests {
         let edit = cx.debug_bounds("edit-input-2").expect("edit");
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
         cx.simulate_keystrokes("down");
-        view.update(cx, |view, cx| {
-            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
-            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
-            mixer.profile = mixer
-                .profile
-                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
-                .expect("external assignment");
-            cx.notify();
-        });
-        cx.run_until_parked();
+        assign_player(&view, cx);
         assert!(cx.debug_bounds("app-assigned-0").is_some());
         cx.simulate_keystrokes("enter escape");
         view.read_with(cx, |view, _| {
@@ -1167,16 +1286,7 @@ mod tests {
         let hint = shortcuts(cx);
         assert!(hint.contains("Navigate"));
         assert!(hint.contains("Enter  Activate"));
-        view.update(cx, |view, cx| {
-            let app = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("id"));
-            let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
-            mixer.profile = mixer
-                .profile
-                .assigned(app, Some(librewave_core::SYSTEM_SOURCE_ID))
-                .expect("assignment");
-            cx.notify();
-        });
-        cx.run_until_parked();
+        assign_player(&view, cx);
         let hint = shortcuts(cx);
         assert!(!hint.contains("Enter"));
         assert!(hint.contains("Search"));
@@ -1272,12 +1382,7 @@ mod tests {
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn channel_panel_discards_drafts_and_reopens_from_saved_state(cx: &mut gpui::TestAppContext) {
-        let mut snapshot = Snapshot::empty();
-        snapshot.mixer.profile = snapshot
-            .mixer
-            .profile
-            .with_input(InputName::try_new("Music").expect("valid name"))
-            .expect("available input");
+        let snapshot = with_music();
         let source = snapshot.mixer.profile.sources.last().expect("added input").controls.source();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         for _ in 0..3 {
@@ -1366,13 +1471,8 @@ mod tests {
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn the_pop_up_closes_when_its_input_is_removed_elsewhere(cx: &mut gpui::TestAppContext) {
-        let mut snapshot = Snapshot::empty();
-        let without = snapshot.clone();
-        snapshot.mixer.profile = snapshot
-            .mixer
-            .profile
-            .with_input(InputName::try_new("Music").expect("valid name"))
-            .expect("available input");
+        let without = Snapshot::empty();
+        let snapshot = with_music();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         let music = cx.debug_bounds("edit-input-3").expect("music edit button");
         cx.simulate_click(music.center(), gpui::Modifiers::none());
@@ -1413,7 +1513,8 @@ mod tests {
                 Some(vec![std::path::PathBuf::from(path)])
             });
             cx.run_until_parked();
-            view.read_with(cx, |view, _| {
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.channel.as_ref().expect("menu").search.read(cx).value(), text);
                 assert_eq!(view.picked_rule, Some((text.to_owned(), kind)), "{path}");
             });
         }
@@ -1421,9 +1522,151 @@ mod tests {
         cx.simulate_click(choose.center(), gpui::Modifiers::none());
         cx.simulate_path_prompt_response(|_| None);
         cx.run_until_parked();
-        view.read_with(cx, |view, _| {
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.channel.as_ref().expect("menu").search.read(cx).value(), "player");
             assert_eq!(view.picked_rule, Some(("player".to_owned(), RuleKind::Executable)));
             assert!(view.action_error.is_none());
+        });
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    fn save_channel_changes(
+        shell: &mut Shell,
+        expected: [Command; 2],
+    ) -> std::thread::JoinHandle<()> {
+        use librewave_platform_linux::ipc::{PeerCredentialPolicy, handle_connection};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let mut mixer = shell.snapshot.as_ref().expect("snapshot").mixer.clone();
+        let socket = std::env::temp_dir().join(format!(
+            "librewave-channel-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = UnixListener::bind(&socket).expect("test socket");
+        shell.socket = socket.clone();
+        std::thread::spawn(move || {
+            for change in expected {
+                let (stream, _) = listener.accept().expect("accept change");
+                handle_connection(stream, PeerCredentialPolicy::current_user(), |command| {
+                    assert_eq!(command, change);
+                    mixer.profile = match command {
+                        Command::SetMixerLowLatency { source, enabled, .. } => {
+                            mixer.profile.with_low_latency(source, enabled)
+                        }
+                        Command::SetApplicationAssignment { application, source, .. } => {
+                            mixer.profile.assigned(application, source)
+                        }
+                        _ => panic!("unexpected change"),
+                    }
+                    .expect("edit");
+                    Ok(Response::MixerChanged { mixer: mixer.clone() })
+                })
+                .expect("respond");
+            }
+            std::fs::remove_file(socket).expect("remove socket");
+        })
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn installed_desktop_and_executable_rules_round_trip_independently(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use librewave_core::{MixerGeneration, SYSTEM_SOURCE_ID};
+        let mut shell = two_launchers();
+        let desktop = ApplicationId::Desktop(InputName::try_new("org.test.Player").expect("app"));
+        let binary = ApplicationId::Executable(InputName::try_new("player").expect("binary"));
+        let assignment = |generation, application| Command::SetApplicationAssignment {
+            expected_generation: MixerGeneration(generation),
+            application,
+            source: Some(SYSTEM_SOURCE_ID),
+        };
+        let server =
+            save_channel_changes(&mut shell, [assignment(0, binary), assignment(1, desktop)]);
+        let (view, cx) = cx.add_window_view(|_, _| shell);
+        let open = cx.debug_bounds("edit-input-2").expect("input");
+        cx.simulate_click(open.center(), gpui::Modifiers::none());
+        assert!(cx.debug_bounds("app-installed-0").is_some());
+        assert!(cx.debug_bounds("app-executable-0").is_some());
+        cx.simulate_input("Second");
+        assert!(cx.debug_bounds("app-executable-1").is_some());
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("app-assigned-0").is_some());
+        assert!(cx.debug_bounds("app-executable-1").is_none());
+        cx.simulate_keystrokes("up ctrl-a backspace");
+        let app = cx.debug_bounds("app-installed-0").expect("unassigned desktop ID");
+        cx.simulate_click(app.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let rules = &view.snapshot.as_ref().expect("snapshot").mixer.profile.assignments;
+            assert_eq!(rules.len(), 2);
+            assert_eq!([rules[0].application, rules[1].application], [binary, desktop]);
+            assert!(view.action_error.is_none());
+        });
+        server.join().expect("server");
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    fn two_launchers() -> Shell {
+        let mut shell = shell_with(Snapshot::empty());
+        let Installed::Ready(installed) = &mut shell.installed_applications else {
+            panic!("installed")
+        };
+        let mut other = installed[0].clone();
+        other.id = "org.other.Player".into();
+        other.name = "Second Player".into();
+        installed.push(other);
+        shell
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn a_binary_stream_only_replaces_its_exact_installed_identity(cx: &mut gpui::TestAppContext) {
+        use librewave_core::SYSTEM_SOURCE_ID;
+        let binary = ApplicationId::Executable(InputName::try_new("player").expect("binary"));
+        let (view, cx) = cx.add_window_view(|_, _| two_launchers());
+        let open = cx.debug_bounds("edit-input-2").expect("input");
+        cx.simulate_click(open.center(), gpui::Modifiers::none());
+        let choices = |cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.application_rows(
+                    view.snapshot.as_ref().expect("snapshot"),
+                    view.channel.as_ref().expect("menu"),
+                    cx,
+                )
+                .iter()
+                .filter_map(AppRow::enabled_choice)
+                .map(|choice| choice.application)
+                .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(choices(cx).iter().filter(|id| **id == binary).count(), 1);
+        view.update(cx, |view, cx| {
+            view.snapshot.as_mut().expect("snapshot").mixer.runtime =
+                librewave_core::MixerRuntimeState::Active;
+            view.applications = Some(playing(binary, None));
+            view.applications_received = Some(Instant::now());
+            cx.notify();
+        });
+        assert!(cx.debug_bounds("app-active-0").is_some());
+        assert!(cx.debug_bounds("app-installed-0").is_some());
+        assert!(cx.debug_bounds("app-executable-0").is_none());
+        assert_eq!(choices(cx).iter().filter(|id| **id == binary).count(), 1);
+        cx.simulate_input("Second");
+        assert!(cx.debug_bounds("app-active-0").is_some());
+        cx.simulate_keystrokes("ctrl-a backspace");
+        assign_player(&view, cx);
+        assert!(cx.debug_bounds("app-assigned-0").is_some());
+        assert!(cx.debug_bounds("app-active-0").is_some());
+        assert!(cx.debug_bounds("app-installed-0").is_none());
+        cx.simulate_keystrokes("down down");
+        view.read_with(cx, |view, _| {
+            let selected = view.channel.as_ref().expect("menu").selected.expect("active");
+            assert_eq!(selected, ChoiceId { application: binary, assigned_here: false });
+            assert_eq!(view.channel.as_ref().expect("menu").source, SYSTEM_SOURCE_ID);
         });
     }
 
@@ -1432,41 +1675,16 @@ mod tests {
     fn headphone_switch_round_trips_the_open_input_and_its_generation(
         cx: &mut gpui::TestAppContext,
     ) {
-        use librewave_ipc::Response;
-        use librewave_platform_linux::ipc::{PeerCredentialPolicy, handle_connection};
-        use std::os::unix::net::UnixListener;
-
-        let mut snapshot = Snapshot::empty();
-        snapshot.mixer.profile = snapshot
-            .mixer
-            .profile
-            .with_input(InputName::try_new("Effects").expect("name"))
-            .expect("input");
-        let mut mixer = snapshot.mixer.clone();
         let source = SourceId::new(3);
-        let mut shell = shell_with(snapshot);
-        let socket =
-            std::env::temp_dir().join(format!("librewave-toggle-{}.sock", std::process::id()));
-        let listener = UnixListener::bind(&socket).expect("test socket");
-        shell.socket = socket.clone();
-        let server = std::thread::spawn(move || {
-            for enabled in [true, false] {
-                let (stream, _) = listener.accept().expect("accept switch");
-                handle_connection(stream, PeerCredentialPolicy::current_user(), |command| {
-                    assert_eq!(
-                        command,
-                        Command::SetMixerLowLatency {
-                            expected_generation: mixer.generation(),
-                            source,
-                            enabled,
-                        }
-                    );
-                    mixer.profile = mixer.profile.with_low_latency(source, enabled).expect("edit");
-                    Ok(Response::MixerChanged { mixer: mixer.clone() })
-                })
-                .expect("respond");
-            }
-        });
+        let mut shell = shell_with(with_music());
+        let server = save_channel_changes(
+            &mut shell,
+            [(1, true), (2, false)].map(|(generation, enabled)| Command::SetMixerLowLatency {
+                expected_generation: librewave_core::MixerGeneration(generation),
+                source,
+                enabled,
+            }),
+        );
         let (view, cx) = cx.add_window_view(|_, _| shell);
         let edit = cx.debug_bounds("edit-input-3").expect("edit");
         cx.simulate_click(edit.center(), gpui::Modifiers::none());
@@ -1484,18 +1702,12 @@ mod tests {
             });
         }
         server.join().expect("server");
-        std::fs::remove_file(socket).expect("remove socket");
     }
 
     #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn removing_an_input_closes_the_menu_and_asks_first(cx: &mut gpui::TestAppContext) {
-        let mut snapshot = Snapshot::empty();
-        snapshot.mixer.profile = snapshot
-            .mixer
-            .profile
-            .with_input(InputName::try_new("Music").expect("valid name"))
-            .expect("available input");
+        let snapshot = with_music();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
         let system = cx.debug_bounds("edit-input-2").expect("system edit button");
         cx.simulate_click(system.center(), gpui::Modifiers::none());
@@ -1543,6 +1755,13 @@ mod tests {
         assert_eq!(shell.rule_kind(" player "), RuleKind::Executable);
         assert_eq!(shell.rule_kind("com.example.Unknown"), RuleKind::Desktop);
         assert_eq!(shell.rule_kind("unknown-tool"), RuleKind::Executable);
+        let Installed::Ready(installed) = &mut shell.installed_applications else {
+            panic!("installed fixture")
+        };
+        installed[0].id = "Player".to_owned();
+        installed[0].executable = Some("player.bin".to_owned());
+        assert_eq!(shell.rule_kind("Player"), RuleKind::Desktop);
+        assert_eq!(shell.rule_kind("player.bin"), RuleKind::Executable);
         shell.picked_rule = Some(("tool.bin".to_owned(), RuleKind::Executable));
         assert_eq!(shell.rule_kind("tool.bin"), RuleKind::Executable);
         assert_eq!(shell.rule_kind("tool.bin2"), RuleKind::Desktop);
