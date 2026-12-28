@@ -3,18 +3,17 @@ use super::engine::{InstallRequest, Lifecycle, UninstallOutcome, test_paths};
 use super::system::{TestProcessInspector, TestUdev, TestUnitInspector, UdevSystem};
 use super::tests::Fixture;
 use librewave_platform_linux::usb_access::{AccessSnapshot, AccessState};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::rc::Rc;
 
 const ORIGINAL: &str = "user::rw-\ngroup::r--\nother::---\n";
 const GRANTED: &str = "user::rw-\nuser:1000:rw-\ngroup::r--\nmask::rw-\nother::---\n";
 
 struct AccessUdev {
     rule: TestUdev,
-    acl: Rc<RefCell<String>>,
+    acl: String,
     captures: Cell<u32>,
     restore_fails: bool,
 }
@@ -24,7 +23,7 @@ impl UdevSystem for AccessUdev {
     }
     fn install_and_refresh(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.rule.install_and_refresh(path, bytes)?;
-        *self.acl.borrow_mut() = GRANTED.into();
+        self.acl = GRANTED.into();
         Ok(())
     }
     fn remove_and_refresh(&mut self, path: &Path) -> io::Result<()> {
@@ -45,15 +44,15 @@ impl UdevSystem for AccessUdev {
             owner: 0,
             group: 0,
             grant_uid: 1000,
-            original_acl: self.acl.borrow().clone(),
+            original_acl: self.acl.clone(),
         }])
     }
     fn verify_access(&self, _: &[AccessSnapshot], state: AccessState) -> io::Result<()> {
-        let acl = self.acl.borrow();
+        let acl = self.acl.as_str();
         let matches = match state {
-            AccessState::Granted => acl.as_str() == GRANTED,
-            AccessState::Restored => acl.as_str() == ORIGINAL,
-            AccessState::Restorable => acl.as_str() == GRANTED || acl.as_str() == ORIGINAL,
+            AccessState::Granted => acl == GRANTED,
+            AccessState::Restored => acl == ORIGINAL,
+            AccessState::Restorable => acl == GRANTED || acl == ORIGINAL,
         };
         if matches { Ok(()) } else { Err(io::Error::other("independent ACL change")) }
     }
@@ -63,7 +62,7 @@ impl UdevSystem for AccessUdev {
         }
         self.verify_access(saved, AccessState::Restorable)?;
         assert!(!self.rule.expected.exists());
-        *self.acl.borrow_mut() = saved[0].original_acl.clone();
+        self.acl.clone_from(&saved[0].original_acl);
         Ok(())
     }
 }
@@ -74,7 +73,7 @@ fn lifecycle(fixture: &Fixture) -> Lifecycle<AccessUdev, TestUnitInspector, Test
         paths.clone(),
         AccessUdev {
             rule: TestUdev { expected: paths.udev_rule, events: Vec::new() },
-            acl: Rc::new(RefCell::new(ORIGINAL.into())),
+            acl: ORIGINAL.into(),
             captures: Cell::new(0),
             restore_fails: false,
         },
@@ -109,7 +108,7 @@ fn access_baseline_is_durable_preserved_across_upgrade_and_restored_on_removal()
     assert_eq!(lifecycle.udev.rule.events, vec!["install", "refresh"]);
     assert_eq!(lifecycle.read_manifest().unwrap().unwrap().usb_access[0].original_acl, ORIGINAL);
     assert_eq!(lifecycle.uninstall(false).unwrap(), UninstallOutcome::Removed { kept: Vec::new() });
-    assert_eq!(lifecycle.udev.acl.borrow().as_str(), ORIGINAL);
+    assert_eq!(lifecycle.udev.acl, ORIGINAL);
 }
 
 #[test]
@@ -128,7 +127,7 @@ fn failed_setup_restores_its_access_grant_with_the_rule() {
             })
             .is_err()
     );
-    assert_eq!(lifecycle.udev.acl.borrow().as_str(), ORIGINAL);
+    assert_eq!(lifecycle.udev.acl, ORIGINAL);
     assert!(!lifecycle.paths.udev_rule.exists());
     assert!(!lifecycle.paths.journal().exists());
 }
@@ -139,14 +138,14 @@ fn independently_changed_permissions_stop_removal_before_the_first_mutation() {
     let mut lifecycle = lifecycle(&fixture);
     install(&fixture, &mut lifecycle, "changed");
     let before = fs::read(lifecycle.paths.manifest()).unwrap();
-    *lifecycle.udev.acl.borrow_mut() = "foreign permissions".into();
+    lifecycle.udev.acl = "foreign permissions".into();
     assert!(lifecycle.doctor(None).iter().any(|check| check.name == "USB access permissions"
         && check.state == super::engine::CheckState::Fail));
     assert!(lifecycle.uninstall(false).is_err());
     assert_eq!(fs::read(lifecycle.paths.manifest()).unwrap(), before);
     assert!(lifecycle.paths.udev_rule.exists());
     assert!(!lifecycle.paths.journal().exists());
-    assert_eq!(lifecycle.udev.acl.borrow().as_str(), "foreign permissions");
+    assert_eq!(lifecycle.udev.acl, "foreign permissions");
 }
 
 #[test]
@@ -160,10 +159,10 @@ fn failed_acl_restoration_retains_records_and_binaries_and_resumes_idempotently(
     assert_eq!(journal.previous.unwrap().usb_access[0].original_acl, ORIGINAL);
     assert!(lifecycle.paths.active_link().exists());
     assert!(!lifecycle.paths.udev_rule.exists());
-    assert_eq!(lifecycle.udev.acl.borrow().as_str(), GRANTED);
+    assert_eq!(lifecycle.udev.acl, GRANTED);
     lifecycle.udev.restore_fails = false;
     assert_eq!(lifecycle.uninstall(false).unwrap(), UninstallOutcome::Removed { kept: Vec::new() });
-    assert_eq!(lifecycle.udev.acl.borrow().as_str(), ORIGINAL);
+    assert_eq!(lifecycle.udev.acl, ORIGINAL);
     assert!(!lifecycle.paths.journal().exists());
     assert_eq!(lifecycle.uninstall(false).unwrap(), UninstallOutcome::NotInstalled);
 }
@@ -282,7 +281,7 @@ fn access_mode_changes_require_uninstall_and_cannot_drop_owned_grants() {
             .contains("uninstall")
     );
     assert_eq!(fs::read(lifecycle.paths.manifest()).unwrap(), before);
-    assert_eq!(lifecycle.udev.acl.borrow().as_str(), GRANTED);
+    assert_eq!(lifecycle.udev.acl, GRANTED);
     assert!(lifecycle.paths.udev_rule.exists());
 }
 
@@ -293,9 +292,17 @@ fn existing_access_manifest_cannot_claim_a_rule_or_acl() {
     install(&fixture, &mut lifecycle, "persistent");
     let mut manifest = lifecycle.read_manifest().unwrap().unwrap();
     manifest.device_access = super::model::DeviceAccess::Existing;
-    assert!(super::validation::validate_manifest(&manifest, &lifecycle.paths).is_err());
+    let grants = std::mem::take(&mut manifest.usb_access);
+    assert_eq!(
+        super::validation::validate_manifest(&manifest, &lifecycle.paths).unwrap_err().to_string(),
+        "manifest owned-path set is not exact"
+    );
     manifest.owned_paths.retain(|p| p.path != lifecycle.paths.udev_rule);
-    assert!(super::validation::validate_manifest(&manifest, &lifecycle.paths).is_err());
+    manifest.usb_access = grants;
+    assert_eq!(
+        super::validation::validate_manifest(&manifest, &lifecycle.paths).unwrap_err().to_string(),
+        "externally managed access cannot contain owned USB grants"
+    );
     manifest.usb_access.clear();
     super::validation::validate_manifest(&manifest, &lifecycle.paths).unwrap();
 }

@@ -90,10 +90,6 @@ fn named_processes(name: &str) -> io::Result<Vec<DaemonProcess>> {
     Ok(processes)
 }
 
-#[cfg(test)]
-fn parse_daemon_executable(observed: &Path) -> Option<(PathBuf, bool)> {
-    parse_named_executable(observed, "librewaved")
-}
 fn parse_named_executable(observed: &Path, name: &str) -> Option<(PathBuf, bool)> {
     let value = observed.to_string_lossy();
     let (executable, deleted) = value
@@ -184,6 +180,47 @@ impl ProductionUdev {
             ))
         }
     }
+
+    fn install_command(&self, content: &[u8]) -> Command {
+        let mut command = Command::new("/usr/bin/pkexec");
+        command
+            .args([
+                "/bin/sh",
+                "-c",
+                "set -eu; check_destination() { test ! -L \"$1\"; if test -e \"$1\"; then test -f \"$1\"; test \"$(/usr/bin/stat -c %a -- \"$1\")\" = 644; actual=$(/usr/bin/sha256sum -- \"$1\"); test \"${actual%% *}\" = \"$2\"; fi; }; check_destination \"$1\" \"$2\"; temporary=\"$1.librewave-root-$$\"; test ! -e \"$temporary\"; test ! -L \"$temporary\"; trap '/usr/bin/rm -f -- \"$temporary\"' EXIT; /usr/bin/install --mode 0644 /dev/stdin \"$temporary\"; check_destination \"$temporary\" \"$2\"; check_destination \"$1\" \"$2\"; /usr/bin/mv -fT -- \"$temporary\" \"$1\"; /usr/bin/udevadm control --reload-rules; /usr/bin/udevadm trigger --action=change --type=devices --subsystem-match=usb --attr-match=idVendor=0fd9 --attr-match=idProduct=0070 --settle; trap - EXIT",
+                "librewave-udev-install",
+            ])
+            .arg(&self.expected)
+            .arg(crate::lifecycle::hash::bytes(content))
+            .stdin(Stdio::piped());
+        command
+    }
+
+    fn remove_command(&self) -> Command {
+        let mut command = Command::new("/usr/bin/pkexec");
+        command
+            .args([
+                "/bin/sh",
+                "-c",
+                "set -eu; if test -e \"$1\" || test -L \"$1\"; then test ! -L \"$1\"; test -f \"$1\"; test \"$(/usr/bin/stat -c %a -- \"$1\")\" = 644; actual=$(/usr/bin/sha256sum -- \"$1\"); test \"${actual%% *}\" = \"$2\"; test ! -L \"$1\"; test \"$(/usr/bin/stat -c %a -- \"$1\")\" = 644; actual=$(/usr/bin/sha256sum -- \"$1\"); test \"${actual%% *}\" = \"$2\"; /usr/bin/rm -- \"$1\"; fi; /usr/bin/udevadm control --reload-rules; /usr/bin/udevadm trigger --action=change --type=devices --subsystem-match=usb --attr-match=idVendor=0fd9 --attr-match=idProduct=0070 --settle",
+                "librewave-udev-remove",
+            ])
+            .arg(&self.expected)
+            .arg(crate::lifecycle::hash::bytes(Wave3AudioPolicy::new().render_udev().as_bytes()));
+        command
+    }
+
+    fn refresh_command() -> Command {
+        let mut command = Command::new("/usr/bin/pkexec");
+        command
+            .args([
+                "/bin/sh",
+                "-c",
+                "set -eu; /usr/bin/udevadm control --reload-rules; /usr/bin/udevadm trigger --action=change --type=devices --subsystem-match=usb --attr-match=idVendor=0fd9 --attr-match=idProduct=0070 --settle",
+                "librewave-udev-refresh",
+            ]);
+        command
+    }
 }
 
 impl UdevSystem for ProductionUdev {
@@ -229,18 +266,7 @@ impl UdevSystem for ProductionUdev {
                 "refused udev content that differs from the embedded Wave:3 access rule",
             ));
         }
-        let expected_hash = crate::lifecycle::hash::bytes(exact.as_bytes());
-        let mut child = Command::new("/usr/bin/pkexec")
-            .args([
-                "/bin/sh",
-                "-c",
-                "set -eu; check_destination() { test ! -L \"$1\"; if test -e \"$1\"; then test -f \"$1\"; test \"$(/usr/bin/stat -c %a -- \"$1\")\" = 644; actual=$(/usr/bin/sha256sum -- \"$1\"); test \"${actual%% *}\" = \"$2\"; fi; }; check_destination \"$1\" \"$2\"; temporary=\"$1.librewave-root-$$\"; test ! -e \"$temporary\"; test ! -L \"$temporary\"; trap '/usr/bin/rm -f -- \"$temporary\"' EXIT; /usr/bin/install --mode 0644 /dev/stdin \"$temporary\"; check_destination \"$temporary\" \"$2\"; check_destination \"$1\" \"$2\"; /usr/bin/mv -fT -- \"$temporary\" \"$1\"; /usr/bin/udevadm control --reload-rules; /usr/bin/udevadm trigger --action=change --type=devices --subsystem-match=usb --attr-match=idVendor=0fd9 --attr-match=idProduct=0070 --settle; trap - EXIT",
-                "librewave-udev-install",
-            ])
-            .arg(&self.expected)
-            .arg(expected_hash)
-            .stdin(Stdio::piped())
-            .spawn()?;
+        let mut child = self.install_command(content).spawn()?;
         child
             .stdin
             .take()
@@ -255,18 +281,7 @@ impl UdevSystem for ProductionUdev {
 
     fn remove_and_refresh(&mut self, path: &Path) -> io::Result<()> {
         self.validate(path)?;
-        let expected_hash =
-            crate::lifecycle::hash::bytes(Wave3AudioPolicy::new().render_udev().as_bytes());
-        let status = Command::new("/usr/bin/pkexec")
-            .args([
-                "/bin/sh",
-                "-c",
-                "set -eu; if test -e \"$1\" || test -L \"$1\"; then test ! -L \"$1\"; test -f \"$1\"; test \"$(/usr/bin/stat -c %a -- \"$1\")\" = 644; actual=$(/usr/bin/sha256sum -- \"$1\"); test \"${actual%% *}\" = \"$2\"; test ! -L \"$1\"; test \"$(/usr/bin/stat -c %a -- \"$1\")\" = 644; actual=$(/usr/bin/sha256sum -- \"$1\"); test \"${actual%% *}\" = \"$2\"; /usr/bin/rm -- \"$1\"; fi; /usr/bin/udevadm control --reload-rules; /usr/bin/udevadm trigger --action=change --type=devices --subsystem-match=usb --attr-match=idVendor=0fd9 --attr-match=idProduct=0070 --settle",
-                "librewave-udev-remove",
-            ])
-            .arg(&self.expected)
-            .arg(expected_hash)
-            .status()?;
+        let status = self.remove_command().status()?;
         if status.success() {
             Ok(())
         } else {
@@ -275,14 +290,7 @@ impl UdevSystem for ProductionUdev {
     }
 
     fn refresh_wave3_access(&mut self) -> io::Result<()> {
-        let status = Command::new("/usr/bin/pkexec")
-            .args([
-                "/bin/sh",
-                "-c",
-                "set -eu; /usr/bin/udevadm control --reload-rules; /usr/bin/udevadm trigger --action=change --type=devices --subsystem-match=usb --attr-match=idVendor=0fd9 --attr-match=idProduct=0070 --settle",
-                "librewave-udev-refresh",
-            ])
-            .status()?;
+        let status = Self::refresh_command().status()?;
         if status.success() {
             Ok(())
         } else {
@@ -397,6 +405,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rule_commands_reload_then_trigger_only_wave3_devices() {
+        let udev = ProductionUdev::new("/fixture/wave3.rules".into());
+        let rule = Wave3AudioPolicy::new().render_udev();
+        for (command, before, name) in [
+            (
+                udev.install_command(rule.as_bytes()),
+                r#"/usr/bin/mv -fT -- "$temporary" "$1"; "#,
+                "install",
+            ),
+            (udev.remove_command(), r#"/usr/bin/rm -- "$1"; fi; "#, "remove"),
+            (ProductionUdev::refresh_command(), "set -eu; ", "refresh"),
+        ] {
+            let args = command.get_args().collect::<Vec<_>>();
+            assert_eq!(command.get_program(), "/usr/bin/pkexec");
+            assert_eq!(args[0], "/bin/sh");
+            assert_eq!(args[1], "-c");
+            assert_eq!(args[3].to_str().unwrap(), format!("librewave-udev-{name}"));
+            let script = args[2].to_str().unwrap();
+            let (operation, refresh) = script.split_once("/usr/bin/udevadm control").unwrap();
+            assert!(operation.ends_with(before));
+            assert_eq!(
+                refresh.strip_suffix("; trap - EXIT").unwrap_or(refresh),
+                " --reload-rules; /usr/bin/udevadm trigger --action=change --type=devices --subsystem-match=usb --attr-match=idVendor=0fd9 --attr-match=idProduct=0070 --settle"
+            );
+            if name != "refresh" {
+                assert_eq!(args[4], udev.expected.as_os_str());
+                assert_eq!(
+                    args[5].to_str().unwrap(),
+                    crate::lifecycle::hash::bytes(rule.as_bytes())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn systemctl_parser_rejects_empty_bus_failures() {
         let error =
             parse_systemctl_state("is-active", b"", b"Failed to connect to bus: No medium found")
@@ -413,9 +456,9 @@ mod tests {
     #[test]
     fn daemon_executable_parser_keeps_deleted_processes_visible() {
         assert_eq!(
-            parse_daemon_executable(Path::new("/tmp/build/librewaved (deleted)")),
+            parse_named_executable(Path::new("/tmp/build/librewaved (deleted)"), "librewaved"),
             Some((PathBuf::from("/tmp/build/librewaved"), true))
         );
-        assert_eq!(parse_daemon_executable(Path::new("/usr/bin/other")), None);
+        assert_eq!(parse_named_executable(Path::new("/usr/bin/other"), "librewaved"), None);
     }
 }
