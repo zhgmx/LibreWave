@@ -3193,6 +3193,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "shlex 2.0.1",
  "zbus 5.19.0",
 ]
 

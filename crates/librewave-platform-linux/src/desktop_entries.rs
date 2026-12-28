@@ -16,10 +16,11 @@ pub struct InstalledApplication {
 impl InstalledApplication {
     #[must_use]
     pub fn stream_identity(&self) -> Option<ApplicationId> {
-        match &self.executable {
-            Some(executable) => InputName::try_new(executable).ok().map(ApplicationId::Executable),
-            None => InputName::try_new(&self.id).ok().map(ApplicationId::Desktop),
-        }
+        self.executable
+            .as_deref()
+            .and_then(|name| InputName::try_new(name).ok())
+            .map(ApplicationId::Executable)
+            .or_else(|| InputName::try_new(&self.id).ok().map(ApplicationId::Desktop))
     }
 
     #[must_use]
@@ -52,12 +53,15 @@ pub fn default_assignments() -> Vec<(ApplicationId, DefaultInput)> {
 
 #[must_use]
 pub fn installed_applications() -> Vec<InstalledApplication> {
+    applications_in(&application_directories(), &IconLookup::new())
+}
+
+fn applications_in(directories: &[PathBuf], icons: &IconLookup) -> Vec<InstalledApplication> {
     let mut seen = HashSet::new();
     let mut applications = Vec::new();
-    let icons = IconLookup::new();
-    for directory in application_directories() {
+    'roots: for directory in directories {
         let mut files = Vec::new();
-        collect(&directory, &directory, 0, &mut files);
+        collect(directory, directory, 0, &mut files);
         files.sort();
         for (id, path) in files {
             if !seen.insert(id.clone()) {
@@ -75,7 +79,7 @@ pub fn installed_applications() -> Vec<InstalledApplication> {
                     categories: entry.categories,
                 });
                 if applications.len() >= MAX_ENTRIES {
-                    break;
+                    break 'roots;
                 }
             }
         }
@@ -88,8 +92,17 @@ pub fn installed_applications() -> Vec<InstalledApplication> {
 
 #[must_use]
 pub fn desktop_id(path: &Path) -> Option<String> {
-    let name = path.file_name()?.to_str()?;
-    name.strip_suffix(".desktop").filter(|id| !id.is_empty()).map(str::to_owned)
+    selected_id(path, &application_directories())
+}
+
+fn selected_id(path: &Path, roots: &[PathBuf]) -> Option<String> {
+    let relative = roots.iter().find_map(|root| path.strip_prefix(root).ok());
+    entry_id(relative.unwrap_or(Path::new(path.file_name()?)))
+}
+
+fn entry_id(relative: &Path) -> Option<String> {
+    let id = relative.to_str()?.strip_suffix(".desktop")?;
+    (!id.is_empty() && !id.ends_with('/')).then(|| id.replace('/', "-"))
 }
 
 fn data_directories() -> Vec<PathBuf> {
@@ -203,12 +216,33 @@ fn setting(path: &Path, section: &str, key: &str) -> Option<String> {
 }
 
 fn executable(exec: &str) -> Option<String> {
-    let program = exec.split_whitespace().map(|word| word.trim_matches('"')).find(|word| {
-        let assignment = word.contains('=') && !word.starts_with('/');
-        *word != "env" && !assignment
-    })?;
-    let name = Path::new(program).file_name()?.to_str()?;
-    (name != "flatpak" && !name.is_empty() && !name.starts_with('%')).then(|| name.to_owned())
+    let mut words = shlex::Shlex::new(exec);
+    let mut env_options = false;
+    while let Some(word) = words.next() {
+        if env_options && word.starts_with('-') {
+            match word.as_str() {
+                "-u" | "--unset" | "-C" | "--chdir" => {
+                    words.next()?;
+                }
+                "-" | "--" => env_options = false,
+                "-i" | "--ignore-environment" => {}
+                _ if word.starts_with("--unset=") || word.starts_with("--chdir=") => {}
+                _ => return None,
+            }
+            continue;
+        }
+        if word.contains('=') && !word.starts_with('/') {
+            env_options = false;
+            continue;
+        }
+        let name = Path::new(&word).file_name()?.to_str()?;
+        if name == "env" {
+            env_options = true;
+            continue;
+        }
+        return (name != "flatpak" && !name.starts_with('%')).then(|| name.to_owned());
+    }
+    None
 }
 
 fn collect(root: &Path, directory: &Path, depth: usize, files: &mut Vec<(String, PathBuf)>) {
@@ -225,14 +259,8 @@ fn collect(root: &Path, directory: &Path, depth: usize, files: &mut Vec<(String,
             if depth < MAX_DEPTH {
                 collect(root, &path, depth + 1, files);
             }
-        } else if let Some(id) = path
-            .strip_prefix(root)
-            .ok()
-            .and_then(|relative| relative.to_str())
-            .and_then(|relative| relative.strip_suffix(".desktop"))
-            .filter(|id| !id.is_empty())
-        {
-            files.push((id.replace('/', "-"), path));
+        } else if let Some(id) = path.strip_prefix(root).ok().and_then(entry_id) {
+            files.push((id, path));
         }
     }
 }
@@ -326,10 +354,46 @@ mod tests {
     }
 
     #[test]
+    fn a_long_program_name_still_allows_a_first_run_desktop_assignment() {
+        let program = "é".repeat(33);
+        let mut app = InstalledApplication {
+            id: "org.test.Game".into(),
+            name: "Game".into(),
+            executable: executable(&format!(r#""/opt/My Games/{program}" %U"#)),
+            icon: None,
+            categories: vec!["Game".into()],
+        };
+        assert_eq!(app.executable.as_deref(), Some(program.as_str()));
+        assert_eq!(app.default_input(), Some(DefaultInput::Game));
+        assert_eq!(
+            app.stream_identity(),
+            Some(ApplicationId::Desktop(InputName::try_new(&app.id).expect("ID")))
+        );
+        app.id = program;
+        assert_eq!(app.stream_identity(), None);
+    }
+
+    #[test]
     fn exec_lines_give_the_program_name_except_for_flatpak_launchers() {
         assert_eq!(executable("/usr/bin/firefox %u").as_deref(), Some("firefox"));
         assert_eq!(executable("env GDK_BACKEND=x11 \"spotify\" %U").as_deref(), Some("spotify"));
+        for exec in [
+            r#""/opt/My Games/My Game" %U"#,
+            r#"/usr/bin/env LANG=en_US "TITLE=New Match" "/opt/My Games/My Game" %u"#,
+            r#"env -u DISPLAY -- "/opt/My Games/My Game""#,
+            r#"env --unset=DISPLAY --chdir=/opt "/opt/My Games/My Game""#,
+        ] {
+            assert_eq!(executable(exec).as_deref(), Some("My Game"), "{exec}");
+        }
+        for exec in ["/opt/-player", "env /opt/-player", "env -- -player", "env MODE=1 -player"] {
+            assert_eq!(executable(exec).as_deref(), Some("-player"), "{exec}");
+        }
+        for exec in ["env -S player other", "/usr/bin/env --split-string=player other"] {
+            assert!(executable(exec).is_none(), "{exec}");
+        }
         assert!(executable("/usr/bin/flatpak run --branch=stable com.spotify.Client").is_none());
+        assert!(executable("/usr/bin/env FOO=1 /usr/bin/flatpak run test.App").is_none());
+        assert!(executable(r#""/opt/Incomplete name"#).is_none());
         assert!(executable("").is_none());
     }
 
@@ -358,14 +422,30 @@ mod tests {
     #[test]
     fn desktop_ids_follow_the_specification_and_earlier_directories_win() {
         let root = std::env::temp_dir().join(format!("librewave-entries-{}", std::process::id()));
-        let nested = root.join("applications/kde");
-        std::fs::create_dir_all(&nested).expect("fixture directory");
-        std::fs::write(nested.join("org.test.Player.desktop"), "").expect("fixture entry");
-        std::fs::write(root.join("applications/readme.txt"), "").expect("fixture file");
-        let mut files = Vec::new();
-        collect(&root.join("applications"), &root.join("applications"), 0, &mut files);
-        let ids: Vec<_> = files.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["kde-org.test.Player"]);
+        let roots = [root.join("user/applications"), root.join("system/applications")];
+        let nested = roots[0].join("kde/org.test.Player.desktop");
+        std::fs::create_dir_all(nested.parent().expect("parent")).expect("fixture directory");
+        std::fs::create_dir_all(&roots[1]).expect("system directory");
+        let entry = "[Desktop Entry]\nType=Application\nName=Player\nCategories=Music;\nExec=/usr/bin/env MODE=1 \"/opt/My Player\" %u";
+        std::fs::write(&nested, entry).expect("user entry");
+        std::fs::write(roots[0].join("readme.txt"), entry).expect("non-entry");
+        std::fs::write(
+            roots[1].join("kde-org.test.Player.desktop"),
+            entry.replace("Player", "System"),
+        )
+        .expect("system entry");
+        let icons = IconLookup { roots: Vec::new(), pixmaps: Vec::new() };
+        let applications = applications_in(&roots, &icons);
+        assert_eq!(applications.len(), 1);
+        let app = &applications[0];
+        assert_eq!(app.id, "kde-org.test.Player");
+        assert_eq!(app.name, "Player");
+        assert_eq!(
+            app.stream_identity(),
+            Some(ApplicationId::Executable(InputName::try_new("My Player").expect("name")))
+        );
+        assert_eq!(app.default_input(), Some(DefaultInput::Music));
+        assert_eq!(selected_id(&nested, &roots).as_deref(), Some(app.id.as_str()));
         std::fs::remove_dir_all(&root).expect("fixture cleanup");
         assert_eq!(
             desktop_id(Path::new("/x/com.spotify.Client.desktop")).as_deref(),
@@ -373,5 +453,30 @@ mod tests {
         );
         assert!(desktop_id(Path::new("/usr/bin/spotify")).is_none());
         assert!(desktop_id(Path::new("/x/.desktop")).is_none());
+    }
+
+    #[test]
+    fn visible_limit_applies_across_roots_before_display_sorting() {
+        let root =
+            std::env::temp_dir().join(format!("librewave-entry-limit-{}", std::process::id()));
+        let roots = [root.join("user"), root.join("system"), root.join("extra")];
+        for directory in &roots {
+            std::fs::create_dir_all(directory).expect("fixture directory");
+        }
+        let player = "[Desktop Entry]\nType=Application\nName=Player";
+        std::fs::write(roots[0].join("hidden.desktop"), format!("{player}\nHidden=true"))
+            .expect("hidden entry");
+        for i in 1..MAX_ENTRIES {
+            std::fs::write(roots[0].join(format!("{i}.desktop")), player).expect("entry");
+        }
+        std::fs::write(roots[1].join("audio.desktop"), player.replace("Player", "Audio"))
+            .expect("last visible entry");
+        std::fs::write(roots[2].join("extra.desktop"), player).expect("extra entry");
+        let icons = IconLookup { roots: Vec::new(), pixmaps: Vec::new() };
+        let applications = applications_in(&roots, &icons);
+        assert_eq!(applications.len(), 2048);
+        assert_eq!(applications[0].id, "audio");
+        assert!(applications.iter().all(|app| app.id != "extra" && app.id != "hidden"));
+        std::fs::remove_dir_all(&root).expect("fixture cleanup");
     }
 }
