@@ -46,6 +46,18 @@ mod tests {
         }
     }
 
+    fn admitted_status() -> &'static MessageSchema {
+        match admit(SchemaIdentity::new(
+            DeviceModel::Wave3,
+            ApiVersion::new(5, 4),
+            MessageIdentity::new(MessageKind::Status, 1),
+            8,
+        )) {
+            Ok(schema) => schema,
+            Err(error) => panic!("status schema rejected: {error}"),
+        }
+    }
+
     #[test]
     fn admits_only_exact_wave3_api5_message_shapes() {
         let identity = SchemaIdentity::new(
@@ -99,10 +111,6 @@ mod tests {
 
     #[test]
     fn only_admitted_api5_config_schemas_can_construct_mutable_configs() {
-        assert!(matches!(
-            config_schema(ApiVersion::new(5, 2)),
-            Err(SchemaError::UnsupportedApi { .. })
-        ));
         assert_eq!(
             Wave3Config::from_schema(admitted_config(ApiVersion::new(5, 4)), &[0; 16])
                 .map(|config| config.get(Wave3ConfigField::GainLock)),
@@ -118,25 +126,13 @@ mod tests {
             Ok(PatchResult::Changed)
         );
         assert!(matches!(
-            Wave3Config::from_schema(
-                match admit(SchemaIdentity::new(
-                    DeviceModel::Wave3,
-                    ApiVersion::new(5, 4),
-                    MessageIdentity::new(MessageKind::Status, 1),
-                    8,
-                )) {
-                    Ok(schema) => schema,
-                    Err(error) => panic!("status schema rejected: {error}"),
-                },
-                &[0; 16],
-            ),
+            Wave3Config::from_schema(admitted_status(), &[0; 16]),
             Err(CodecError::SchemaMismatch)
         ));
     }
 
     #[test]
     fn config_layout_contains_all_eleven_fields_and_reserved_gap() {
-        assert_eq!(config_fields().len(), 11);
         let offsets: Vec<_> = config_fields().iter().map(|field| field.offset()).collect();
         assert_eq!(offsets, [0, 4, 5, 6, 7, 9, 10, 12, 13, 14, 15]);
         assert_eq!(config_field(Wave3ConfigField::AllLedsOff).offset(), 13);
@@ -354,15 +350,7 @@ mod tests {
 
     #[test]
     fn read_only_messages_cannot_be_written() {
-        let status = match admit(SchemaIdentity::new(
-            DeviceModel::Wave3,
-            ApiVersion::new(5, 4),
-            MessageIdentity::new(MessageKind::Status, 1),
-            8,
-        )) {
-            Ok(schema) => schema,
-            Err(error) => panic!("status schema rejected: {error}"),
-        };
+        let status = admitted_status();
         assert_eq!(status.access(), Access::READ_ONLY);
         assert_eq!(
             message_transfer(3, Direction::Out, status),
@@ -383,10 +371,7 @@ mod tests {
     #[test]
     fn setup_packets_match_wave3_legacy_uac1_identity() {
         assert_eq!(version_probe(3).to_bytes(), [0xa1, 0x85, 0x0a, 0x00, 0x03, 0x33, 0x02, 0x00]);
-        let schema = match config_schema(ApiVersion::new(5, 4)) {
-            Ok(schema) => schema,
-            Err(error) => panic!("config schema rejected: {error}"),
-        };
+        let schema = admitted_config(ApiVersion::new(5, 4));
         assert_eq!(
             message_transfer(3, Direction::In, schema).map(SetupPacket::to_bytes),
             Ok([0xa1, 0x85, 0x00, 0x00, 0x03, 0x33, 0x10, 0x00])

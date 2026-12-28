@@ -109,6 +109,14 @@ fn changed_gain(mut payload: [u8; 16]) -> [u8; 16] {
     payload
 }
 
+fn expected_length_error(phase: TransactionPhase, actual: usize) -> TransactionError {
+    match actual {
+        15 => TransactionError::ShortTransfer { phase, expected: 16, actual },
+        17 => TransactionError::LongTransfer { phase, expected: 16, actual },
+        _ => panic!("unexpected transfer length in fixture: {actual}"),
+    }
+}
+
 fn assert_write_locked(session: &mut Wave3Session, transport: &mut FakeTransport) {
     assert_eq!(session.write_state(), Wave3WriteState::NeedsReprobe);
     let event_count = transport.events.len();
@@ -140,81 +148,45 @@ fn run_with_restoration_read(
 
 #[test]
 fn writes_one_complete_payload_and_verifies_exact_readback() {
-    let original = baseline();
-    let requested = changed_gain(original);
-    let mut transport = FakeTransport::with_probe(ApiVersion::new(5, 4), original);
-    let mut session = transport.admit(7);
-    let expected = *session.config();
-    transport.read(original);
-    transport.writes.push_back(Ok(16));
-    transport.read(requested);
-
-    assert_eq!(
-        session.transact_control(&mut transport, expected, gain_change()),
-        TransactionOutcome::Applied { config: *session.config() }
-    );
-    assert_eq!(session.config().as_bytes(), &requested);
-    assert_eq!(&requested[2..4], &original[2..4]);
-    assert_eq!(transport.events.len(), 3);
-    let read_setup = match &transport.events[0] {
-        Event::Read { setup, length, timeout } => {
-            assert_eq!(*length, 16);
-            assert_eq!(*timeout, CONTROL_TRANSFER_TIMEOUT);
-            *setup
-        }
-        Event::Write { .. } => panic!("preflight was not a read"),
-    };
-    assert_eq!(read_setup.to_bytes(), [0xa1, 0x85, 0, 0, 7, 0x33, 16, 0]);
-    match &transport.events[1] {
-        Event::Write { setup, payload, timeout } => {
-            assert_eq!(setup.to_bytes(), [0x21, 0x05, 0, 0, 7, 0x33, 16, 0]);
-            assert_eq!(payload, &requested);
-            assert_eq!(*timeout, CONTROL_TRANSFER_TIMEOUT);
-        }
-        Event::Read { .. } => panic!("second transfer was not a write"),
-    }
-    assert_eq!(
-        transport.events[2],
-        Event::Read { setup: read_setup, length: 16, timeout: CONTROL_TRANSFER_TIMEOUT }
-    );
-}
-
-#[test]
-fn uses_the_admitted_interface_for_api_5_3_and_5_4() {
-    for api in [ApiVersion::new(5, 3), ApiVersion::new(5, 4)] {
+    for (api, interface) in
+        [(ApiVersion::new(5, 4), 7), (ApiVersion::new(5, 3), 11), (ApiVersion::new(5, 4), 11)]
+    {
         let original = baseline();
         let requested = changed_gain(original);
         let mut transport = FakeTransport::with_probe(api, original);
-        let mut session = transport.admit(11);
+        let mut session = transport.admit(interface);
         let expected = *session.config();
         transport.read(original);
         transport.writes.push_back(Ok(16));
         transport.read(requested);
 
-        assert!(matches!(
-            session.transact_control(&mut transport, expected, gain_change()),
-            TransactionOutcome::Applied { .. }
-        ));
-        let setup_bytes: Vec<_> = transport
-            .events
-            .iter()
-            .map(|event| match event {
-                Event::Read { setup, .. } | Event::Write { setup, .. } => setup.to_bytes(),
-            })
-            .collect();
         assert_eq!(
-            setup_bytes,
-            [
-                [0xa1, 0x85, 0, 0, 11, 0x33, 16, 0],
-                [0x21, 0x05, 0, 0, 11, 0x33, 16, 0],
-                [0xa1, 0x85, 0, 0, 11, 0x33, 16, 0],
-            ]
+            session.transact_control(&mut transport, expected, gain_change()),
+            TransactionOutcome::Applied { config: *session.config() }
         );
-        assert!(matches!(
-            &transport.events[1],
-            Event::Write { payload, timeout, .. }
-                if payload == &requested && *timeout == CONTROL_TRANSFER_TIMEOUT
-        ));
+        assert_eq!(session.config().as_bytes(), &requested);
+        assert_eq!(transport.events.len(), 3);
+        let read_setup = match &transport.events[0] {
+            Event::Read { setup, length, timeout } => {
+                assert_eq!(*length, 16);
+                assert_eq!(*timeout, CONTROL_TRANSFER_TIMEOUT);
+                *setup
+            }
+            Event::Write { .. } => panic!("preflight was not a read"),
+        };
+        assert_eq!(read_setup.to_bytes(), [0xa1, 0x85, 0, 0, interface, 0x33, 16, 0]);
+        match &transport.events[1] {
+            Event::Write { setup, payload, timeout } => {
+                assert_eq!(setup.to_bytes(), [0x21, 0x05, 0, 0, interface, 0x33, 16, 0]);
+                assert_eq!(payload, &requested);
+                assert_eq!(*timeout, CONTROL_TRANSFER_TIMEOUT);
+            }
+            Event::Read { .. } => panic!("second transfer was not a write"),
+        }
+        assert_eq!(
+            transport.events[2],
+            Event::Read { setup: read_setup, length: 16, timeout: CONTROL_TRANSFER_TIMEOUT }
+        );
     }
 }
 
@@ -313,19 +285,7 @@ fn preflight_failures_are_classified_before_any_write() {
         let mut session = transport.admit(8);
         let expected = *session.config();
         transport.read_with_length(original, actual);
-        let error = if actual < 16 {
-            TransactionError::ShortTransfer {
-                phase: TransactionPhase::PreflightRead,
-                expected: 16,
-                actual,
-            }
-        } else {
-            TransactionError::LongTransfer {
-                phase: TransactionPhase::PreflightRead,
-                expected: 16,
-                actual,
-            }
-        };
+        let error = expected_length_error(TransactionPhase::PreflightRead, actual);
         assert_eq!(
             session.transact_control(&mut transport, expected, gain_change()),
             TransactionOutcome::Rejected { error }
@@ -367,11 +327,7 @@ fn short_and_long_writes_restore_and_verify_the_original_payload() {
         transport.read(original);
 
         let outcome = session.transact_control(&mut transport, expected, gain_change());
-        let primary = if actual < 16 {
-            TransactionError::ShortTransfer { phase: TransactionPhase::Write, expected: 16, actual }
-        } else {
-            TransactionError::LongTransfer { phase: TransactionPhase::Write, expected: 16, actual }
-        };
+        let primary = expected_length_error(TransactionPhase::Write, actual);
         assert_eq!(
             outcome,
             TransactionOutcome::Failed {
@@ -405,19 +361,7 @@ fn readback_transfer_and_transport_failures_restore_the_original() {
         transport.read_with_length(requested, actual);
         transport.read(original);
 
-        let primary = if actual < 16 {
-            TransactionError::ShortTransfer {
-                phase: TransactionPhase::Readback,
-                expected: 16,
-                actual,
-            }
-        } else {
-            TransactionError::LongTransfer {
-                phase: TransactionPhase::Readback,
-                expected: 16,
-                actual,
-            }
-        };
+        let primary = expected_length_error(TransactionPhase::Readback, actual);
         assert_eq!(
             session.transact_control(&mut transport, expected, gain_change()),
             TransactionOutcome::Failed {
@@ -527,19 +471,7 @@ fn restoration_short_and_long_writes_keep_their_error_after_verified_readback() 
         transport.read(original);
 
         let outcome = session.transact_control(&mut transport, expected, gain_change());
-        let write = if actual < 16 {
-            TransactionError::ShortTransfer {
-                phase: TransactionPhase::RestorationWrite,
-                expected: 16,
-                actual,
-            }
-        } else {
-            TransactionError::LongTransfer {
-                phase: TransactionPhase::RestorationWrite,
-                expected: 16,
-                actual,
-            }
-        };
+        let write = expected_length_error(TransactionPhase::RestorationWrite, actual);
         assert!(matches!(
             outcome,
             TransactionOutcome::Failed {
@@ -584,19 +516,7 @@ fn every_unverified_restoration_class_locks_future_writes() {
             payload: original.to_vec(),
             completed: actual,
         }));
-        let verification = if actual < 16 {
-            TransactionError::ShortTransfer {
-                phase: TransactionPhase::RestorationReadback,
-                expected: 16,
-                actual,
-            }
-        } else {
-            TransactionError::LongTransfer {
-                phase: TransactionPhase::RestorationReadback,
-                expected: 16,
-                actual,
-            }
-        };
+        let verification = expected_length_error(TransactionPhase::RestorationReadback, actual);
         assert!(matches!(
             outcome,
             TransactionOutcome::Failed {
@@ -678,13 +598,8 @@ fn timeout_and_disconnect_failures_preserve_both_errors_and_require_reprobe() {
                 },
             }
         );
-        assert_eq!(session.write_state(), Wave3WriteState::NeedsReprobe);
-        let event_count = transport.events.len();
-        assert_eq!(
-            session.transact_control(&mut transport, expected, gain_change()),
-            TransactionOutcome::Rejected { error: TransactionError::NeedsReprobe }
-        );
-        assert_eq!(transport.events.len(), event_count);
+        assert_eq!(*session.config(), expected);
+        assert_write_locked(&mut session, &mut transport);
     }
 }
 

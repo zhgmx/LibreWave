@@ -39,10 +39,6 @@ impl Wave3GainDb {
         self.0
     }
 
-    fn from_validated_raw(raw: i32) -> Self {
-        Self(raw)
-    }
-
     #[must_use]
     pub const fn fractional_bits(self) -> u8 {
         Q8_8_FRACTIONAL_BITS
@@ -64,10 +60,6 @@ impl Wave3HeadphoneDb {
     #[must_use]
     pub const fn raw_q8_8(self) -> i32 {
         self.0
-    }
-
-    fn from_validated_raw(raw: i32) -> Self {
-        Self(raw)
     }
 
     #[must_use]
@@ -92,10 +84,6 @@ impl Wave3MonitorPercent {
     pub const fn raw_q8_8(self) -> i32 {
         self.0
     }
-    fn from_validated_raw(raw: i32) -> Self {
-        Self(raw)
-    }
-
     #[must_use]
     pub const fn fractional_bits(self) -> u8 {
         Q8_8_FRACTIONAL_BITS
@@ -368,12 +356,9 @@ impl Wave3Config {
                 });
             }
         };
-        let gain_raw = fixed(Wave3ConfigField::InputGain)?;
-        let headphone_raw = fixed(Wave3ConfigField::HeadphoneVolume)?;
-        let monitor_raw = fixed(Wave3ConfigField::DirectMonitor)?;
-        let microphone_gain = Wave3GainDb::from_validated_raw(gain_raw);
-        let headphone_volume = Wave3HeadphoneDb::from_validated_raw(headphone_raw);
-        let direct_monitor = Wave3MonitorPercent::from_validated_raw(monitor_raw);
+        let microphone_gain = Wave3GainDb(fixed(Wave3ConfigField::InputGain)?);
+        let headphone_volume = Wave3HeadphoneDb(fixed(Wave3ConfigField::HeadphoneVolume)?);
+        let direct_monitor = Wave3MonitorPercent(fixed(Wave3ConfigField::DirectMonitor)?);
 
         Ok(Wave3ControlState {
             microphone_gain,
