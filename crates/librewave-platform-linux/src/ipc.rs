@@ -68,27 +68,25 @@ impl Client {
     pub fn request(&mut self, command: Command) -> Result<Response, ClientError> {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
+        let connection_error = |error: io::Error| ClientError::Connection {
+            path: self.socket_path.clone(),
+            message: error.to_string(),
+        };
         let mut stream = UnixStream::connect(&self.socket_path).map_err(|error| {
-            let message = error.to_string();
             if error.kind() == io::ErrorKind::PermissionDenied {
                 ClientError::PermissionDenied
             } else {
-                ClientError::Connection { path: self.socket_path.clone(), message }
+                connection_error(error)
             }
         })?;
-        stream.set_nonblocking(true).map_err(|error| ClientError::Connection {
-            path: self.socket_path.clone(),
-            message: error.to_string(),
-        })?;
+        stream.set_nonblocking(true).map_err(connection_error)?;
         let request = RequestEnvelope { version: PROTOCOL_VERSION, request_id, command };
         let frame = encode_request(&request)
             .map_err(|error| ClientError::Protocol(format!("could not encode request: {error}")))?;
-        write_frame(&mut stream, frame, CONNECTION_TIMEOUT, &mut || {}).map_err(|error| {
-            ClientError::Connection { path: self.socket_path.clone(), message: error.to_string() }
-        })?;
-        let payload = read_frame(&mut stream, CONNECTION_TIMEOUT, &mut || {}).map_err(|error| {
-            ClientError::Connection { path: self.socket_path.clone(), message: error.to_string() }
-        })?;
+        write_frame(&mut stream, frame, CONNECTION_TIMEOUT, &mut || {})
+            .map_err(connection_error)?;
+        let payload =
+            read_frame(&mut stream, CONNECTION_TIMEOUT, &mut || {}).map_err(connection_error)?;
         let response =
             decode_response(&payload).map_err(|error| ClientError::Protocol(error.to_string()))?;
         if response.version != PROTOCOL_VERSION {
@@ -598,10 +596,7 @@ impl OwnedListener {
         let listener = UnixListener::bind(path)?;
         let identity = socket_identity(&fs::symlink_metadata(path)?);
         let owned = Self { listener, path: path.to_owned(), identity };
-        if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-            drop(owned);
-            return Err(error);
-        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         Ok(owned)
     }
 }
@@ -905,6 +900,15 @@ mod tests {
         assert_eq!(received, bytes);
     }
 
+    fn status_request() -> Vec<u8> {
+        encode_request(&RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 7,
+            command: Command::GetStatus,
+        })
+        .expect("request")
+    }
+
     fn dispatch_control_ticks(
         partial_clients: usize,
         stop_after: usize,
@@ -916,12 +920,7 @@ mod tests {
             "librewave-batch-{}-{partial_clients}-{stop_after}.sock",
             std::process::id()
         ));
-        let frame = encode_request(&RequestEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: 7,
-            command: Command::GetStatus,
-        })
-        .expect("request");
+        let frame = status_request();
         let clients = OnceCell::new();
         let ticks = Cell::new(0);
         let mut resumed = false;
@@ -983,12 +982,7 @@ mod tests {
     #[test]
     fn complete_private_request_preserves_response_and_runs_supervision() {
         let (server, mut client) = UnixStream::pair().expect("socket pair");
-        let frame = encode_request(&RequestEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: 7,
-            command: Command::GetStatus,
-        })
-        .expect("request");
+        let frame = status_request();
         client.write_all(&frame).expect("send");
         let mut ticks = 0;
         handle_connection_with_tick(
@@ -1072,11 +1066,16 @@ mod tests {
             std::process::id(),
             line!()
         ));
-        std::fs::write(&path, b"user file").expect("create sentinel");
-        let actual = socket_identity(&std::fs::symlink_metadata(&path).expect("stat sentinel"));
-        let wrong_device = SocketIdentity { device: actual.device.saturating_add(1), ..actual };
-        remove_owned_socket(&path, wrong_device).expect("inspect sentinel");
-        assert!(path.exists());
-        std::fs::remove_file(path).expect("remove sentinel");
+        let _listener = UnixListener::bind(&path).expect("bind sentinel socket");
+        let actual = socket_identity(&fs::symlink_metadata(&path).expect("stat socket"));
+        for wrong in [
+            SocketIdentity { device: actual.device ^ 1, ..actual },
+            SocketIdentity { inode: actual.inode ^ 1, ..actual },
+        ] {
+            remove_owned_socket(&path, wrong).expect("check ownership");
+            assert!(path.exists(), "removed socket for {wrong:?}");
+        }
+        remove_owned_socket(&path, actual).expect("remove owned socket");
+        assert!(!path.exists());
     }
 }
