@@ -594,6 +594,10 @@ mod tests {
             ..Router::default()
         }
     }
+    fn input_rule(application: ApplicationId) -> librewave_core::ApplicationAssignment {
+        librewave_core::ApplicationAssignment { application, source: SourceId::new(3) }
+    }
+
     fn sinks() -> [(SourceId, u32, u64); 1] {
         [(SourceId::new(3), 42, 100)]
     }
@@ -601,10 +605,7 @@ mod tests {
     fn remembered_rules_apply_to_new_incarnations_without_fighting_external_moves() {
         let mut router = router();
         let mut streams = vec![stream(1)];
-        let rule = librewave_core::ApplicationAssignment {
-            application: streams[0].identity,
-            source: SourceId::new(3),
-        };
+        let rule = input_rule(streams[0].identity);
         let now = Instant::now();
         let writes = router.reconcile(&[rule], &streams, &sinks(), now);
         assert_eq!(writes.len(), 1);
@@ -620,12 +621,7 @@ mod tests {
         streams.push(stream(2));
         assert_eq!(router.reconcile(&[rule], &streams, &sinks(), now).len(), 2);
         router.cancel(&streams, "test reconnect");
-        let mut restarted = super::Router {
-            default_ready: true,
-            settings_ready: true,
-            moving: Some(true),
-            ..Default::default()
-        };
+        let mut restarted = self::router();
         assert_eq!(restarted.reconcile(&[rule], &streams, &sinks(), now).len(), 2);
     }
 
@@ -634,10 +630,7 @@ mod tests {
         let mut router = router();
         let streams = [stream(1), stream(2)];
         let now = Instant::now();
-        let rules = [librewave_core::ApplicationAssignment {
-            application: streams[0].identity,
-            source: SourceId::new(3),
-        }];
+        let rules = [input_rule(streams[0].identity)];
         let writes = router.reconcile(&rules, &streams, &sinks(), now);
         router.update_target(1, writes[0].value.clone());
         router.observe_streams(StreamObservation::OverLimit, now);
@@ -666,10 +659,7 @@ mod tests {
                 let mut router = router();
                 let streams = [stream(1), stream(2)];
                 let now = Instant::now();
-                let rules = [librewave_core::ApplicationAssignment {
-                    application: streams[0].identity,
-                    source: SourceId::new(3),
-                }];
+                let rules = [input_rule(streams[0].identity)];
                 let writes = router.reconcile(&rules, &streams, &sinks(), now);
                 let desktop = Some(MetadataValue { type_: None, value: "desktop".into() });
                 router.update_target(1, writes[0].value.clone());
@@ -743,10 +733,7 @@ mod tests {
     fn overflow_retry_respects_changes_to_members_without_a_reply() {
         let mut router = router();
         let streams = [stream(1), stream(2)];
-        let rules = [librewave_core::ApplicationAssignment {
-            application: streams[0].identity,
-            source: SourceId::new(3),
-        }];
+        let rules = [input_rule(streams[0].identity)];
         let now = Instant::now();
         let writes = router.reconcile(&rules, &streams, &sinks(), now);
         router.update_target(1, writes[0].value.clone());
@@ -768,10 +755,7 @@ mod tests {
         for acknowledged in [false, true] {
             let mut router = router();
             let streams = [stream(1)];
-            let rules = [librewave_core::ApplicationAssignment {
-                application: streams[0].identity,
-                source: SourceId::new(3),
-            }];
+            let rules = [input_rule(streams[0].identity)];
             let now = Instant::now();
             let writes = router.reconcile(&rules, &streams, &sinks(), now);
             router.observe_streams(StreamObservation::OverLimit, now);
@@ -795,10 +779,7 @@ mod tests {
     fn overflow_retry_respects_a_desktop_choice_on_a_surviving_member() {
         let mut router = router();
         let streams = [stream(1), stream(2)];
-        let rules = [librewave_core::ApplicationAssignment {
-            application: streams[0].identity,
-            source: SourceId::new(3),
-        }];
+        let rules = [input_rule(streams[0].identity)];
         let now = Instant::now();
         let writes = router.reconcile(&rules, &streams, &sinks(), now);
         router.observe_streams(StreamObservation::OverLimit, now);
@@ -840,10 +821,7 @@ mod tests {
     fn a_stream_reclassified_as_another_app_does_not_block_its_former_group() {
         let mut router = router();
         let mut streams = [stream(1), stream(2)];
-        let rules = [librewave_core::ApplicationAssignment {
-            application: streams[0].identity,
-            source: SourceId::new(3),
-        }];
+        let rules = [input_rule(streams[0].identity)];
         let now = Instant::now();
         for write in router.reconcile(&rules, &streams, &sinks(), now) {
             router.update_target(write.subject, write.value);
@@ -874,10 +852,7 @@ mod tests {
             let mut router = router();
             let streams = [stream(1), stream(2)];
             let now = Instant::now();
-            let rules = [librewave_core::ApplicationAssignment {
-                application: streams[0].identity,
-                source: SourceId::new(3),
-            }];
+            let rules = [input_rule(streams[0].identity)];
             let writes = router.reconcile(&rules, &streams[..1], &sinks(), now);
             router.update_target(1, writes[0].value.clone());
             if during_rollback {
@@ -900,10 +875,7 @@ mod tests {
         for survivor in 0..2 {
             let mut router = router();
             let streams = [stream(1), stream(2), stream(3)];
-            let rules = [librewave_core::ApplicationAssignment {
-                application: streams[0].identity,
-                source: SourceId::new(3),
-            }];
+            let rules = [input_rule(streams[0].identity)];
             let now = Instant::now();
             for write in router.reconcile(&rules, &streams, &sinks(), now) {
                 router.update_target(write.subject, write.value);
@@ -932,10 +904,7 @@ mod tests {
             let now = Instant::now();
             let desired = Some(MetadataValue { type_: Some("Spa:Id".into()), value: "100".into() });
             router.update_target(1, desired.clone());
-            let rules = [librewave_core::ApplicationAssignment {
-                application: streams[0].identity,
-                source: SourceId::new(3),
-            }];
+            let rules = [input_rule(streams[0].identity)];
             let writes = router.reconcile(&rules, &streams, &sinks(), now);
             router.update_target(2, desired.clone());
             streams[1].links = vec![(4, 42), (5, 42)];

@@ -232,7 +232,7 @@ pub(super) enum GraphError {
     MissingNode(String),
     MissingPort { node_id: u32, direction: String, name: String },
     DriverMismatch { node: String, expected: u32, actual: Option<u32> },
-    EndpointCount(usize),
+    EndpointCount { expected: usize, actual: usize },
     InvalidFilterPort(String),
     CallbackDidNotQuiesce,
     AttemptFault(ProcessFault),
@@ -256,8 +256,11 @@ impl std::fmt::Display for GraphError {
             Self::DriverMismatch { node, expected, actual } => {
                 write!(formatter, "PipeWire node {node} has driver {actual:?}, expected {expected}")
             }
-            Self::EndpointCount(count) => {
-                write!(formatter, "PipeWire exposed {count} LibreWave audio endpoints, expected 4")
+            Self::EndpointCount { expected, actual } => {
+                write!(
+                    formatter,
+                    "PipeWire exposed {actual} LibreWave audio endpoints, expected {expected}"
+                )
             }
             Self::InvalidFilterPort(name) => {
                 write!(formatter, "PipeWire filter port {name} has an invalid DSP contract")
@@ -338,7 +341,6 @@ pub(super) enum AdapterPortMode {
 }
 
 impl<P: GraphProcessor> InactiveGraph<P> {
-    #[allow(clippy::too_many_lines)]
     pub(super) fn construct(
         remote_name: &str,
         endpoints: &[EndpointPlan],
@@ -1000,7 +1002,11 @@ fn validate_endpoint_count(state: &RegistryState, expected: usize) -> Result<(),
                 && matches!(state.node_class(**id), Some("Audio/Sink" | "Audio/Source/Virtual"))
         })
         .count();
-    if count == expected { Ok(()) } else { Err(GraphError::EndpointCount(count)) }
+    if count == expected {
+        Ok(())
+    } else {
+        Err(GraphError::EndpointCount { expected, actual: count })
+    }
 }
 
 fn validate_drivers(
@@ -1192,6 +1198,13 @@ mod tests {
             validate_endpoints(&plans[..3]),
             Err(GraphError::InvalidEndpointContract)
         ));
+    }
+
+    #[test]
+    fn missing_adapters_report_the_requested_layout_size() {
+        let state = RegistryState::new(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))));
+        let error = validate_endpoint_count(&state, 14).expect_err("no public endpoints");
+        assert_eq!(error.to_string(), "PipeWire exposed 0 LibreWave audio endpoints, expected 14");
     }
 
     #[test]
@@ -1452,16 +1465,7 @@ mod tests {
             assert_driver_stable(&graph, &plans);
             graph.teardown().expect("remove complete graph");
             graph.teardown().expect("idempotent teardown");
-            let nodes = server
-                .command("pw-cli")
-                .args(["-r", REMOTE, "ls", "Node"])
-                .output()
-                .expect("residual nodes");
-            assert!(nodes.status.success());
-            assert!(
-                !String::from_utf8_lossy(&nodes.stdout).contains("librewave."),
-                "owned input node survived teardown"
-            );
+            server.assert_no_owned_nodes();
         }
 
         #[test]
@@ -1520,12 +1524,7 @@ mod tests {
                 assert!(!graph.diagnostics().failed);
             }
             graph.teardown().expect("teardown");
-            let nodes = server
-                .command("pw-cli")
-                .args(["-r", REMOTE, "ls", "Node"])
-                .output()
-                .expect("inspect cleanup");
-            assert!(!String::from_utf8_lossy(&nodes.stdout).contains("librewave."));
+            server.assert_no_owned_nodes();
         }
 
         #[test]
@@ -1690,17 +1689,7 @@ mod tests {
             let mut endpoints = DELIBERATE_ENDPOINTS.to_vec();
             endpoints.push(librewave_core::EndpointId::Input { source: SourceId::new(3) });
             let plans = endpoint_plans(&endpoints).expect("application input plans");
-            let processor = LayoutProbe { sources: 2, cycles: Arc::new(AtomicU64::new(0)) };
-            let mut graph = InactiveGraph::construct(
-                REMOTE,
-                &plans,
-                NonZeroU32::new(128).expect("quantum"),
-                AdapterPortMode::WirePlumber,
-                processor,
-            )
-            .expect("private software graph")
-            .activate()
-            .expect("active graph");
+            let mut graph = application_graph(&plans);
             let players: Vec<_> = (0..2).map(|_| TestChild(server.command("pw-play").args([
                 "--target", "librewave.system", "--raw", "--rate", "48000", "--channels", "2", "--format", "s16",
                 "--properties", "application.id=org.librewave.TestPlayer application.name=TestPlayer", "/dev/zero",
@@ -2183,6 +2172,9 @@ mod tests {
             );
             roundtrip(&graph.inner.main_loop, &graph.inner.core)
                 .expect("publish inactive client change");
+            run_cycles(&mut graph, 1);
+            let audio = graph.diagnostics();
+            assert!(!audio.failed && audio.process_cycles > 0, "idle client faulted audio");
             assert_eq!(graph.applications(), after_close);
             graph.teardown().expect("release private graph");
         }
@@ -2223,7 +2215,13 @@ mod tests {
                 plans,
                 NonZeroU32::new(128).expect("quantum"),
                 AdapterPortMode::WirePlumber,
-                LayoutProbe { sources: 2, cycles: Arc::new(AtomicU64::new(0)) },
+                LayoutProbe {
+                    sources: plans
+                        .iter()
+                        .filter(|plan| plan.direction == PipeWireEndpointDirection::Input)
+                        .count(),
+                    cycles: Arc::new(AtomicU64::new(0)),
+                },
             )
             .expect("private graph")
             .activate()
@@ -2375,6 +2373,20 @@ mod tests {
                     unsafe { std::env::set_var(name, value) };
                 }
                 Self { child, root, prior_environment }
+            }
+
+            fn nodes(&self) -> String {
+                let nodes = self
+                    .command("pw-cli")
+                    .args(["-r", REMOTE, "ls", "Node"])
+                    .output()
+                    .expect("inspect private nodes");
+                assert!(nodes.status.success(), "pw-cli node listing failed");
+                String::from_utf8(nodes.stdout).expect("UTF-8 nodes")
+            }
+
+            fn assert_no_owned_nodes(&self) {
+                assert!(!self.nodes().contains("librewave."), "LibreWave node survived teardown");
             }
 
             fn force_quantum(&self, frames: u32) {
@@ -3156,11 +3168,6 @@ context.modules = [
             assert!(consumer_diagnostics.system_latency_max <= 2 * quantum.get());
             assert!(consumer_diagnostics.active_system_cycles > 0);
             assert!(proof.aligned_system.load(Ordering::Relaxed) > 0);
-            assert_eq!(
-                consumer_diagnostics.silent_system_cycles
-                    + consumer_diagnostics.active_system_cycles,
-                consumer_diagnostics.cycles
-            );
             assert_driver_stable(&graph, &plans);
 
             if quantum.get() == 256 {
@@ -3209,20 +3216,16 @@ context.modules = [
             assert_driver_stable(&graph, &plans);
 
             consumer.destroy();
+            let final_consumer = consumer.diagnostics();
+            assert_eq!(
+                final_consumer.silent_system_cycles + final_consumer.active_system_cycles,
+                final_consumer.cycles
+            );
             producer.destroy();
             roundtrip(&graph.inner.main_loop, &graph.inner.core).expect("remove test peers");
             graph.teardown().expect("tear down integration graph");
             graph.teardown().expect("repeat successful graph teardown");
-            let nodes = server
-                .command("pw-cli")
-                .args(["-r", REMOTE, "ls", "Node"])
-                .output()
-                .expect("list residual nodes");
-            assert!(nodes.status.success(), "pw-cli node listing failed");
-            assert!(
-                !String::from_utf8_lossy(&nodes.stdout).contains("librewave."),
-                "LibreWave node survived teardown"
-            );
+            server.assert_no_owned_nodes();
             let links = server
                 .command("pw-cli")
                 .args(["-r", REMOTE, "ls", "Link"])
@@ -3298,12 +3301,7 @@ context.modules = [
             assert_eq!(graph.changed_quantum(), Some((128, 64)));
             graph.teardown().expect("tear down forced-change graph");
             graph.teardown().expect("repeat successful forced-change teardown");
-            let nodes = server
-                .command("pw-cli")
-                .args(["-r", REMOTE, "ls", "Node"])
-                .output()
-                .expect("list nodes after forced fault");
-            assert!(!String::from_utf8_lossy(&nodes.stdout).contains("librewave."));
+            server.assert_no_owned_nodes();
         }
 
         #[test]
@@ -3320,25 +3318,31 @@ context.modules = [
             run_forced_quantum_fault(4);
         }
 
+        fn running_graph(proof: Arc<ProcessorProof>) -> ActiveGraph<EngineProcessor> {
+            let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoints");
+            let mut graph = InactiveGraph::construct(
+                REMOTE,
+                &plans,
+                NonZeroU32::new(256).expect("quantum"),
+                AdapterPortMode::SelfConfigured,
+                EngineProcessor::new(1024, proof),
+            )
+            .expect("construct private graph")
+            .activate()
+            .expect("activate private graph");
+            run_cycles(&mut graph, 64);
+            let diagnostics = graph.diagnostics();
+            assert!(!diagnostics.failed && diagnostics.process_cycles >= 64);
+            graph
+        }
+
         #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; stops only the private PipeWire server without USB or ALSA"]
         fn private_graph_teardown_after_server_disconnect() {
             assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
             for dispatch_first in [true, false] {
                 let mut server = PrivatePipeWire::start(256, if dispatch_first { 12 } else { 13 });
-                let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoints");
-                let processor = EngineProcessor::new(1024, Arc::new(ProcessorProof::default()));
-                let mut graph = InactiveGraph::construct(
-                    REMOTE,
-                    &plans,
-                    NonZeroU32::new(256).expect("quantum"),
-                    AdapterPortMode::SelfConfigured,
-                    processor,
-                )
-                .expect("construct private graph")
-                .activate()
-                .expect("activate private graph");
-                run_cycles(&mut graph, 64);
+                let mut graph = running_graph(Arc::new(ProcessorProof::default()));
                 server.child.kill().expect("stop only private server");
                 server.child.wait().expect("private server exited");
                 if dispatch_first {
@@ -3357,31 +3361,11 @@ context.modules = [
             assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
             for cycle in 20..25 {
                 let mut server = PrivatePipeWire::start(256, cycle);
-                let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoints");
                 let proof = Arc::new(ProcessorProof::default());
-                let processor = EngineProcessor::new(1024, Arc::clone(&proof));
-                let mut graph = InactiveGraph::construct(
-                    REMOTE,
-                    &plans,
-                    NonZeroU32::new(256).expect("quantum"),
-                    AdapterPortMode::SelfConfigured,
-                    processor,
-                )
-                .expect("construct replacement graph")
-                .activate()
-                .expect("activate replacement graph");
-                run_cycles(&mut graph, 64);
-                assert!(!graph.diagnostics().failed, "cycle {cycle} faulted before recovery proof");
-                assert!(graph.diagnostics().process_cycles >= 64);
+                let mut graph = running_graph(Arc::clone(&proof));
                 assert!(proof.idle.load(Ordering::Relaxed) > 0);
                 assert_eq!(proof.vector_errors.load(Ordering::Relaxed), 0);
-                let nodes = server
-                    .command("pw-cli")
-                    .args(["-r", REMOTE, "ls", "Node"])
-                    .output()
-                    .expect("inspect private graph");
-                assert!(nodes.status.success());
-                let nodes = String::from_utf8_lossy(&nodes.stdout);
+                let nodes = server.nodes();
                 for name in [
                     "librewave.system",
                     "librewave.microphone",
@@ -3411,19 +3395,7 @@ context.modules = [
         fn private_graph_teardown_keeps_unconfirmed_timeout_terminal() {
             assert_eq!(std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(), Ok("1"));
             let server = PrivatePipeWire::start(256, 14);
-            let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoints");
-            let processor = EngineProcessor::new(1024, Arc::new(ProcessorProof::default()));
-            let mut graph = InactiveGraph::construct(
-                REMOTE,
-                &plans,
-                NonZeroU32::new(256).expect("quantum"),
-                AdapterPortMode::SelfConfigured,
-                processor,
-            )
-            .expect("construct private graph")
-            .activate()
-            .expect("activate private graph");
-            run_cycles(&mut graph, 64);
+            let mut graph = running_graph(Arc::new(ProcessorProof::default()));
             let pid = server.child.id().to_string();
             assert!(
                 Command::new("kill")
@@ -3445,6 +3417,60 @@ context.modules = [
             assert_eq!(graph.teardown(), result);
         }
 
+        fn raw_stereo(
+            mut command: Command,
+            target: &str,
+            rate: &str,
+            path: &str,
+            stderr: Stdio,
+        ) -> TestChild {
+            TestChild(
+                command
+                    .args([
+                        "--target",
+                        target,
+                        "--raw",
+                        "--rate",
+                        rate,
+                        "--channels",
+                        "2",
+                        "--format",
+                        "s16",
+                        path,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(stderr)
+                    .spawn()
+                    .expect("start stereo test stream"),
+            )
+        }
+
+        fn monitor_links(links: &str) -> bool {
+            links.contains("pw-play:output_FL\n  |-> librewave.system:playback_FL")
+                && links.contains("pw-play:output_FR\n  |-> librewave.system:playback_FR")
+                && links.contains("librewave.monitor-mix:capture_FL\n  |-> pw-record:input_FL")
+                && links.contains("librewave.monitor-mix:capture_FR\n  |-> pw-record:input_FR")
+        }
+
+        fn wait_for_monitor_links(
+            graph: &mut ActiveGraph<EngineProcessor>,
+            mut command: Command,
+        ) -> String {
+            command.arg("-l");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut links = String::new();
+            while Instant::now() < deadline && !graph.diagnostics().failed {
+                graph.iterate(Duration::from_millis(10));
+                let output = command.output().expect("inspect links");
+                assert!(output.status.success(), "pw-link failed");
+                links = String::from_utf8_lossy(&output.stdout).into_owned();
+                if monitor_links(&links) {
+                    break;
+                }
+            }
+            links
+        }
+
         #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1; uses private policy and software clients without USB or ALSA"]
         fn private_wireplumber_starts_with_waiting_clients() {
@@ -3454,45 +3480,19 @@ context.modules = [
             for (cycle, rate) in [(9, "48000"), (10, "44100")] {
                 let server = PrivatePipeWire::start(256, cycle);
                 let policy = server.start_wireplumber();
-                let player = TestChild(
-                    server
-                        .command("pw-play")
-                        .args([
-                            "--target",
-                            "librewave.system",
-                            "--raw",
-                            "--rate",
-                            rate,
-                            "--channels",
-                            "2",
-                            "--format",
-                            "s16",
-                            "/dev/zero",
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .expect("waiting private player"),
+                let player = raw_stereo(
+                    server.command("pw-play"),
+                    "librewave.system",
+                    rate,
+                    "/dev/zero",
+                    Stdio::null(),
                 );
-                let recorder = TestChild(
-                    server
-                        .command("pw-record")
-                        .args([
-                            "--target",
-                            "librewave.microphone",
-                            "--raw",
-                            "--rate",
-                            rate,
-                            "--channels",
-                            "2",
-                            "--format",
-                            "s16",
-                            "/dev/null",
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .expect("waiting private recorder"),
+                let recorder = raw_stereo(
+                    server.command("pw-record"),
+                    "librewave.microphone",
+                    rate,
+                    "/dev/null",
+                    Stdio::null(),
                 );
                 let plans = endpoint_plans(DELIBERATE_ENDPOINTS).expect("endpoints");
                 let processor = EngineProcessor::new(1024, Arc::new(ProcessorProof::default()));
@@ -3568,10 +3568,6 @@ context.modules = [
 
         #[test]
         #[ignore = "requires LIBREWAVE_PIPEWIRE_INTEGRATION=1 and private PipeWire/WirePlumber runtime tools"]
-        #[allow(
-            clippy::too_many_lines,
-            reason = "the isolated runtime and both client links are one regression"
-        )]
         fn private_wireplumber_routes_a_named_player_to_system() {
             assert_eq!(
                 std::env::var("LIBREWAVE_PIPEWIRE_INTEGRATION").as_deref(),
@@ -3596,68 +3592,27 @@ context.modules = [
             .expect("construct private graph")
             .activate()
             .expect("activate private graph");
-            let mut player = TestChild(
-                server
-                    .command("pw-play")
-                    .args([
-                        "--target",
-                        "librewave.system",
-                        "--raw",
-                        "--rate",
-                        "48000",
-                        "--channels",
-                        "2",
-                        "--format",
-                        "s16",
-                        "/dev/zero",
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::from(
-                        fs::File::create(server.root.join("pw-play.log"))
-                            .expect("create private player log"),
-                    ))
-                    .spawn()
-                    .expect("start silent targeted player"),
+            let mut player = raw_stereo(
+                server.command("pw-play"),
+                "librewave.system",
+                "48000",
+                "/dev/zero",
+                Stdio::from(
+                    fs::File::create(server.root.join("pw-play.log"))
+                        .expect("create private player log"),
+                ),
             );
-            let mut recorder = TestChild(
-                server
-                    .command("pw-record")
-                    .args([
-                        "--target",
-                        "librewave.monitor-mix",
-                        "--raw",
-                        "--rate",
-                        "48000",
-                        "--channels",
-                        "2",
-                        "--format",
-                        "s16",
-                        "/dev/null",
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::from(
-                        fs::File::create(server.root.join("pw-record.log"))
-                            .expect("create private recorder log"),
-                    ))
-                    .spawn()
-                    .expect("start targeted recorder"),
+            let mut recorder = raw_stereo(
+                server.command("pw-record"),
+                "librewave.monitor-mix",
+                "48000",
+                "/dev/null",
+                Stdio::from(
+                    fs::File::create(server.root.join("pw-record.log"))
+                        .expect("create private recorder log"),
+                ),
             );
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut links = String::new();
-            while Instant::now() < deadline && !graph.diagnostics().failed {
-                graph.iterate(Duration::from_millis(10));
-                let output =
-                    server.command("pw-link").arg("-l").output().expect("inspect private links");
-                assert!(output.status.success(), "pw-link failed");
-                links = String::from_utf8_lossy(&output.stdout).into_owned();
-                if links.contains("pw-play:output_FL\n  |-> librewave.system:playback_FL")
-                    && links.contains("pw-play:output_FR\n  |-> librewave.system:playback_FR")
-                    && links.contains("librewave.monitor-mix:capture_FL\n  |-> pw-record:input_FL")
-                    && links.contains("librewave.monitor-mix:capture_FR\n  |-> pw-record:input_FR")
-                {
-                    break;
-                }
-            }
+            let links = wait_for_monitor_links(&mut graph, server.command("pw-link"));
             let player_status = player.0.try_wait().expect("inspect private player");
             let recorder_status = recorder.0.try_wait().expect("inspect private recorder");
             let wireplumber_status = wireplumber.0.try_wait().expect("inspect private WirePlumber");
@@ -3670,10 +3625,7 @@ context.modules = [
             drop(player);
             drop(recorder);
             assert!(
-                links.contains("pw-play:output_FL\n  |-> librewave.system:playback_FL")
-                    && links.contains("pw-play:output_FR\n  |-> librewave.system:playback_FR")
-                    && links.contains("librewave.monitor-mix:capture_FL\n  |-> pw-record:input_FL")
-                    && links.contains("librewave.monitor-mix:capture_FR\n  |-> pw-record:input_FR"),
+                monitor_links(&links),
                 "named streams did not link to LibreWave endpoints: graph_failed={} graph_faults={:?} player={player_status:?} player_log={player_log} recorder={recorder_status:?} recorder_log={recorder_log} wireplumber={wireplumber_status:?} wireplumber_log={wireplumber_log} links={links}",
                 graph.diagnostics().failed,
                 graph.diagnostics().faults,
@@ -3705,8 +3657,13 @@ context.modules = [
             .expect("construct desktop graph")
             .activate()
             .expect("activate desktop graph");
-            let deadline = Instant::now() + Duration::from_millis(750);
-            while Instant::now() < deadline && !graph.diagnostics().failed {
+            let cycles =
+                Duration::from_secs_f64(64.0 * f64::from(graph.inner.quantum.get()) / 48_000.0);
+            let deadline = Instant::now() + cycles + Duration::from_millis(500);
+            while Instant::now() < deadline
+                && !graph.diagnostics().failed
+                && graph.diagnostics().process_cycles < 64
+            {
                 graph.iterate(Duration::from_millis(10));
             }
             let diagnostics = graph.diagnostics();
@@ -3742,25 +3699,21 @@ context.modules = [
             assert!(original.status.success());
             let original = String::from_utf8_lossy(&original.stdout);
             let original = original.split_whitespace().nth(1).expect("source volume value");
-            let volume = Command::new("wpctl")
-                .args(["set-volume", &microphone, "0.5"])
-                .status()
-                .expect("set temporary source volume");
-            assert!(volume.success(), "wpctl could not set source volume");
-            let volume = Command::new("wpctl")
-                .args(["get-volume", &microphone])
-                .output()
-                .expect("read temporary source volume");
-            assert!(volume.status.success());
-            assert!(
-                String::from_utf8_lossy(&volume.stdout).contains("0.50"),
-                "temporary source volume did not read back",
-            );
+            let set = Command::new("wpctl").args(["set-volume", &microphone, "0.5"]).status();
+            let readback = Command::new("wpctl").args(["get-volume", &microphone]).output();
             let restored = Command::new("wpctl")
                 .args(["set-volume", &microphone, original])
                 .status()
                 .expect("restore source volume");
             assert!(restored.success(), "wpctl could not restore source volume");
+            assert!(set.expect("set temporary source volume").success());
+            let volume = readback.expect("read temporary source volume");
+            assert!(volume.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&volume.stdout).split_whitespace().nth(1),
+                Some("0.50"),
+                "temporary source volume did not read back",
+            );
             graph.teardown().expect("tear down desktop graph");
         }
 
@@ -3788,67 +3741,25 @@ context.modules = [
             .expect("construct desktop graph")
             .activate()
             .expect("activate desktop graph");
-            let player = TestChild(
-                Command::new("pw-play")
-                    .args([
-                        "--target",
-                        "librewave.system",
-                        "--raw",
-                        "--rate",
-                        "48000",
-                        "--channels",
-                        "2",
-                        "--format",
-                        "s16",
-                        "/dev/zero",
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("start silent desktop player"),
+            let player = raw_stereo(
+                Command::new("pw-play"),
+                "librewave.system",
+                "48000",
+                "/dev/zero",
+                Stdio::null(),
             );
-            let recorder = TestChild(
-                Command::new("pw-record")
-                    .args([
-                        "--target",
-                        "librewave.monitor-mix",
-                        "--raw",
-                        "--rate",
-                        "48000",
-                        "--channels",
-                        "2",
-                        "--format",
-                        "s16",
-                        "/dev/null",
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("start desktop recorder"),
+            let recorder = raw_stereo(
+                Command::new("pw-record"),
+                "librewave.monitor-mix",
+                "48000",
+                "/dev/null",
+                Stdio::null(),
             );
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut links = String::new();
-            while Instant::now() < deadline && !graph.diagnostics().failed {
-                graph.iterate(Duration::from_millis(10));
-                let output = Command::new("pw-link").arg("-l").output().expect("inspect links");
-                assert!(output.status.success(), "pw-link failed");
-                links = String::from_utf8_lossy(&output.stdout).into_owned();
-                if links.contains("pw-play:output_FL\n  |-> librewave.system:playback_FL")
-                    && links.contains("pw-play:output_FR\n  |-> librewave.system:playback_FR")
-                    && links.contains("librewave.monitor-mix:capture_FL\n  |-> pw-record:input_FL")
-                    && links.contains("librewave.monitor-mix:capture_FR\n  |-> pw-record:input_FR")
-                {
-                    break;
-                }
-            }
+            let links = wait_for_monitor_links(&mut graph, Command::new("pw-link"));
             drop(recorder);
             drop(player);
             assert!(
-                !graph.diagnostics().failed
-                    && links.contains("pw-play:output_FL\n  |-> librewave.system:playback_FL")
-                    && links.contains("pw-play:output_FR\n  |-> librewave.system:playback_FR")
-                    && links.contains("librewave.monitor-mix:capture_FL\n  |-> pw-record:input_FL")
-                    && links.contains("librewave.monitor-mix:capture_FR\n  |-> pw-record:input_FR"),
+                !graph.diagnostics().failed && monitor_links(&links),
                 "desktop streams did not link to LibreWave: graph_failed={} faults={:?} links={links}",
                 graph.diagnostics().failed,
                 graph.diagnostics().faults,
@@ -3890,13 +3801,7 @@ context.modules = [
             crate::audio_host::attempt::tests::private_composed_attempt(REMOTE);
             drop(desktop_driver);
             roundtrip(&main_loop, &core).expect("remove competing private driver");
-            let nodes = server
-                .command("pw-cli")
-                .args(["-r", REMOTE, "ls", "Node"])
-                .output()
-                .expect("list nodes after composed teardown");
-            assert!(nodes.status.success());
-            assert!(!String::from_utf8_lossy(&nodes.stdout).contains("librewave."));
+            server.assert_no_owned_nodes();
         }
 
         #[test]
