@@ -130,16 +130,15 @@ impl Shell {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpui-tests"))]
 mod tests {
-    #[cfg(feature = "gpui-tests")]
+    use crate::app::tests::{click, shell_with};
+
     #[gpui::test]
     fn enter_does_not_confirm_and_a_busy_window_keeps_the_dialog(cx: &mut gpui::TestAppContext) {
-        use crate::app::tests::shell_with;
         let (view, cx) = cx.add_window_view(|_, _| shell_with(librewave_core::Snapshot::empty()));
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_settings(window, cx)));
-        let reset = cx.debug_bounds("reset-configuration").expect("reset button");
-        cx.simulate_click(reset.center(), gpui::Modifiers::none());
+        click(cx, "reset-configuration");
         cx.simulate_keystrokes("enter");
         view.read_with(cx, |view, _| {
             assert!(view.confirmation.is_some());
@@ -152,23 +151,19 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "gpui-tests")]
     #[gpui::test]
     fn reset_asks_first_and_cancel_keeps_settings_open_without_a_request(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::app::tests::shell_with;
         let (view, cx) = cx.add_window_view(|_, _| shell_with(librewave_core::Snapshot::empty()));
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_settings(window, cx)));
-        let reset = cx.debug_bounds("reset-configuration").expect("reset button");
-        cx.simulate_click(reset.center(), gpui::Modifiers::none());
+        click(cx, "reset-configuration");
         assert!(cx.debug_bounds("confirmation").is_some());
         view.read_with(cx, |view, _| {
             assert!(view.settings_modal.is_some());
             assert!(!view.pending, "asking sends nothing");
         });
-        let cancel = cx.debug_bounds("confirmation-cancel").expect("cancel button");
-        cx.simulate_click(cancel.center(), gpui::Modifiers::none());
+        click(cx, "confirmation-cancel");
         view.read_with(cx, |view, _| {
             assert!(view.confirmation.is_none());
             assert!(view.settings_modal.is_some());

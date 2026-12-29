@@ -1031,8 +1031,7 @@ mod tests {
             }
             cx.simulate_keystrokes("ctrl-,");
             for page in ["pane-setup", "pane-connection", "pane-audio"] {
-                let bounds = cx.debug_bounds(page).expect(page);
-                cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+                click(cx, page);
                 assert!(cx.debug_bounds("action-error").is_some(), "error hidden on {page}");
                 cx.simulate_keystrokes("tab");
                 cx.update(|window, cx| {
@@ -1265,11 +1264,7 @@ mod tests {
             edit.command(&snapshot).is_none(),
             "acknowledged final position is not written twice"
         );
-        assert!(
-            FaderEdit { source: librewave_core::SourceId::new(999), ..edit }
-                .command(&snapshot)
-                .is_none()
-        );
+        assert!(FaderEdit { source: SourceId::new(999), ..edit }.command(&snapshot).is_none());
     }
 
     #[test]
@@ -1455,7 +1450,7 @@ mod tests {
                 let changed = FixedPointValue { raw: 20 * 256, fractional_bits: 8 };
                 fixture_config(&mut applied).input_gain = changed;
                 fixture_config(&mut applied).input_mute = true;
-                respond_to_levels(&mut shell, 1, move |command| {
+                respond_to_commands(&mut shell, 1, move |command| {
                     assert_eq!(
                         command,
                         Command::SetWave3Control {
@@ -1473,7 +1468,7 @@ mod tests {
                 let start = gpui::point(slider.right() - px(2.), slider.center().y);
                 cx.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::none());
             } else {
-                press_and_release(cx, "gain-slider");
+                click(cx, "gain-slider");
             }
             view.update(cx, |view, cx| {
                 assert_eq!(view.level_gesture.is_some(), held);
@@ -1737,14 +1732,14 @@ mod tests {
     }
 
     #[cfg(feature = "gpui-tests")]
-    fn press_and_release(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    #[track_caller]
+    pub(super) fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
         let bounds = cx.debug_bounds(selector).expect(selector);
-        cx.simulate_mouse_down(bounds.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
-        cx.simulate_mouse_up(bounds.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
     }
 
     #[cfg(feature = "gpui-tests")]
-    fn respond_to_levels(
+    pub(super) fn respond_to_commands(
         shell: &mut Shell,
         count: usize,
         mut respond: impl FnMut(Command) -> Result<Response, IpcError> + Send + 'static,
@@ -1754,7 +1749,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let socket = std::env::temp_dir().join(format!(
-            "librewave-levels-{}-{}.sock",
+            "librewave-ui-{}-{}.sock",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1762,7 +1757,7 @@ mod tests {
         shell.socket = socket.clone();
         std::thread::spawn(move || {
             for _ in 0..count {
-                let (stream, _) = listener.accept().expect("accept level");
+                let (stream, _) = listener.accept().expect("accept command");
                 handle_connection(stream, PeerCredentialPolicy::current_user(), &mut respond)
                     .expect("reply");
             }
@@ -1774,7 +1769,7 @@ mod tests {
     #[gpui::test]
     fn arrow_keys_step_from_the_queued_fader_level(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
-        press_and_release(cx, "fader-2-monitor");
+        click(cx, "fader-2-monitor");
         cx.simulate_keystrokes("up up");
         view.read_with(cx, |view, _| {
             assert_eq!(view.request_epoch, 0);
@@ -1804,7 +1799,7 @@ mod tests {
                 .expect("unequal faders");
             let mut mixer = snapshot.mixer.clone();
             let mut shell = shell_with(snapshot);
-            let server = respond_to_levels(&mut shell, 2, move |command| {
+            let server = respond_to_commands(&mut shell, 2, move |command| {
                 mixer.profile = match command {
                     Command::SetMixerFaders { source, expected_generation, monitor, stream } => {
                         assert_eq!(
@@ -1829,10 +1824,6 @@ mod tests {
                 Ok(Response::MixerChanged { mixer: mixer.clone() })
             });
             let (view, cx) = cx.add_window_view(|_, _| shell);
-            let click = |cx: &mut gpui::VisualTestContext, id| {
-                let bounds = cx.debug_bounds(id).expect("control");
-                cx.simulate_click(bounds.center(), gpui::Modifiers::none());
-            };
             click(cx, "linked-faders-2");
             if keyboard {
                 let fader = cx.debug_bounds("fader-2-monitor").expect("fader");
@@ -1866,7 +1857,7 @@ mod tests {
         let mut shell = stalled_preview();
         let mut mixer = Snapshot::empty().mixer;
         let mut expected = [(1, MixTarget::Monitor), (2, MixTarget::Stream)].into_iter();
-        let server = respond_to_levels(&mut shell, 2, move |command| {
+        let server = respond_to_commands(&mut shell, 2, move |command| {
             let Command::SetMixerRoute { source, target, expected_generation, route } = command
             else {
                 panic!("expected a route change, got {command:?}");
@@ -1877,7 +1868,7 @@ mod tests {
             Ok(Response::MixerChanged { mixer: mixer.clone() })
         });
         let (view, cx) = cx.add_window_view(|_, _| shell);
-        press_and_release(cx, "fader-1-monitor");
+        click(cx, "fader-1-monitor");
         let fader = cx.debug_bounds("fader-2-stream").expect("second fader");
         cx.simulate_mouse_down(fader.center(), gpui::MouseButton::Left, gpui::Modifiers::none());
         view.read_with(cx, |view, _| {
@@ -1921,7 +1912,7 @@ mod tests {
             }
             let mut mixer = Snapshot::empty().mixer;
             let server =
-                respond_to_levels(&mut shell, if linked { 1 } else { 2 }, move |command| {
+                respond_to_commands(&mut shell, if linked { 1 } else { 2 }, move |command| {
                     mixer.profile = match command {
                         Command::SetMixerRoute { source, target, route, .. } if !linked => {
                             mixer.profile.with_route(source, target, route)
@@ -1935,18 +1926,14 @@ mod tests {
                     Ok(Response::MixerChanged { mixer: mixer.clone() })
                 });
             let (view, cx) = cx.add_window_view(|_, _| shell);
-            press_and_release(cx, "fader-2-monitor");
+            click(cx, "fader-2-monitor");
             let stream = cx.debug_bounds("fader-2-stream").expect("stream");
             cx.simulate_click(
                 gpui::point(stream.center().x, stream.bottom() - px(1.)),
                 gpui::Modifiers::none(),
             );
-            let toggle = |cx: &mut gpui::VisualTestContext, selector| {
-                let link = cx.debug_bounds(selector).expect("link");
-                cx.simulate_click(link.center(), gpui::Modifiers::none());
-            };
-            toggle(cx, "linked-faders-2");
-            toggle(cx, "linked-faders-1");
+            click(cx, "linked-faders-2");
+            click(cx, "linked-faders-1");
             view.update(cx, |view, cx| {
                 assert_eq!(view.linked_faders.contains(&SYSTEM_SOURCE_ID), linked);
                 assert!(view.linked_faders.contains(&SourceId::new(1)));
@@ -1967,7 +1954,7 @@ mod tests {
                 assert!(view.action_error.is_none() && view.level_commits.is_empty());
             });
             server.join().expect("server");
-            toggle(cx, "linked-faders-2");
+            click(cx, "linked-faders-2");
             view.read_with(cx, |view, _| {
                 assert_ne!(view.linked_faders.contains(&SYSTEM_SOURCE_ID), linked);
             });
@@ -2041,7 +2028,7 @@ mod tests {
     #[gpui::test]
     fn a_failed_preview_ends_the_level_drag(cx: &mut gpui::TestAppContext) {
         let mut shell = stalled_preview();
-        let server = respond_to_levels(&mut shell, 1, |command| {
+        let server = respond_to_commands(&mut shell, 1, |command| {
             assert!(matches!(command, Command::PreviewMixer { .. }));
             Err(IpcError { kind: IpcErrorKind::InvalidRequest, message: "preview rejected".into() })
         });
@@ -2071,7 +2058,7 @@ mod tests {
     #[gpui::test]
     fn mismatched_replies_never_acknowledge_queued_levels(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
-        press_and_release(cx, "fader-1-monitor");
+        click(cx, "fader-1-monitor");
         view.update(cx, |view, cx| {
             assert_eq!(view.level_commits.len(), 1);
             view.finish_preview(Ok(Response::AudioAccessChecked), cx);
@@ -2106,11 +2093,9 @@ mod tests {
         let toggle = "fader-1-monitor-toggle";
         for control in [toggle, "mute-microphone", "app-installed-0"] {
             if control == "app-installed-0" {
-                let edit = cx.debug_bounds("edit-input-2").expect("system settings");
-                cx.simulate_click(edit.center(), gpui::Modifiers::none());
+                click(cx, "edit-input-2");
             }
-            let bounds = cx.debug_bounds(control).expect(control);
-            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            click(cx, control);
             let feedback = cx.debug_bounds("action-error").expect("feedback");
             assert!(feedback.top() >= px(TITLEBAR), "{control}");
             if let Some(menu) = cx.debug_bounds("channel-menu") {
@@ -2128,8 +2113,7 @@ mod tests {
             view.pending = false;
             cx.notify();
         });
-        let mute = cx.debug_bounds(toggle).expect("available mute");
-        cx.simulate_click(mute.center(), gpui::Modifiers::none());
+        click(cx, toggle);
         view.read_with(cx, |view, _| assert_eq!(view.request_epoch, 1));
     }
 
@@ -2159,8 +2143,7 @@ mod tests {
                 banner.top() >= px(TITLEBAR) && banner.bottom() <= px(650.),
                 "hidden feedback at {width}: {banner:?}"
             );
-            let dismiss = cx.debug_bounds("dismiss-error").expect("dismiss");
-            cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+            click(cx, "dismiss-error");
             assert!(cx.debug_bounds("action-error").is_none());
         }
     }
@@ -2172,8 +2155,7 @@ mod tests {
             let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
             cx.simulate_resize(gpui::size(px(1280.), px(840.)));
             if existing {
-                let mute = cx.debug_bounds("fader-2-monitor-toggle").expect("mute");
-                cx.simulate_click(mute.center(), gpui::Modifiers::none());
+                click(cx, "fader-2-monitor-toggle");
                 assert!(cx.debug_bounds("action-error").is_some());
             }
             let track = cx.debug_bounds("fader-1-monitor").expect("track");
@@ -2228,7 +2210,7 @@ mod tests {
     #[gpui::test]
     fn an_automatic_save_keeps_a_refused_mute_visible(cx: &mut gpui::TestAppContext) {
         let mut shell = stalled_preview();
-        let server = respond_to_levels(&mut shell, 1, |command| {
+        let server = respond_to_commands(&mut shell, 1, |command| {
             let Command::SetMixerRoute { source, target, route, .. } = command else {
                 panic!("expected a level change");
             };
@@ -2237,9 +2219,8 @@ mod tests {
             Ok(Response::MixerChanged { mixer: MixerSnapshot::inactive(profile) })
         });
         let (view, cx) = cx.add_window_view(|_, _| shell);
-        press_and_release(cx, "fader-1-monitor");
-        let mute = cx.debug_bounds("fader-2-monitor-toggle").expect("mute");
-        cx.simulate_click(mute.center(), gpui::Modifiers::none());
+        click(cx, "fader-1-monitor");
+        click(cx, "fader-2-monitor-toggle");
         view.update(cx, |view, cx| {
             assert_eq!(view.request_epoch, 0);
             assert!(view.action_error.is_some());
@@ -2259,7 +2240,7 @@ mod tests {
     #[gpui::test]
     fn resetting_the_mixer_in_settings_discards_prior_releases(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| stalled_preview());
-        press_and_release(cx, "fader-1-monitor");
+        click(cx, "fader-1-monitor");
         let at = cx.debug_bounds("fader-1-monitor").expect("fader").center();
         wheel(cx, at, 0., 24.);
         cx.simulate_keystrokes("ctrl-,");
@@ -2284,8 +2265,7 @@ mod tests {
     #[gpui::test]
     fn one_key_press_activates_a_button_once(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
-        let link = cx.debug_bounds("linked-faders-1").expect("link button");
-        cx.simulate_click(link.center(), gpui::Modifiers::none());
+        click(cx, "linked-faders-1");
         view.read_with(cx, |view, _| {
             assert!(view.linked_faders.contains(&librewave_core::SourceId::new(1)));
         });
@@ -2380,8 +2360,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
         for _ in 0..2 {
             cx.simulate_keystrokes("ctrl-,");
-            let setup = cx.debug_bounds("pane-setup").expect("Setup page");
-            cx.simulate_click(setup.center(), gpui::Modifiers::none());
+            click(cx, "pane-setup");
             for (command, selector) in [
                 ("setup", "copy-setup"),
                 ("doctor", "copy-doctor"),
@@ -2467,8 +2446,7 @@ mod tests {
         });
         assert!(cx.debug_bounds("mixer").is_none());
         assert!(cx.debug_bounds("fader-1-monitor").is_none());
-        let open = cx.debug_bounds("offline-settings").expect("settings action");
-        cx.simulate_click(open.center(), gpui::Modifiers::none());
+        click(cx, "offline-settings");
         assert!(view.read_with(cx, |view, _| view.settings_modal.is_some()));
     }
 
@@ -2477,8 +2455,7 @@ mod tests {
     fn modal_backdrop_click_dismisses_without_activating_background(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
         let before = view.read_with(cx, |view, _| view.snapshot.clone());
-        let settings = cx.debug_bounds("settings").expect("settings bounds");
-        cx.simulate_click(settings.center(), gpui::Modifiers::none());
+        click(cx, "settings");
         assert!(view.read_with(cx, |view, _| view.settings_modal.is_some()));
         cx.simulate_click(gpui::point(px(70.), px(180.)), gpui::Modifiers::none());
         view.read_with(cx, |view, _| {

@@ -1111,6 +1111,8 @@ fn note(text: &str) -> Div {
 mod tests {
     use super::*;
     use crate::app::tests::shell_with;
+    #[cfg(feature = "gpui-tests")]
+    use crate::app::tests::{click, respond_to_commands};
 
     #[cfg(feature = "gpui-tests")]
     fn with_music() -> Snapshot {
@@ -1205,8 +1207,7 @@ mod tests {
                 apps[0].executable = binary.map(str::to_owned);
                 shell
             });
-            let edit = cx.debug_bounds("edit-input-3").expect("edit");
-            cx.simulate_click(edit.center(), gpui::Modifiers::none());
+            click(cx, "edit-input-3");
             cx.simulate_keystrokes(steps);
             cx.update(|window, cx| {
                 let menu = view.read(cx).channel.as_ref().expect("open menu");
@@ -1232,8 +1233,7 @@ mod tests {
                 .expect("assignment");
         }
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
-        let edit = cx.debug_bounds("edit-input-2").expect("edit");
-        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         cx.simulate_keystrokes("tab tab");
         view.update(cx, |view, cx| {
             let mixer = &mut view.snapshot.as_mut().expect("snapshot").mixer;
@@ -1255,8 +1255,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
-        let edit = cx.debug_bounds("edit-input-2").expect("edit");
-        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         cx.simulate_keystrokes("down");
         assign_player(&view, cx);
         assert!(cx.debug_bounds("app-assigned-0").is_some());
@@ -1344,8 +1343,7 @@ mod tests {
             shell.installed_applications = Installed::players(100);
             shell
         });
-        let edit = cx.debug_bounds("edit-input-2").expect("edit");
-        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         assert!(cx.debug_bounds("app-installed-0").is_some());
         assert!(cx.debug_bounds("app-installed-99").is_none());
         cx.simulate_keystrokes("tab shift-tab");
@@ -1439,8 +1437,7 @@ mod tests {
     ) {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
         let before = cx.debug_bounds("fader-2-monitor").expect("system fader");
-        let opener = cx.debug_bounds("edit-input-2").expect("edit button");
-        cx.simulate_click(opener.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         let menu = cx.debug_bounds("channel-menu").expect("open menu");
         assert_eq!(cx.debug_bounds("fader-2-monitor"), Some(before), "the strip moved");
         assert!(cx.debug_bounds("app-installed-0").is_some());
@@ -1479,8 +1476,7 @@ mod tests {
         let without = Snapshot::empty();
         let snapshot = with_music();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
-        let music = cx.debug_bounds("edit-input-3").expect("music edit button");
-        cx.simulate_click(music.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-3");
         assert!(cx.debug_bounds("channel-menu").is_some());
         view.update(cx, |view, cx| {
             view.snapshot = Some(without);
@@ -1489,8 +1485,7 @@ mod tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert!(view.channel.is_none()));
         assert!(cx.debug_bounds("channel-menu").is_none());
-        let system = cx.debug_bounds("edit-input-2").expect("system edit button");
-        cx.simulate_click(system.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         view.read_with(cx, |view, _| {
             assert_eq!(view.channel.as_ref().map(|menu| menu.source), Some(SourceId::new(2)));
         });
@@ -1500,8 +1495,7 @@ mod tests {
     #[gpui::test]
     fn the_file_picker_fills_the_rule_with_its_kind(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| shell_with(Snapshot::empty()));
-        let system = cx.debug_bounds("edit-input-2").expect("system edit button");
-        cx.simulate_click(system.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         for (path, kind, text) in [
             (
                 "/usr/share/applications/org.example.Player.desktop",
@@ -1510,8 +1504,7 @@ mod tests {
             ),
             ("/opt/player/bin/player", RuleKind::Executable, "player"),
         ] {
-            let choose = cx.debug_bounds("choose-application").expect("file picker button");
-            cx.simulate_click(choose.center(), gpui::Modifiers::none());
+            click(cx, "choose-application");
             assert!(cx.did_prompt_for_paths());
             cx.simulate_path_prompt_response(|options| {
                 assert!(options.files && !options.directories && !options.multiple);
@@ -1523,8 +1516,7 @@ mod tests {
                 assert_eq!(view.picked_rule, Some((text.to_owned(), kind)), "{path}");
             });
         }
-        let choose = cx.debug_bounds("choose-application").expect("file picker button");
-        cx.simulate_click(choose.center(), gpui::Modifiers::none());
+        click(cx, "choose-application");
         cx.simulate_path_prompt_response(|_| None);
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
@@ -1539,38 +1531,21 @@ mod tests {
         shell: &mut Shell,
         expected: [Command; 2],
     ) -> std::thread::JoinHandle<()> {
-        use librewave_platform_linux::ipc::{PeerCredentialPolicy, handle_connection};
-        use std::os::unix::net::UnixListener;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let mut mixer = shell.snapshot.as_ref().expect("snapshot").mixer.clone();
-        let socket = std::env::temp_dir().join(format!(
-            "librewave-channel-{}-{}.sock",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let listener = UnixListener::bind(&socket).expect("test socket");
-        shell.socket = socket.clone();
-        std::thread::spawn(move || {
-            for change in expected {
-                let (stream, _) = listener.accept().expect("accept change");
-                handle_connection(stream, PeerCredentialPolicy::current_user(), |command| {
-                    assert_eq!(command, change);
-                    mixer.profile = match command {
-                        Command::SetMixerLowLatency { source, enabled, .. } => {
-                            mixer.profile.with_low_latency(source, enabled)
-                        }
-                        Command::SetApplicationAssignment { application, source, .. } => {
-                            mixer.profile.assigned(application, source)
-                        }
-                        _ => panic!("unexpected change"),
-                    }
-                    .expect("edit");
-                    Ok(Response::MixerChanged { mixer: mixer.clone() })
-                })
-                .expect("respond");
+        let mut expected = expected.into_iter();
+        respond_to_commands(shell, expected.len(), move |command| {
+            assert_eq!(command, expected.next().expect("expected change"));
+            mixer.profile = match command {
+                Command::SetMixerLowLatency { source, enabled, .. } => {
+                    mixer.profile.with_low_latency(source, enabled)
+                }
+                Command::SetApplicationAssignment { application, source, .. } => {
+                    mixer.profile.assigned(application, source)
+                }
+                _ => panic!("unexpected change"),
             }
-            std::fs::remove_file(socket).expect("remove socket");
+            .expect("edit");
+            Ok(Response::MixerChanged { mixer: mixer.clone() })
         })
     }
 
@@ -1591,8 +1566,7 @@ mod tests {
         let server =
             save_channel_changes(&mut shell, [assignment(0, binary), assignment(1, desktop)]);
         let (view, cx) = cx.add_window_view(|_, _| shell);
-        let open = cx.debug_bounds("edit-input-2").expect("input");
-        cx.simulate_click(open.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         assert!(cx.debug_bounds("app-installed-0").is_some());
         assert!(cx.debug_bounds("app-executable-0").is_some());
         cx.simulate_input("Second");
@@ -1602,8 +1576,7 @@ mod tests {
         assert!(cx.debug_bounds("app-assigned-0").is_some());
         assert!(cx.debug_bounds("app-executable-1").is_none());
         cx.simulate_keystrokes("up ctrl-a backspace");
-        let app = cx.debug_bounds("app-installed-0").expect("unassigned desktop ID");
-        cx.simulate_click(app.center(), gpui::Modifiers::none());
+        click(cx, "app-installed-0");
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             let rules = &view.snapshot.as_ref().expect("snapshot").mixer.profile.assignments;
@@ -1633,8 +1606,7 @@ mod tests {
         use librewave_core::SYSTEM_SOURCE_ID;
         let binary = ApplicationId::Executable(InputName::try_new("player").expect("binary"));
         let (view, cx) = cx.add_window_view(|_, _| two_launchers());
-        let open = cx.debug_bounds("edit-input-2").expect("input");
-        cx.simulate_click(open.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         let choices = |cx: &mut gpui::VisualTestContext| {
             view.update(cx, |view, cx| {
                 view.application_rows(
@@ -1691,8 +1663,7 @@ mod tests {
             }),
         );
         let (view, cx) = cx.add_window_view(|_, _| shell);
-        let edit = cx.debug_bounds("edit-input-3").expect("edit");
-        cx.simulate_click(edit.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-3");
         for expected in [true, false] {
             let switch = cx.debug_bounds("low-latency").expect("headphone switch");
             let remove = cx.debug_bounds("remove-input").expect("remove");
@@ -1714,16 +1685,13 @@ mod tests {
     fn removing_an_input_closes_the_menu_and_asks_first(cx: &mut gpui::TestAppContext) {
         let snapshot = with_music();
         let (view, cx) = cx.add_window_view(|_, _| shell_with(snapshot));
-        let system = cx.debug_bounds("edit-input-2").expect("system edit button");
-        cx.simulate_click(system.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-2");
         assert!(cx.debug_bounds("channel-menu").is_some());
         assert!(cx.debug_bounds("remove-input").is_none(), "System cannot be removed");
         assert!(cx.debug_bounds("low-latency").is_some());
         cx.update(|window, cx| view.update(cx, |view, cx| view.close_channel(window, cx)));
-        let music = cx.debug_bounds("edit-input-3").expect("music edit button");
-        cx.simulate_click(music.center(), gpui::Modifiers::none());
-        let remove = cx.debug_bounds("remove-input").expect("remove button");
-        cx.simulate_click(remove.center(), gpui::Modifiers::none());
+        click(cx, "edit-input-3");
+        click(cx, "remove-input");
         view.read_with(cx, |view, _| {
             assert!(view.channel.is_none());
             assert!(!view.pending, "asking sends nothing");
