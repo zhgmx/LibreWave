@@ -512,6 +512,61 @@ fn mixer_route_rejects_stale_generation_and_unknown_source_without_saving() {
 }
 
 #[test]
+fn game_preset_restores_only_the_missing_input_and_its_matches_in_one_save() {
+    use librewave_core::{ApplicationId, DefaultInput, InputName, SYSTEM_SOURCE_ID};
+
+    let game = DefaultInput::Game;
+    let player = ApplicationId::Desktop(InputName::try_new("org.test.Game").expect("app"));
+    let mut snapshot = Snapshot::empty();
+    snapshot.mixer.profile = MixerProfile::first_run(&[(player, game)])
+        .without_input(SourceId::new(6))
+        .expect("remove Game");
+    let (mut daemon, persisted, saves) = mixer_daemon_from(snapshot, vec![SaveAction::Before]);
+    daemon.detect_applications = || {
+        vec![
+            (
+                ApplicationId::Desktop(InputName::try_new("org.test.Game").expect("app")),
+                DefaultInput::Game,
+            ),
+            (
+                ApplicationId::Executable(InputName::try_new("player").expect("app")),
+                DefaultInput::Music,
+            ),
+        ]
+    };
+    let command = |generation| Command::ApplyInputPreset {
+        expected_generation: MixerGeneration(generation),
+        preset: game,
+        include_system: true,
+    };
+    let before = daemon.snapshot().mixer.profile.clone();
+    assert_eq!(before.assignments[0].source, SYSTEM_SOURCE_ID);
+    assert!(matches!(
+        daemon.handle(command(0), Origin::Client).expect_err("stale").kind,
+        IpcErrorKind::StaleMixerGeneration { .. }
+    ));
+    assert_eq!(*saves.borrow(), 0);
+    daemon.handle(command(1), Origin::Client).expect_err("save failed");
+    assert_eq!(*persisted.borrow(), before);
+    assert_eq!(daemon.snapshot().mixer.profile, before);
+    daemon.handle(command(1), Origin::Client).expect("restore");
+    let restored = persisted.borrow().clone();
+    assert_eq!(restored.generation, MixerGeneration(2));
+    assert_eq!(restored.next_source_id, 8);
+    assert_eq!(restored.sources[..5], before.sources);
+    let input = restored.source(SourceId::new(7)).expect("new Game input");
+    assert_eq!(input.name, "Game");
+    assert!(input.controls.low_latency());
+    assert_eq!(
+        restored.assignments,
+        [librewave_core::ApplicationAssignment { application: player, source: SourceId::new(7) }]
+    );
+    daemon.handle(command(2), Origin::Client).expect("repeat scan");
+    assert_eq!(*saves.borrow(), 2);
+    assert_eq!(daemon.snapshot().mixer.profile, restored);
+}
+
+#[test]
 fn exhausted_mixer_generation_rejects_without_saving_or_changing_state() {
     let mut snapshot = Snapshot::empty();
     let expected_generation = MixerGeneration(u64::MAX);
@@ -533,6 +588,11 @@ fn exhausted_mixer_generation_rejects_without_saving_or_changing_state() {
         Command::RemoveMixerInput { expected_generation, source },
         Command::RenameMixerInput { expected_generation, source, name },
         Command::MoveMixerInput { expected_generation, source, position: 1 },
+        Command::ApplyInputPreset {
+            expected_generation,
+            preset: librewave_core::DefaultInput::Game,
+            include_system: true,
+        },
         Command::ResetMixer { expected_generation },
         Command::SetApplicationAssignment {
             expected_generation,

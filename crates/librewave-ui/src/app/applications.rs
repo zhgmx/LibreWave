@@ -962,20 +962,10 @@ impl Shell {
         }
         let generation = snapshot.mixer.generation();
         let on = input.controls.low_latency();
-        let switch = div()
-            .w(px(30.))
-            .h(px(18.))
-            .p(px(3.))
-            .rounded_full()
-            .bg(rgb(if on { MONITOR } else { FAINT }))
-            .flex()
-            .items_center()
-            .when(on, gpui::Styled::justify_end)
-            .child(div().size(px(12.)).rounded_full().bg(rgb(GROUP)));
         let toggle = activate(
             button_face("low-latency", Tone::Quiet)
                 .px(px(SPACE_SM))
-                .child(switch)
+                .child(super::controls::switch(on))
                 .child("Low latency"),
             !self.busy(),
             cx,

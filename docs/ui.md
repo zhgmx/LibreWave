@@ -32,4 +32,12 @@ The rule applies to the whole application, including all browser tabs. The first
 
 Select an app under **Assigned here** to forget its rule. Current streams stay where they are. **Remove input** deletes its levels and moves its assigned apps to System.
 
+## Restore one input
+
+Choose **Presets** beside **Inputs**. Select **Restore** to bring back Music, Browser, Voice Chat or Game with matching installed apps. A restored Game input starts with low latency on.
+
+If the input already exists, **Assign apps** scans again without changing its levels or low latency setting. The name must match the preset, ignoring case. Rename duplicate inputs first. Use this after installing a new game or recreating Game with **Add input**.
+
+Both actions use the categories in Linux desktop entries. Apps assigned to other named inputs stay there. Leave **Move matching apps from System** on to recover apps moved there by a deletion. Turn it off to keep every System assignment. If a game reports a different identity from its launcher, use the [Active list](#route-an-application).
+
 To restore all default inputs, levels and assignments, press `Ctrl+,` and choose **Audio > Configuration > Reset**. This leaves hardware settings unchanged.

@@ -439,6 +439,11 @@ pub enum Command {
         source: SourceId,
         position: u16,
     },
+    ApplyInputPreset {
+        expected_generation: MixerGeneration,
+        preset: DefaultInput,
+        include_system: bool,
+    },
     ResetMixer {
         expected_generation: MixerGeneration,
     },

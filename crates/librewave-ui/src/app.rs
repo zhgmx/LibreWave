@@ -134,6 +134,8 @@ struct LevelCommit {
 const PREVIEW_REPEAT: Duration = Duration::from_secs(1);
 
 struct SettingsModal {
+    include_system: bool,
+    last_scan: Option<(librewave_core::DefaultInput, librewave_core::MixerGeneration)>,
     focus: gpui::FocusHandle,
     close_focus: gpui::FocusHandle,
     restore_focus: Option<gpui::FocusHandle>,
@@ -278,6 +280,8 @@ impl Shell {
         }
         self.close_channel(window, cx);
         let modal = SettingsModal {
+            include_system: true,
+            last_scan: None,
             focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
             restore_focus: window.focused(cx).or_else(|| self.settings_trigger_focus.clone()),
@@ -657,10 +661,16 @@ impl Shell {
                 | Command::RemoveMixerInput { .. }
                 | Command::RenameMixerInput { .. }
                 | Command::MoveMixerInput { .. }
+                | Command::ApplyInputPreset { .. }
                 | Command::ResetMixer { .. }
                 | Command::SetApplicationAssignment { .. },
                 Response::MixerChanged { mixer },
             ) => {
+                if let Command::ApplyInputPreset { preset, .. } = command
+                    && let Some(modal) = &mut self.settings_modal
+                {
+                    modal.last_scan = Some((preset, mixer.generation()));
+                }
                 if let Some(snapshot) = &mut self.snapshot {
                     snapshot.mixer = mixer;
                 }
