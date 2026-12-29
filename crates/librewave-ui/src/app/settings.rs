@@ -12,21 +12,23 @@ use super::{SettingsModal, Shell};
 use gpui::{
     AnyElement, BoxShadow, Context, Div, FontWeight, IntoElement, div, prelude::*, px, rgb, rgba,
 };
-use librewave_core::{Command, MixerRuntimeState, ServiceState};
+use librewave_core::{Command, DefaultInput, MixerRuntimeState, ServiceState};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SettingsPane {
     Audio,
+    Presets,
     Setup,
     Connection,
 }
 
 impl SettingsPane {
-    const ALL: [Self; 3] = [Self::Audio, Self::Setup, Self::Connection];
+    const ALL: [Self; 4] = [Self::Audio, Self::Presets, Self::Setup, Self::Connection];
 
     const fn identity(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Audio => ("pane-audio", "speaker-high", "Audio"),
+            Self::Presets => ("pane-presets", "arrow-clockwise", "Input presets"),
             Self::Setup => ("pane-setup", "wrench", "Setup"),
             Self::Connection => ("pane-connection", "plugs-connected", "Connection"),
         }
@@ -35,6 +37,7 @@ impl SettingsPane {
     const fn summary(self) -> &'static str {
         match self {
             Self::Audio => "Start and stop the LibreWave audio engine.",
+            Self::Presets => "Restore one input or assign matching installed apps.",
             Self::Setup => "Install, check, and remove LibreWave.",
             Self::Connection => "The daemon and the desktop audio services.",
         }
@@ -60,6 +63,7 @@ impl Shell {
         .track_focus(&modal.close_focus);
         let pane = match self.settings_pane {
             SettingsPane::Audio => self.audio_pane(cx),
+            SettingsPane::Presets => self.presets_pane(modal, cx),
             SettingsPane::Setup => self.setup_pane(cx),
             SettingsPane::Connection => self.connection_pane(cx),
         };
@@ -223,6 +227,105 @@ impl Shell {
             .child(section("Troubleshooting", group().child(self.conflict_row(cx))))
             .child(section("Configuration", group().child(self.reset_row(cx))))
             .children(self.outcome())
+            .into_any_element()
+    }
+
+    fn presets_pane(&self, modal: &SettingsModal, cx: &mut Context<Self>) -> AnyElement {
+        let Some(snapshot) = &self.snapshot else {
+            return caption("Connect to the daemon to use input presets.").into_any_element();
+        };
+        let profile = &snapshot.mixer.profile;
+        let ready = super::mixer::input_layout_available(snapshot.mixer.runtime);
+        let enabled = ready && !self.busy() && !self.pending;
+        let include_system = modal.include_system;
+        let toggle = activate(
+            button_face("include-system", Tone::Quiet)
+                .px(px(SPACE_SM))
+                .child(super::controls::switch(include_system)),
+            enabled,
+            cx,
+            |this, _, cx| {
+                if let Some(modal) = &mut this.settings_modal {
+                    modal.include_system = !modal.include_system;
+                    modal.last_scan = None;
+                    cx.notify();
+                }
+            },
+        )
+        .role(gpui::Role::Switch)
+        .aria_label("Move matching apps from System")
+        .aria_toggled(include_system.into());
+        let mut inputs = group();
+        for (index, preset) in DefaultInput::ALL.into_iter().enumerate() {
+            if index != 0 {
+                inputs = inputs.child(separator());
+            }
+            let target = profile.preset_source(preset);
+            let (action, detail, available) = match target {
+                Err(error) => ("Assign apps", error.to_string(), false),
+                Ok(None) if profile.available_input_id().is_err() => {
+                    ("Restore", "No input slot available.".to_owned(), false)
+                }
+                Ok(None) => (
+                    "Restore",
+                    if preset == DefaultInput::Game {
+                        "New input with low latency on".to_owned()
+                    } else {
+                        "New input with both levels at 0 dB".to_owned()
+                    },
+                    true,
+                ),
+                Ok(Some(source)) => {
+                    let count =
+                        profile.assignments.iter().filter(|rule| rule.source == source).count();
+                    let scan = modal.last_scan.as_ref().filter(|scan| {
+                        scan.preset == preset && scan.generation == profile.generation
+                    });
+                    ("Assign apps", assignment_summary(count, scan.map(|s| s.added)), true)
+                }
+            };
+            let generation = profile.generation;
+            let name = preset.name();
+            let button = action_button(
+                &format!("preset-{preset:?}"),
+                action,
+                Tone::Secondary,
+                enabled && available,
+                cx,
+                move |this, _, cx| {
+                    this.send(
+                        Command::ApplyInputPreset {
+                            expected_generation: generation,
+                            preset,
+                            include_system,
+                        },
+                        cx,
+                    );
+                },
+            )
+            .w(px(116.))
+            .aria_label(format!("{action} {name}. {detail}"));
+            inputs = inputs.child(row(name, detail).child(button));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_LG))
+            .child(
+                group().child(
+                    row(
+                        "Move matching apps from System",
+                        "Includes apps you assigned to System yourself.".to_owned(),
+                    )
+                    .child(toggle),
+                ),
+            )
+            .child(inputs)
+            .child(caption(if ready {
+                "Levels and other inputs stay unchanged. Run again after installing new apps."
+            } else {
+                "Wait for the mixer to be ready before scanning."
+            }))
             .into_any_element()
     }
 
@@ -428,6 +531,15 @@ impl Shell {
     }
 }
 
+fn assignment_summary(count: usize, added: Option<usize>) -> String {
+    match added {
+        Some(0) => format!("No new apps · {count} assigned"),
+        Some(added) => format!("{added} added · {count} assigned"),
+        None if count == 1 => "1 app assigned".to_owned(),
+        None => format!("{count} apps assigned"),
+    }
+}
+
 fn pane_header(pane: SettingsPane, close: gpui::Stateful<Div>) -> Div {
     let (_, _, title) = pane.identity();
     div()
@@ -530,6 +642,80 @@ fn sentence(phrase: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gpui-tests")]
+    #[gpui::test]
+    fn presets_restore_then_rescan_the_same_input_from_the_mixer(cx: &mut gpui::TestAppContext) {
+        use crate::app::tests::{click, respond_to_commands, shell_with};
+        use librewave_core::{MixerGeneration, MixerSnapshot, Snapshot, SourceId};
+        use librewave_ipc::Response;
+
+        let mut shell = shell_with(Snapshot::empty());
+        let mut expected = [(0, true), (1, false), (1, false)].into_iter();
+        let mut profile = librewave_core::MixerProfile::default();
+        let server = respond_to_commands(&mut shell, expected.len(), move |command| {
+            let (generation, include_system) = expected.next().expect("request");
+            assert_eq!(
+                command,
+                Command::ApplyInputPreset {
+                    expected_generation: MixerGeneration(generation),
+                    preset: DefaultInput::Game,
+                    include_system,
+                }
+            );
+            if expected.len() == 0 {
+                return Err(librewave_ipc::IpcError {
+                    kind: librewave_ipc::IpcErrorKind::InvalidRequest,
+                    message: "Too many assignments".to_owned(),
+                });
+            }
+            let player = librewave_core::ApplicationId::Desktop(
+                librewave_core::InputName::try_new("org.test.Player").expect("app"),
+            );
+            profile = profile
+                .with_input_preset(
+                    DefaultInput::Game,
+                    &[(player, DefaultInput::Game)],
+                    include_system,
+                )
+                .expect("apply");
+            Ok(Response::MixerChanged { mixer: MixerSnapshot::inactive(profile.clone()) })
+        });
+        let (view, cx) = cx.add_window_view(|_, _| shell);
+        cx.simulate_resize(gpui::size(px(850.), px(650.)));
+        click(cx, "input-presets");
+        let panel = cx.debug_bounds("settings-panel").expect("panel");
+        let restore = cx.debug_bounds("preset-Game").expect("restore");
+        assert!(restore.bottom() < panel.bottom() && restore.right() < panel.right());
+        click(cx, "preset-Game");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let profile = &view.snapshot.as_ref().expect("snapshot").mixer.profile;
+            assert!(profile.source(SourceId::new(3)).expect("Game").controls.low_latency());
+            let modal = view.settings_modal.as_ref().expect("presets");
+            assert_eq!(modal.last_scan.as_ref().expect("restore result").added, 1);
+        });
+        click(cx, "include-system");
+        click(cx, "preset-Game");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let profile = &view.snapshot.as_ref().expect("snapshot").mixer.profile;
+            assert_eq!(profile.sources.len(), 3);
+            assert_eq!(profile.generation, MixerGeneration(1));
+            let modal = view.settings_modal.as_ref().expect("presets");
+            assert_eq!(modal.last_scan.as_ref().expect("rescan result").added, 0);
+        });
+        click(cx, "preset-Game");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.action_error.is_some());
+            assert!(view.settings_modal.as_ref().expect("presets").last_scan.is_none());
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("settings-panel").is_none());
+        assert!(cx.debug_bounds("input-strip-3").is_some());
+        server.join().expect("server");
+    }
 
     #[test]
     fn status_phrases_become_sentences_without_changing_their_words() {

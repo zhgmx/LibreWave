@@ -4,7 +4,7 @@ use librewave_core::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(request).expect("serialize semantic request"),
             json!({
-                "version": 14,
+                "version": 15,
                 "request_id": 4,
                 "command": {
                     "SetWave3Control": {
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(response.clone()).expect("serialize stale response"),
             json!({
-                "version": 14,
+                "version": 15,
                 "request_id": 4,
                 "result": {
                     "Err": {
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(response).expect("serialize control response"),
             json!({
-                "version": 14,
+                "version": 15,
                 "request_id": 4,
                 "result": {
                     "Ok": {
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(
             value,
             json!({
-                "version": 14,
+                "version": 15,
                 "request_id": 18,
                 "command": {
                     "SetMixerRoute": {

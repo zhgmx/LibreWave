@@ -133,7 +133,15 @@ struct LevelCommit {
 
 const PREVIEW_REPEAT: Duration = Duration::from_secs(1);
 
+struct PresetScan {
+    preset: librewave_core::DefaultInput,
+    generation: librewave_core::MixerGeneration,
+    added: usize,
+}
+
 struct SettingsModal {
+    include_system: bool,
+    last_scan: Option<PresetScan>,
     focus: gpui::FocusHandle,
     close_focus: gpui::FocusHandle,
     restore_focus: Option<gpui::FocusHandle>,
@@ -278,6 +286,8 @@ impl Shell {
         }
         self.close_channel(window, cx);
         let modal = SettingsModal {
+            include_system: true,
+            last_scan: None,
             focus: cx.focus_handle(),
             close_focus: cx.focus_handle(),
             restore_focus: window.focused(cx).or_else(|| self.settings_trigger_focus.clone()),
@@ -342,6 +352,11 @@ impl Shell {
     }
 
     fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
+        if matches!(command, Command::ApplyInputPreset { .. })
+            && let Some(modal) = &mut self.settings_modal
+        {
+            modal.last_scan = None;
+        }
         self.pending = true;
         self.request_epoch = self.request_epoch.wrapping_add(1);
         cx.notify();
@@ -657,11 +672,25 @@ impl Shell {
                 | Command::RemoveMixerInput { .. }
                 | Command::RenameMixerInput { .. }
                 | Command::MoveMixerInput { .. }
+                | Command::ApplyInputPreset { .. }
                 | Command::ResetMixer { .. }
                 | Command::SetApplicationAssignment { .. },
                 Response::MixerChanged { mixer },
             ) => {
                 if let Some(snapshot) = &mut self.snapshot {
+                    if let Command::ApplyInputPreset { preset, .. } = command
+                        && let Some(modal) = &mut self.settings_modal
+                    {
+                        let previous = &snapshot.mixer.profile.assignments;
+                        let added = mixer
+                            .profile
+                            .assignments
+                            .iter()
+                            .filter(|rule| !previous.contains(rule))
+                            .count();
+                        modal.last_scan =
+                            Some(PresetScan { preset, generation: mixer.generation(), added });
+                    }
                     snapshot.mixer = mixer;
                 }
             }

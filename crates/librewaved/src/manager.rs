@@ -544,6 +544,19 @@ impl Daemon {
                     .map_err(mixer_request_error)?;
                 Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
             }
+            Command::ApplyInputPreset { expected_generation, preset, include_system } => {
+                self.prepare_input_change(expected_generation)?;
+                let current = &self.snapshot().mixer;
+                let next = current
+                    .profile
+                    .with_input_preset(preset, &(self.detect_applications)(), include_system)
+                    .map_err(mixer_request_error)?;
+                if next == current.profile {
+                    self.end_preview()?;
+                    return Ok(Response::MixerChanged { mixer: self.snapshot().mixer.clone() });
+                }
+                Ok(Response::MixerChanged { mixer: self.commit_mixer_profile(next, origin)? })
+            }
             Command::ResetMixer { expected_generation } => {
                 self.prepare_input_change(expected_generation)?;
                 let applications = (self.detect_applications)();

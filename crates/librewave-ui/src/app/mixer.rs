@@ -9,9 +9,9 @@ use super::gesture::{
 use super::panels::Panel;
 use super::scrollbar;
 use super::theme::{
-    CAPTION, DANGER, FAINT, FOCUS, HEADING, HEADING_LINE, ICON_SMALL, INK, LINE, MONITOR, MUTED,
-    PANEL, RADIUS, RADIUS_CARD, RAISED, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, STREAM,
-    alpha,
+    CAPTION, DANGER, FAINT, FOCUS, HEADING, HEADING_LINE, ICON_SMALL, INK, LABEL_LINE, LINE,
+    MONITOR, MUTED, PANEL, RADIUS, RADIUS_CARD, RAISED, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, STREAM, alpha,
 };
 use gpui::{Bounds, Context, Div, FontWeight, Stateful, div, prelude::*, px, relative, rgb, rgba};
 use librewave_core::{
@@ -212,7 +212,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_MD))
-                    .child(label("Inputs"))
+                    .child(self.inputs_header(cx))
                     .child(
                         div()
                             .w_full()
@@ -574,10 +574,35 @@ impl Shell {
 }
 
 impl Shell {
+    fn inputs_header(&self, cx: &mut Context<Self>) -> Div {
+        let presets = super::controls::labeled_icon_button(
+            "input-presets",
+            "arrow-clockwise",
+            "Presets",
+            Tone::Quiet,
+            self.settings_modal.is_none(),
+            cx,
+            |this, window, cx| {
+                this.settings_pane = super::SettingsPane::Presets;
+                this.open_settings(window, cx);
+            },
+        )
+        .h(px(28.))
+        .px(px(SPACE_SM))
+        .text_size(px(CAPTION))
+        .aria_label("Open input presets")
+        .tooltip(tip("Restore an input or find matching apps"));
+        div()
+            .h(px(LABEL_LINE))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(label("Inputs"))
+            .child(presets)
+    }
+
     fn add_input(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Stateful<Div> {
-        let free = (snapshot.mixer.profile.sources.len() < librewave_core::MAX_MIXER_SOURCES
-            && snapshot.mixer.profile.next_source_id < u16::MAX)
-            .then_some(snapshot.mixer.profile.next_source_id);
+        let free = snapshot.mixer.profile.available_input_id().ok();
         let enabled = free.is_some()
             && !self.busy()
             && self.settings_modal.is_none()
@@ -1233,8 +1258,15 @@ mod tests {
 
     #[test]
     fn inputs_keep_room_for_a_usable_fader_and_the_scale_names_real_levels() {
-        let chrome =
-            16. + SPACE_MD + STRIP_TOP + SPACE_LG + 40. + 2. * SPACE_LG + 9. + 28. + SPACE_MD;
+        let chrome = LABEL_LINE
+            + SPACE_MD
+            + STRIP_TOP
+            + SPACE_LG
+            + 40.
+            + 2. * SPACE_LG
+            + 9.
+            + 28.
+            + SPACE_MD;
         assert!(chrome + FADER_MIN + LANE_FOOT <= INPUTS_MIN);
         for level in SCALE {
             assert!(FaderGain::from_decibels(f32::from(level)).is_ok());

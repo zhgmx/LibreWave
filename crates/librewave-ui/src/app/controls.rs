@@ -1,8 +1,8 @@
 use super::Shell;
 use super::theme::{
-    BACKGROUND, BODY, BODY_LINE, CAPTION, CAPTION_LINE, CONTROL, DANGER, FAINT, FOCUS, ICON_SMALL,
-    INK, LABEL, LABEL_LINE, MUTED, PANEL, RADIUS, RADIUS_CARD, RAISED, RAISED_HOVER, SPACE_MD,
-    SPACE_SM, alpha,
+    BACKGROUND, BODY, BODY_LINE, CAPTION, CAPTION_LINE, CONTROL, DANGER, FAINT, FOCUS, GROUP,
+    ICON_SMALL, INK, LABEL, LABEL_LINE, MONITOR, MUTED, PANEL, RADIUS, RADIUS_CARD, RAISED,
+    RAISED_HOVER, SPACE_MD, SPACE_SM, alpha,
 };
 use gpui::{
     AnyView, App, Context, Div, FontFeatures, FontWeight, Render, Role, SharedString, Stateful,
@@ -38,6 +38,19 @@ pub(super) fn caption(text: impl Into<SharedString>) -> Div {
         .line_height(px(CAPTION_LINE))
         .text_color(rgb(MUTED))
         .child(text.into())
+}
+
+pub(super) fn switch(on: bool) -> Div {
+    div()
+        .w(px(30.))
+        .h(px(18.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(rgb(if on { MONITOR } else { FAINT }))
+        .flex()
+        .items_center()
+        .when(on, gpui::Styled::justify_end)
+        .child(div().size(px(12.)).rounded_full().bg(rgb(GROUP)))
 }
 
 pub(super) fn tabular() -> FontFeatures {

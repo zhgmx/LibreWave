@@ -21,7 +21,7 @@ const PRODUCT_SOURCES: [ProductSource; 2] = [
 
 pub const MAX_ASSIGNMENTS: usize = 128;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum DefaultInput {
     Music,
     Browser,
@@ -29,8 +29,21 @@ pub enum DefaultInput {
     Game,
 }
 
+fn unique_apps(
+    applications: &[(crate::ApplicationId, DefaultInput)],
+) -> impl Iterator<Item = &(crate::ApplicationId, DefaultInput)> {
+    let mut seen = std::collections::HashSet::new();
+    applications.iter().filter(move |(application, _)| seen.insert(*application))
+}
+
 impl DefaultInput {
     pub const ALL: [Self; 4] = [Self::Music, Self::Browser, Self::VoiceChat, Self::Game];
+
+    fn source(self, id: SourceId) -> MixerSourceSnapshot {
+        let mut input = MixerSourceSnapshot::software(id, self.name());
+        input.controls.low_latency = self == Self::Game;
+        input
+    }
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -309,6 +322,17 @@ pub struct MixerSourceSnapshot {
     pub controls: SourceControls,
 }
 
+impl MixerSourceSnapshot {
+    fn software(id: SourceId, name: &str) -> Self {
+        let unity = MixRoute::new(true, FaderGain::UNITY);
+        Self {
+            role: SourceRole::Software,
+            name: name.to_owned(),
+            controls: SourceControls::new(id, unity, unity),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MixerProfile {
@@ -479,20 +503,81 @@ impl MixerProfile {
     /// # Errors
     /// Returns an error when capacity or the profile generation is exhausted.
     pub fn with_input(&self, name: crate::InputName) -> Result<Self, MixerProfileError> {
-        if self.sources.len() == crate::MAX_MIXER_SOURCES {
+        let mut next = self.clone();
+        let id = next.allocate_input()?;
+        next.sources.push(MixerSourceSnapshot::software(id, name.as_str()));
+        next.advance_generation()?;
+        Ok(next)
+    }
+
+    /// # Errors
+    /// Returns an error if no input slots or source identities remain.
+    pub fn available_input_id(&self) -> Result<SourceId, MixerProfileError> {
+        if self.sources.len() >= crate::MAX_MIXER_SOURCES {
             return Err(MixerProfileError::SourceCount { actual: self.sources.len() + 1 });
         }
-        let id = SourceId::new(self.next_source_id);
-        let mut next = self.clone();
-        next.next_source_id =
-            self.next_source_id.checked_add(1).ok_or(MixerProfileError::SourceIdExhausted)?;
-        let unity = MixRoute::new(true, FaderGain::UNITY);
-        next.sources.push(MixerSourceSnapshot {
-            role: SourceRole::Software,
-            name: name.as_str().to_owned(),
-            controls: SourceControls::new(id, unity, unity),
+        if self.next_source_id == u16::MAX {
+            return Err(MixerProfileError::SourceIdExhausted);
+        }
+        Ok(SourceId::new(self.next_source_id))
+    }
+
+    fn allocate_input(&mut self) -> Result<SourceId, MixerProfileError> {
+        let id = self.available_input_id()?;
+        self.next_source_id += 1;
+        Ok(id)
+    }
+
+    /// # Errors
+    /// Returns an error if more than one input has the preset name.
+    pub fn preset_source(
+        &self,
+        preset: DefaultInput,
+    ) -> Result<Option<SourceId>, MixerProfileError> {
+        let mut matches = self.sources.iter().filter(|source| {
+            source.role == SourceRole::Software && source.name.eq_ignore_ascii_case(preset.name())
         });
-        next.advance_generation()?;
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(MixerProfileError::AmbiguousPreset(preset));
+        }
+        Ok(first.map(|source| source.controls.source()))
+    }
+
+    /// # Errors
+    /// Returns an error for an ambiguous preset, a full mixer or exhausted identities.
+    pub fn with_input_preset(
+        &self,
+        preset: DefaultInput,
+        applications: &[(crate::ApplicationId, DefaultInput)],
+        include_system: bool,
+    ) -> Result<Self, MixerProfileError> {
+        let mut next = self.clone();
+        let source = if let Some(id) = self.preset_source(preset)? {
+            id
+        } else {
+            let id = next.allocate_input()?;
+            next.sources.push(preset.source(id));
+            id
+        };
+        for &(application, input) in unique_apps(applications) {
+            if input != preset {
+                continue;
+            }
+            if let Some(rule) = next.assignments.iter_mut().find(|r| r.application == application) {
+                if include_system && rule.source == SYSTEM_SOURCE_ID {
+                    rule.source = source;
+                }
+            } else {
+                if next.assignments.len() == MAX_ASSIGNMENTS {
+                    return Err(MixerProfileError::AssignmentLimit);
+                }
+                next.assignments.push(crate::ApplicationAssignment { application, source });
+            }
+        }
+        if next != *self {
+            next.advance_generation()?;
+        }
         Ok(next)
     }
 
@@ -536,7 +621,6 @@ impl MixerProfile {
 
     fn defaults(first_id: u16, applications: &[(crate::ApplicationId, DefaultInput)]) -> Self {
         let mut profile = Self::default();
-        let unity = MixRoute::new(true, FaderGain::UNITY);
         profile.sources[0].controls = profile.sources[0]
             .controls
             .with_route(MixTarget::Monitor, MixRoute::new(false, FaderGain::UNITY));
@@ -546,23 +630,10 @@ impl MixerProfile {
             let source = SourceId::new(id);
             id += 1;
             inputs.push((input, source));
-            profile.sources.push(MixerSourceSnapshot {
-                role: SourceRole::Software,
-                name: input.name().to_owned(),
-                controls: SourceControls {
-                    low_latency: input == DefaultInput::Game,
-                    ..SourceControls::new(source, unity, unity)
-                },
-            });
+            profile.sources.push(input.source(source));
         }
         profile.next_source_id = id;
-        for (application, input) in applications {
-            if profile.assignments.len() == MAX_ASSIGNMENTS {
-                break;
-            }
-            if profile.assignments.iter().any(|rule| rule.application == *application) {
-                continue;
-            }
+        for (application, input) in unique_apps(applications).take(MAX_ASSIGNMENTS) {
             if let Some((_, source)) = inputs.iter().find(|(candidate, _)| candidate == input) {
                 profile.assignments.push(crate::ApplicationAssignment {
                     application: *application,
@@ -666,6 +737,8 @@ pub enum MixerProfileError {
     SourceIdExhausted,
     InvalidOrder,
     InvalidAssignment,
+    AmbiguousPreset(DefaultInput),
+    AssignmentLimit,
     SourceCount { actual: usize },
     SourceIdentity { id: SourceId },
     UnknownSource(SourceId),
@@ -677,6 +750,15 @@ impl fmt::Display for MixerProfileError {
         match self {
             Self::SourceIdExhausted => formatter.write_str("input identity space is exhausted"),
             Self::InvalidOrder => formatter.write_str("input position is outside the layout"),
+            Self::AmbiguousPreset(preset) => {
+                write!(formatter, "Rename duplicate {} inputs before scanning.", preset.name())
+            }
+            Self::AssignmentLimit => {
+                write!(
+                    formatter,
+                    "This scan exceeds {MAX_ASSIGNMENTS} assignments. Remove old rules or assign apps individually."
+                )
+            }
             Self::InvalidAssignment => {
                 formatter.write_str("application assignment is invalid or exceeds the limit")
             }
@@ -991,6 +1073,76 @@ mod input_tests {
     }
 
     #[test]
+    fn scanning_a_recreated_input_respects_edits_and_other_routes() {
+        let id = |name| crate::ApplicationId::Executable(InputName::try_new(name).expect("name"));
+        let game = DefaultInput::Game;
+        let saved =
+            MixerProfile::first_run(&[(id("old"), game), (id("custom"), DefaultInput::Music)])
+                .without_input(SourceId::new(6))
+                .expect("delete")
+                .with_input(InputName::try_new("GAME").expect("name"))
+                .expect("add")
+                .with_route(
+                    SourceId::new(7),
+                    MixTarget::Monitor,
+                    MixRoute::new(false, FaderGain::MIN),
+                )
+                .expect("customize");
+        let detected = [
+            (id("old"), game),
+            (id("custom"), game),
+            (id("new"), game),
+            (id("new"), game),
+            (id("shared"), DefaultInput::Music),
+            (id("shared"), game),
+        ];
+        let added = saved.with_input_preset(game, &detected, false).expect("skip System");
+        assert_eq!(added.assignments[..2], saved.assignments);
+        let scanned = added.with_input_preset(game, &detected, true).expect("include System");
+        assert_eq!(scanned.sources, saved.sources);
+        assert_eq!(scanned.outputs, saved.outputs);
+        assert_eq!(
+            scanned
+                .assignments
+                .iter()
+                .map(|rule| (rule.application, rule.source.get()))
+                .collect::<Vec<_>>(),
+            [(id("old"), 7), (id("custom"), 3), (id("new"), 7)]
+        );
+        let duplicate =
+            saved.with_input(InputName::try_new("Game").expect("name")).expect("duplicate");
+        assert_eq!(
+            duplicate.with_input_preset(game, &detected, true),
+            Err(MixerProfileError::AmbiguousPreset(game))
+        );
+    }
+
+    #[test]
+    fn a_preset_cannot_silently_truncate_the_app_list() {
+        let apps: Vec<_> = (0..=MAX_ASSIGNMENTS)
+            .map(|i| {
+                (
+                    crate::ApplicationId::Desktop(
+                        InputName::try_new(&format!("game{i}")).expect("name"),
+                    ),
+                    DefaultInput::Game,
+                )
+            })
+            .collect();
+        let full = &apps[..MAX_ASSIGNMENTS];
+        let deleted =
+            MixerProfile::first_run(full).without_input(SourceId::new(6)).expect("delete");
+        assert_eq!(
+            deleted.with_input_preset(DefaultInput::Game, &apps, true),
+            Err(MixerProfileError::AssignmentLimit)
+        );
+        let restored =
+            deleted.with_input_preset(DefaultInput::Game, full, true).expect("move only");
+        assert_eq!(restored.assignments.len(), MAX_ASSIGNMENTS);
+        assert!(restored.assignments.iter().all(|rule| rule.source == SourceId::new(7)));
+    }
+
+    #[test]
     fn reset_restores_defaults_with_new_identities_and_the_next_generation() {
         let edited = MixerProfile::first_run(&[])
             .with_input(InputName::try_new("Extra").expect("name"))
@@ -1022,6 +1174,10 @@ mod input_tests {
             profile.validate().expect("layout");
         }
         assert!(profile.with_input(InputName::try_new("Overflow").expect("name")).is_err());
+        assert!(matches!(
+            profile.with_input_preset(DefaultInput::Game, &[], true),
+            Err(MixerProfileError::SourceCount { .. })
+        ));
         assert_eq!(
             serde_json::from_str::<MixerProfile>(&serde_json::to_string(&profile).expect("encode"))
                 .expect("decode"),
