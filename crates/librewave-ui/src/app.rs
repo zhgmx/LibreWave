@@ -133,9 +133,15 @@ struct LevelCommit {
 
 const PREVIEW_REPEAT: Duration = Duration::from_secs(1);
 
+struct PresetScan {
+    preset: librewave_core::DefaultInput,
+    generation: librewave_core::MixerGeneration,
+    added: usize,
+}
+
 struct SettingsModal {
     include_system: bool,
-    last_scan: Option<(librewave_core::DefaultInput, librewave_core::MixerGeneration)>,
+    last_scan: Option<PresetScan>,
     focus: gpui::FocusHandle,
     close_focus: gpui::FocusHandle,
     restore_focus: Option<gpui::FocusHandle>,
@@ -666,12 +672,20 @@ impl Shell {
                 | Command::SetApplicationAssignment { .. },
                 Response::MixerChanged { mixer },
             ) => {
-                if let Command::ApplyInputPreset { preset, .. } = command
-                    && let Some(modal) = &mut self.settings_modal
-                {
-                    modal.last_scan = Some((preset, mixer.generation()));
-                }
                 if let Some(snapshot) = &mut self.snapshot {
+                    if let Command::ApplyInputPreset { preset, .. } = command
+                        && let Some(modal) = &mut self.settings_modal
+                    {
+                        let previous = &snapshot.mixer.profile.assignments;
+                        let added = mixer
+                            .profile
+                            .assignments
+                            .iter()
+                            .filter(|rule| !previous.contains(rule))
+                            .count();
+                        modal.last_scan =
+                            Some(PresetScan { preset, generation: mixer.generation(), added });
+                    }
                     snapshot.mixer = mixer;
                 }
             }

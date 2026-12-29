@@ -278,10 +278,10 @@ impl Shell {
                 Ok(Some(source)) => {
                     let count =
                         profile.assignments.iter().filter(|rule| rule.source == source).count();
-                    let noun = if count == 1 { "app" } else { "apps" };
-                    let scanned = modal.last_scan == Some((preset, profile.generation));
-                    let status = if scanned { "Checked · " } else { "" };
-                    ("Assign apps", format!("{status}{count} {noun} assigned"), true)
+                    let scan = modal.last_scan.as_ref().filter(|scan| {
+                        scan.preset == preset && scan.generation == profile.generation
+                    });
+                    ("Assign apps", assignment_summary(count, scan.map(|s| s.added)), true)
                 }
             };
             let generation = profile.generation;
@@ -531,6 +531,15 @@ impl Shell {
     }
 }
 
+fn assignment_summary(count: usize, added: Option<usize>) -> String {
+    match added {
+        Some(0) => format!("No new apps · {count} assigned"),
+        Some(added) => format!("{added} added · {count} assigned"),
+        None if count == 1 => "1 app assigned".to_owned(),
+        None => format!("{count} apps assigned"),
+    }
+}
+
 fn pane_header(pane: SettingsPane, close: gpui::Stateful<Div>) -> Div {
     let (_, _, title) = pane.identity();
     div()
@@ -654,8 +663,16 @@ mod tests {
                     include_system,
                 }
             );
-            profile =
-                profile.with_input_preset(DefaultInput::Game, &[], include_system).expect("apply");
+            let player = librewave_core::ApplicationId::Desktop(
+                librewave_core::InputName::try_new("org.test.Player").expect("app"),
+            );
+            profile = profile
+                .with_input_preset(
+                    DefaultInput::Game,
+                    &[(player, DefaultInput::Game)],
+                    include_system,
+                )
+                .expect("apply");
             Ok(Response::MixerChanged { mixer: MixerSnapshot::inactive(profile.clone()) })
         });
         let (view, cx) = cx.add_window_view(|_, _| shell);
@@ -669,6 +686,8 @@ mod tests {
         view.read_with(cx, |view, _| {
             let profile = &view.snapshot.as_ref().expect("snapshot").mixer.profile;
             assert!(profile.source(SourceId::new(3)).expect("Game").controls.low_latency());
+            let modal = view.settings_modal.as_ref().expect("presets");
+            assert_eq!(modal.last_scan.as_ref().expect("restore result").added, 1);
         });
         click(cx, "include-system");
         click(cx, "preset-Game");
@@ -677,6 +696,8 @@ mod tests {
             let profile = &view.snapshot.as_ref().expect("snapshot").mixer.profile;
             assert_eq!(profile.sources.len(), 3);
             assert_eq!(profile.generation, MixerGeneration(1));
+            let modal = view.settings_modal.as_ref().expect("presets");
+            assert_eq!(modal.last_scan.as_ref().expect("rescan result").added, 0);
         });
         cx.simulate_keystrokes("escape");
         assert!(cx.debug_bounds("settings-panel").is_none());

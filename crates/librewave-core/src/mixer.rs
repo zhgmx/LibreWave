@@ -756,7 +756,7 @@ impl fmt::Display for MixerProfileError {
             Self::AssignmentLimit => {
                 write!(
                     formatter,
-                    "This scan would exceed the limit of {MAX_ASSIGNMENTS} app assignments."
+                    "This scan exceeds {MAX_ASSIGNMENTS} assignments. Remove old rules or assign apps individually."
                 )
             }
             Self::InvalidAssignment => {
