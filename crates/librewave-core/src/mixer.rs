@@ -1129,10 +1129,17 @@ mod input_tests {
                 )
             })
             .collect();
+        let full = &apps[..MAX_ASSIGNMENTS];
+        let deleted =
+            MixerProfile::first_run(full).without_input(SourceId::new(6)).expect("delete");
         assert_eq!(
-            MixerProfile::default().with_input_preset(DefaultInput::Game, &apps, true),
+            deleted.with_input_preset(DefaultInput::Game, &apps, true),
             Err(MixerProfileError::AssignmentLimit)
         );
+        let restored =
+            deleted.with_input_preset(DefaultInput::Game, full, true).expect("move only");
+        assert_eq!(restored.assignments.len(), MAX_ASSIGNMENTS);
+        assert!(restored.assignments.iter().all(|rule| rule.source == SourceId::new(7)));
     }
 
     #[test]

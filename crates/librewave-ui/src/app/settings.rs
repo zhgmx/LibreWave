@@ -651,9 +651,9 @@ mod tests {
         use librewave_ipc::Response;
 
         let mut shell = shell_with(Snapshot::empty());
-        let mut expected = [(0, true), (1, false)].into_iter();
+        let mut expected = [(0, true), (1, false), (1, false)].into_iter();
         let mut profile = librewave_core::MixerProfile::default();
-        let server = respond_to_commands(&mut shell, 2, move |command| {
+        let server = respond_to_commands(&mut shell, expected.len(), move |command| {
             let (generation, include_system) = expected.next().expect("request");
             assert_eq!(
                 command,
@@ -663,6 +663,12 @@ mod tests {
                     include_system,
                 }
             );
+            if expected.len() == 0 {
+                return Err(librewave_ipc::IpcError {
+                    kind: librewave_ipc::IpcErrorKind::InvalidRequest,
+                    message: "Too many assignments".to_owned(),
+                });
+            }
             let player = librewave_core::ApplicationId::Desktop(
                 librewave_core::InputName::try_new("org.test.Player").expect("app"),
             );
@@ -698,6 +704,12 @@ mod tests {
             assert_eq!(profile.generation, MixerGeneration(1));
             let modal = view.settings_modal.as_ref().expect("presets");
             assert_eq!(modal.last_scan.as_ref().expect("rescan result").added, 0);
+        });
+        click(cx, "preset-Game");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.action_error.is_some());
+            assert!(view.settings_modal.as_ref().expect("presets").last_scan.is_none());
         });
         cx.simulate_keystrokes("escape");
         assert!(cx.debug_bounds("settings-panel").is_none());

@@ -352,6 +352,11 @@ impl Shell {
     }
 
     fn dispatch(&mut self, command: Command, cx: &mut Context<Self>) {
+        if matches!(command, Command::ApplyInputPreset { .. })
+            && let Some(modal) = &mut self.settings_modal
+        {
+            modal.last_scan = None;
+        }
         self.pending = true;
         self.request_epoch = self.request_epoch.wrapping_add(1);
         cx.notify();
